@@ -1,8 +1,8 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/tunnel/internal/netstack"
 	"net"
 	"testing"
 	"time"
@@ -14,6 +14,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/tunnel/internal/netstack"
 )
 
 // TestReadFromEndpoint_DropsOversizedPacket verifies the frame-boundary guard in
@@ -64,5 +65,76 @@ func TestReadFromEndpoint_DropsOversizedPacket(t *testing.T) {
 	}
 	if len(ip) != len(normalIP) {
 		t.Errorf("forwarded IP = %d bytes, want the %d-byte normal packet (oversized should have been dropped)", len(ip), len(normalIP))
+	}
+}
+
+func TestReadFromEndpointWriteToTun_DropsOversizedPacket(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	endpoint := channel.New(2, uint32(config.DefaultMTU), tcpip.GetRandMacAddr())
+	out := make(chan *packet, 2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		readFromEndpointWriteToTun(ctx, endpoint, out, datagramHeaderLen)
+	}()
+	defer func() {
+		cancel()
+		<-done
+		endpoint.Close()
+		drainPacketChan(out)
+	}()
+
+	oversized := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(make([]byte, config.LargeBufferSize)),
+	})
+	oversized.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	normalIP := buildIPv4Packet(net.ParseIP("10.0.0.1"), net.ParseIP("198.18.0.5"), []byte("hello"))
+	normal := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(normalIP)})
+	normal.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	var list stack.PacketBufferList
+	list.PushBack(oversized)
+	list.PushBack(normal)
+	if _, err := endpoint.WritePackets(list); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case p := <-out:
+		defer p.release()
+		if p.length > 1<<16-1 {
+			t.Fatalf("oversized packet escaped into the shared tunnel queue: payload=%d", p.length)
+		}
+		if !bytes.Equal(p.ip(), normalIP) {
+			t.Fatal("the packet following an oversized packet was not forwarded intact")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the normal packet after an oversized packet")
+	}
+}
+
+func TestCopyPacketToPoolWireLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ipSize  int
+		wantPkt bool
+	}{
+		{name: "maximum legal payload", ipSize: 1<<16 - 1 - typePrefixLen, wantPkt: true},
+		{name: "one byte over wire limit", ipSize: 1<<16 - typePrefixLen, wantPkt: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: buffer.MakeWithData(make([]byte, tc.ipSize)),
+			})
+			packet := copyPacketToPool(pkt, packetTypeToTUN, datagramHeaderLen)
+			if (packet != nil) != tc.wantPkt {
+				t.Fatalf("copyPacketToPool returned packet=%v for IP size %d", packet != nil, tc.ipSize)
+			}
+			if packet != nil {
+				defer packet.release()
+				if packet.length != typePrefixLen+tc.ipSize {
+					t.Fatalf("packet length=%d, want %d", packet.length, typePrefixLen+tc.ipSize)
+				}
+			}
+		})
 	}
 }

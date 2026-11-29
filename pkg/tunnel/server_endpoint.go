@@ -33,12 +33,11 @@ func (h *peerRegistry) readFromEndpointWriteToRoute(ctx context.Context, endpoin
 		}
 		logStackPacket(ctx, "[gVISOR] ", sniffer.DirectionSend, pkt.NetworkProtocolNumber, pkt)
 
-		if tunReserve+pkt.Size() > config.LargeBufferSize {
+		p := copyPacketToPool(pkt, packetTypeToTUN, datagramHeaderLen)
+		if p == nil {
 			h.drops.report(ctx, dropOversized, nil)
-			pkt.DecRef()
 			continue
 		}
-		p := copyPacketToPool(pkt, packetTypeToTUN, datagramHeaderLen)
 		_, dstIP, _, parseErr := netutil.ParseIPFast(p.ip())
 		if parseErr != nil {
 			h.drops.report(ctx, dropInvalid, nil)
