@@ -261,10 +261,11 @@ reference count. Every `Packet` wraps a pooled `[]byte` with reserved headroom s
 be stamped in place. Known-size construction selects the smallest of 4 KiB, 16 KiB, and 64 KiB
 (`config.LPool`) pools; unknown-size `packetReader` reads retain 64 KiB. Oversized storage is not
 returned to a pool. `copyPacketToPool` chooses a class using `headroom + typePrefixLen + pkt.Size()`
-before releasing the gVisor packet. If the type prefix plus IP payload exceeds the 65535-byte wire
-limit, it returns nil after decrementing the source PacketBuffer exactly once; both client and server
-output pumps drop that packet without truncating it or failing their shared connection. Recycling uses
-`len(data)`, not `cap(data)`, so Linux's two extra capacity bytes do not affect the class:
+before releasing the gVisor packet. If the frame exceeds either the 65535-byte wire payload limit or
+the canonical 64 KiB read buffer (including headroom and type prefix), it returns nil after
+decrementing the source PacketBuffer exactly once; both client and server output pumps drop that packet
+without truncating it or failing their shared connection. Recycling uses `len(data)`, not `cap(data)`,
+so Linux's two extra capacity bytes do not affect the class:
 
 ```
 data[0:2] = datagram length header (datagramHeaderLen)
@@ -339,9 +340,10 @@ Two variants:
 traffic into that client's stack, or hands packets to `serverRuntime.bridge.send`.
 `readFromEndpointWriteToRoute` uses blocking, context-aware `WriteToRoutePacket`; each client
 has an independent output loop, rather than a single shared loop with non-blocking drops.
-Stack output whose type prefix plus IP payload exceeds the wire framing layer's maximum of 65535
-payload bytes is dropped before allocation, not truncated. The client output pump follows the same
-contract, so an invalid packet cannot escape into the shared tunnel queue and force reconnection.
+Stack output whose complete frame exceeds the canonical 64 KiB read buffer is dropped before
+allocation, not truncated; the wire payload limit remains 65535 bytes. The client output pump follows
+the same contract, so an invalid packet cannot escape into the shared tunnel queue and force
+reconnection or fail the receiving `packetReader` with `io.ErrShortBuffer`.
 
 Stack grace expiry checks the expected `clientStack` identity, armed epoch, and absence of
 a current data route under hub then handler locks. Control-before-data creation gets one

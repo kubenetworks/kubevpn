@@ -75,7 +75,6 @@ func TestCopyPacketToPoolUsesActualSizeClass(t *testing.T) {
 		{name: "mtu", payload: 1500, want: testSmallBufferSize},
 		{name: "medium", payload: 12000, want: testMediumBufferSize},
 		{name: "large", payload: 65000, want: config.LargeBufferSize},
-		{name: "standalone", payload: 65534, want: 65537},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := bytes.Repeat([]byte{0x5a}, tc.payload)

@@ -226,11 +226,11 @@ func (p *packet) writeTo(w io.Writer) (int, error) {
 // headroom reserves extra bytes before the prefix for framing headers (e.g. 2-byte datagram length).
 // The returned length is prefix + IP data, NOT including headroom. The PacketBuffer's
 // ref count is decremented exactly once, including when nil is returned for a packet
-// whose type prefix and IP payload exceed the uint16 wire limit. The caller owns a
-// non-nil returned packet.
+// that exceeds either the uint16 wire limit or the canonical 64 KiB read buffer,
+// including headroom. The caller owns a non-nil returned packet.
 func copyPacketToPool(pkt *stack.PacketBuffer, prefix byte, headroom int) *packet {
 	size := pkt.Size()
-	if size < 0 || typePrefixLen+size > maxWirePayloadSize {
+	if size < 0 || typePrefixLen+size > maxWirePayloadSize || headroom+typePrefixLen+size > config.LargeBufferSize {
 		pkt.DecRef()
 		return nil
 	}

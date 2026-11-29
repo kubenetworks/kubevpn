@@ -112,14 +112,14 @@ func TestReadFromEndpointWriteToTun_DropsOversizedPacket(t *testing.T) {
 	}
 }
 
-func TestCopyPacketToPoolWireLimit(t *testing.T) {
+func TestCopyPacketToPoolCanonicalBufferLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		ipSize  int
 		wantPkt bool
 	}{
-		{name: "maximum legal payload", ipSize: 1<<16 - 1 - typePrefixLen, wantPkt: true},
-		{name: "one byte over wire limit", ipSize: 1<<16 - typePrefixLen, wantPkt: false},
+		{name: "maximum canonical packet", ipSize: config.LargeBufferSize - tunReserve, wantPkt: true},
+		{name: "one byte over canonical buffer", ipSize: config.LargeBufferSize - tunReserve + 1, wantPkt: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
