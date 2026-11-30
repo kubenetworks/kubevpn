@@ -79,7 +79,7 @@ func (c *bufferedTCP) Write(b []byte) (int, error) {
 	if len(b) < datagramHeaderLen {
 		return 0, nil
 	}
-	if len(b) > 65535+datagramHeaderLen {
+	if len(b) > maxWirePayloadSize+datagramHeaderLen {
 		return 0, errors.New("tcp frame too large")
 	}
 	pkt := newPacketFromPool(len(b))

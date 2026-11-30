@@ -24,6 +24,9 @@ func readFromEndpointWriteToTun(ctx context.Context, endpoint *channel.Endpoint,
 		if pkt != nil {
 			logStackPacket(ctx, prefix, sniffer.DirectionSend, pkt.NetworkProtocolNumber, pkt)
 			packet := copyPacketToPool(pkt, packetTypeToTUN, headroom)
+			if packet == nil {
+				continue
+			}
 			// Parse src/dst so a shared server-bound consumer (runConnPool's five-tuple hash) can
 			// route this packet to a slot. Without a dst, runConnPool would treat it as a heartbeat
 			// and broadcast it to every slot. Harmless for the self-to-self stack, whose output goes

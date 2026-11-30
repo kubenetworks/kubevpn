@@ -31,6 +31,8 @@ const (
 	// reading from the TUN: [datagramHeaderLen][typePrefixLen]. It lets the datagram
 	// length and type prefix be written in place, without copying, on the way out.
 	tunReserve = datagramHeaderLen + typePrefixLen // 3
+	// maxWirePayloadSize is the uint16 datagram payload limit, including the type prefix.
+	maxWirePayloadSize = 1<<16 - 1
 )
 
 type packetKind = byte
@@ -223,9 +225,16 @@ func (p *packet) writeTo(w io.Writer) (int, error) {
 // copyPacketToPool copies a gvisor packet into an owning packet with a 1-byte type prefix.
 // headroom reserves extra bytes before the prefix for framing headers (e.g. 2-byte datagram length).
 // The returned length is prefix + IP data, NOT including headroom. The PacketBuffer's
-// ref count is decremented before returning; the caller owns the returned packet.
+// ref count is decremented exactly once, including when nil is returned for a packet
+// that exceeds either the uint16 wire limit or the canonical 64 KiB read buffer,
+// including headroom. The caller owns a non-nil returned packet.
 func copyPacketToPool(pkt *stack.PacketBuffer, prefix byte, headroom int) *packet {
-	packet := newPacketFromPool(headroom + typePrefixLen + pkt.Size())
+	size := pkt.Size()
+	if size < 0 || typePrefixLen+size > maxWirePayloadSize || headroom+typePrefixLen+size > config.LargeBufferSize {
+		pkt.DecRef()
+		return nil
+	}
+	packet := newPacketFromPool(headroom + typePrefixLen + size)
 	buf := packet.data
 	// Copy straight from gvisor's section views into the pooled buffer. AsSlices aliases
 	// the views (no copy), so this is a single copy out; ToView().AsSlice() would first
