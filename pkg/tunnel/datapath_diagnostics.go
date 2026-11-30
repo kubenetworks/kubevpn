@@ -17,22 +17,23 @@ const (
 	dropRoutesFailed
 	dropInvalid
 	dropOversized
+	dropDispatchQueueFull
 )
 
-var dropReasonNames = [...]string{"route_missing", "all_routes_failed", "invalid", "oversized"}
+var dropReasonNames = [...]string{"route_missing", "all_routes_failed", "invalid", "oversized", "dispatch_queue_full"}
 
 const maxDropPeers = 128
 
 type datapathDropPeer struct {
-	pending [4]uint64
-	last    [4]time.Time
+	pending [5]uint64
+	last    [5]time.Time
 }
 
 type datapathDrops struct {
 	mu           sync.Mutex
-	counts       [4]uint64
+	counts       [5]uint64
 	peers        map[netip.Addr]datapathDropPeer
-	overflow     [4]uint64
+	overflow     [5]uint64
 	overflowLast time.Time
 }
 
@@ -87,10 +88,10 @@ func (d *datapathDrops) flush(ctx context.Context, now time.Time) {
 			d.peers[addr] = entry
 		}
 	}
-	var overflow [4]uint64
-	if now.Sub(d.overflowLast) >= 30*time.Second && d.overflow != ([4]uint64{}) {
+	var overflow [5]uint64
+	if now.Sub(d.overflowLast) >= 30*time.Second && d.overflow != ([5]uint64{}) {
 		overflow = d.overflow
-		d.overflow = [4]uint64{}
+		d.overflow = [5]uint64{}
 		d.overflowLast = now
 	}
 	d.mu.Unlock()
@@ -106,7 +107,7 @@ func (d *datapathDrops) flush(ctx context.Context, now time.Time) {
 		}
 	}
 }
-func (h *peerRegistry) reportRouteDrop(ctx context.Context, err error, peer net.IP) {
+func reportRouteWriteDrop(ctx context.Context, drops *datapathDrops, err error, peer net.IP) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
@@ -114,7 +115,11 @@ func (h *peerRegistry) reportRouteDrop(ctx context.Context, err error, peer net.
 	if errors.Is(err, errNoRoute) {
 		reason = dropRouteMissing
 	}
-	h.drops.report(ctx, reason, peer)
+	drops.report(ctx, reason, peer)
+}
+
+func (h *peerRegistry) reportRouteDrop(ctx context.Context, err error, peer net.IP) {
+	reportRouteWriteDrop(ctx, &h.drops, err, peer)
 }
 
 // Diagnostics have their own short state locks. Neither the sampler nor a writer

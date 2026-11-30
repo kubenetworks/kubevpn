@@ -139,6 +139,7 @@ SSH/port-forward TCP transport is still shared, so this is not an absolute liven
 | `pkg/tunnel/client.go` | `clientTransport`, pool dispatch and heartbeats |
 | `pkg/tunnel/slot.go`, `pkg/tunnel/attempt.go` | Queue/retry lifetime; single-connection ownership and joined pumps |
 | `pkg/tunnel/server_device.go` | `serverTransport` routing (`routeTun`/`routeTCPToTun`) |
+| `pkg/tunnel/route_dispatcher.go` | Per-destination server-TUN queues, workers, non-blocking admission, cancellation and final drain |
 | `pkg/tunnel/device_handler.go` | Role selection, `FatalOnReturn`, and `deviceSession` joined shutdown |
 | `pkg/tunnel/packet_io.go` | Shared framed socket reader and reusable packet owner |
 | `pkg/tunnel/server_runtime.go`, `route_table.go`, `route_writer.go` | Server composition root, route metadata, and write/fallback ownership |
@@ -167,6 +168,16 @@ current list/member before I/O, and remove failures only if those identities sti
 A stale write therefore cannot delete a replacement list or a re-added member. Neither
 `routeTable.mu` nor `ConnList.mu` spans socket writes, enqueue, or Close. Raw frame serialization
 uses a separate gate; buffered writers own their queue serialization.
+
+### Server-TUN Dispatcher Queue Contract
+
+`serverTransport.routeTun` never waits for a client socket or a full
+`bufferedTCP.ch`. It acquires a dispatcher-owned packet reference through a
+non-blocking send to that destination's 32-packet FIFO. The worker performs the
+existing route write and releases its reference; the shared caller releases its own
+reference after either outcome. Full queues report `dispatch_queue_full` for the
+destination. The channel is never closed: cancellation joins in-flight producers
+through the admission lock, then drains and releases all queued packets.
 
 **Cancellation and fallback**: `WriteToRoutePacket(ctx, dstKey, pkt)` cancels buffered queue
 admission without evicting a healthy conn. Cancellation while waiting for the raw gate or
