@@ -169,6 +169,24 @@ func TestResourceBudgetSamplerTransitions(t *testing.T) {
 	}
 }
 
+func TestResourceAccountActiveRouteDoesNotArmOrphanGrace(t *testing.T) {
+	controller := newResourceController(defaultResourceBudgetConfig(), nil)
+	defer controller.close()
+	scheduler := &lifetimeScheduler{timers: make(chan *lifetimeTimer, 1)}
+	controller.afterFunc = scheduler.after
+	key := string(net.IPv4(198, 18, 0, 46).To4())
+	account := &resourceAccount{key: key, high: controller.cfg.clientHigh, low: controller.cfg.clientLow}
+	controller.accounts.Store(key, account)
+	controller.armAccountLocked(account)
+	if account.timer != nil {
+		t.Fatal("active route account acquired an orphan timer during creation race")
+	}
+	controller.onRouteEmpty(key)
+	if timer := scheduler.next(t); timer == nil || account.timer == nil {
+		t.Fatal("last-route removal did not arm grace after the creation race")
+	}
+}
+
 func TestResourceAccountGraceReconnectAndFinalReclaim(t *testing.T) {
 	controller := newResourceController(resourceBudgetConfig{
 		clientHigh: 16 * 1024, clientLow: 8 * 1024,

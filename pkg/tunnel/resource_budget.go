@@ -354,7 +354,7 @@ func (c *resourceController) onRouteEmpty(key string) {
 }
 
 func (c *resourceController) armAccountLocked(account *resourceAccount) {
-	if account.timer != nil || account.state.Load()&accountClosed != 0 {
+	if account.timer != nil || !account.retiring || account.state.Load()&accountClosed != 0 {
 		return
 	}
 	account.epoch++
