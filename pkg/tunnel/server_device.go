@@ -3,8 +3,6 @@ package tunnel
 import (
 	"context"
 	"errors"
-
-	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
 // serverTransport is the traffic-manager (hub) half of the tun device. Packets read from the
@@ -45,12 +43,12 @@ func (t *serverTransport) routeOutbound(ctx context.Context, packet *packet) {
 	}
 }
 
-// routeTun drains tunInbound and writes each packet to the connection registered for its
-// destination IP in Router (with dead-conn fallback inside WriteToRoute).
+// routeTun drains tunInbound and dispatches each packet to its destination's
+// independent worker (with dead-conn fallback inside WriteToRoute).
 func (t *serverTransport) routeTun(ctx context.Context) {
-	stage := diagnosticStage(ctx, "route_dispatch", "tun", -1, 0)
-	defer stage.close()
 	defer drainPacketChan(t.dev.tunInbound)
+	// LIFO: stop and join dispatchers before draining the shared input queue.
+	defer t.hub.routeTable.stopDispatchers()
 	for {
 		select {
 		case packet := <-t.dev.tunInbound:
@@ -58,22 +56,11 @@ func (t *serverTransport) routeTun(ctx context.Context) {
 				return
 			}
 			dstKey := string(packet.dst)
-			// Canonical layout: type prefix already set by routeOutbound, length is type+IP.
-			// Hand the packet to the route by reference (zero-copy); the wire writer stamps
-			// the datagram length, the chosen conn takes a reference and we drop ours below.
-			token := stage.begin()
-			conn, err := t.hub.writer.writeToRoutePacket(ctx, dstKey, packet)
-			stage.finish(token, 1, packet.length, err == nil && ctx.Err() == nil)
-			if err != nil {
-				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-					reason := dropRoutesFailed
-					if errors.Is(err, errNoRoute) {
-						reason = dropRouteMissing
-					}
-					t.dev.drops.report(ctx, reason, packet.dst)
-				}
-			} else if plog.IsDebugEnabled(ctx) {
-				plog.G(ctx).Debugf("[TUN] Routed %s -> %s via %s", packet.src, packet.dst, conn.RemoteAddr())
+			err := t.hub.writer.dispatchFromTUN(ctx, dstKey, packet, &t.dev.drops)
+			if errors.Is(err, errClientDispatchQueueFull) {
+				t.dev.drops.report(ctx, dropDispatchQueueFull, packet.dst)
+			} else {
+				reportRouteWriteDrop(ctx, &t.dev.drops, err, packet.dst)
 			}
 			packet.release()
 		case <-ctx.Done():

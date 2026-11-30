@@ -17,12 +17,13 @@ const (
 	dropRoutesFailed
 	dropInvalid
 	dropOversized
+	dropDispatchQueueFull
 	dropBudgetClient
 	dropBudgetGlobal
 	dropReasonCount
 )
 
-var dropReasonNames = [...]string{"route_missing", "all_routes_failed", "invalid", "oversized", "budget_client", "budget_global"}
+var dropReasonNames = [...]string{"route_missing", "all_routes_failed", "invalid", "oversized", "dispatch_queue_full", "budget_client", "budget_global"}
 
 const maxDropPeers = 128
 
@@ -109,7 +110,7 @@ func (d *datapathDrops) flush(ctx context.Context, now time.Time) {
 		}
 	}
 }
-func (h *peerRegistry) reportRouteDrop(ctx context.Context, err error, peer net.IP) {
+func reportRouteWriteDrop(ctx context.Context, drops *datapathDrops, err error, peer net.IP) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
@@ -117,7 +118,11 @@ func (h *peerRegistry) reportRouteDrop(ctx context.Context, err error, peer net.
 	if errors.Is(err, errNoRoute) {
 		reason = dropRouteMissing
 	}
-	h.drops.report(ctx, reason, peer)
+	drops.report(ctx, reason, peer)
+}
+
+func (h *peerRegistry) reportRouteDrop(ctx context.Context, err error, peer net.IP) {
+	reportRouteWriteDrop(ctx, &h.drops, err, peer)
 }
 
 // Diagnostics have their own short state locks. Neither the sampler nor a writer

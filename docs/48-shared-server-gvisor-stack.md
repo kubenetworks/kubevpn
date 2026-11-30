@@ -175,6 +175,13 @@ Each client's `readFromEndpointWriteToRoute` is independent and uses
 membership mutex, so it does not serialize unrelated route operations. This does not
 promise isolation from shared process resources or the outer transport.
 
+The native server-TUN return path has the same isolation boundary. Its formerly
+shared synchronous `routeTun` write is now only a non-blocking demultiplexer into
+per-destination dispatchers. Each worker can apply backpressure to its own client,
+but a full 32-packet handoff queue drops only that client's packet and records
+`dispatch_queue_full`. Route removal cancels without waiting under route locks;
+`routeTun` joins all current and previously deleted workers during shutdown.
+
 Each `ConnList` snapshots member identities and validates them before I/O. Failure removal
 checks both list and member identity, so stale writes cannot remove re-added/replacement
 routes. Socket writes, enqueue, and Close run outside metadata locks. Buffered admission
