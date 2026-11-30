@@ -502,25 +502,46 @@ func TestDatapathDiagnosticsIntegration_DispatchWarningOutcome(t *testing.T) {
 			if _, err := io.ReadFull(e, make([]byte, 32)); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, time.Second, func() bool {
-				stage.mu.Lock()
-				defer stage.mu.Unlock()
-				return stage.token == 2 && !stage.active
-			}, "both dispatch outcomes recorded")
-			d.sample(ctx, now.Add(time.Millisecond))
-			d.sample(ctx, now.Add(2*time.Millisecond))
 			want := 0
 			if success {
 				want = 1
 			}
+			var secondStage *datapathStage
+			waitFor(t, time.Second, func() bool {
+				stage.mu.Lock()
+				firstDone := stage.token == 1 && !stage.active && stage.completed == uint64(want)
+				stage.mu.Unlock()
+				if !firstDone {
+					return false
+				}
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				for _, s := range d.stages {
+					if s == stage || s.name != "route_dispatch" {
+						continue
+					}
+					s.mu.Lock()
+					secondDone := s.token == 1 && !s.active && s.completed == 1
+					s.mu.Unlock()
+					if secondDone {
+						secondStage = s
+						return true
+					}
+				}
+				return false
+			}, "both per-destination dispatch outcomes recorded")
+			d.sample(ctx, now.Add(time.Millisecond))
+			d.sample(ctx, now.Add(2*time.Millisecond))
 			if got := strings.Count(logs.String(), "datapath_recovered stage=route_dispatch"); got != want {
 				t.Fatalf("warned success=%v recovered=%d want=%d: %s", success, got, want, logs.String())
 			}
-			stage.mu.Lock()
-			completed, packets, bytes := stage.completed, stage.packets, stage.bytes
-			stage.mu.Unlock()
-			if completed != uint64(1+want) || packets != completed || bytes != completed*30 {
-				t.Fatalf("inaccurate progress: completed=%d packets=%d bytes=%d", completed, packets, bytes)
+			for _, s := range []*datapathStage{stage, secondStage} {
+				s.mu.Lock()
+				completed, packets, bytes := s.completed, s.packets, s.bytes
+				s.mu.Unlock()
+				if packets != completed || bytes != completed*30 {
+					t.Fatalf("inaccurate per-destination progress: completed=%d packets=%d bytes=%d", completed, packets, bytes)
+				}
 			}
 			cancel()
 			lifetimeAwait(t, done, "dispatch completion")

@@ -18,6 +18,7 @@ type ConnList struct {
 	writeGate             chan struct{} // raw frame serialization, independent of membership
 	members               []*routeMember
 	gateStage, writeStage *datapathStage
+	dispatcher            *clientDispatcher // guarded by routeTable.mu, never ConnList.mu
 }
 
 // A fresh membership identity prevents an old write from removing a re-added conn.

@@ -20,6 +20,9 @@ type routeTable struct {
 	// destined to them are always handled by the local gvisor forwarder — see
 	// addRoute and dispatchServerDataPacket.
 	reserved map[string]struct{}
+
+	dispatchWG       sync.WaitGroup
+	dispatchStopping bool // guarded by mu; prevents Add racing final Wait
 }
 
 // routeIPKey normalizes ip to the same byte form route keys use: ParseIPFast yields a
@@ -134,6 +137,11 @@ func (hub *routeTable) deleteEmptyLocked(key string) {
 	if list := hub.routes[key]; list != nil {
 		list.gateStage.close()
 		list.writeStage.close()
+		if list.dispatcher != nil {
+			// Cancellation interrupts buffered admission. Never join here: the
+			// worker needs route locks to finish its current route lookup.
+			list.dispatcher.cancel()
+		}
 	}
 	delete(hub.routes, key)
 	hub.peers.onRouteEmptyLocked(key)

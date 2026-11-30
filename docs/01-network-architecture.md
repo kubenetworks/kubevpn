@@ -187,6 +187,18 @@ while preserving batching and concurrent business flows. It removes spare data-s
 in steady state; neither the old four-slot topology nor the new default eliminates head-of-line
 blocking in the shared outer SSH/port-forward TCP transport. No throughput gain is claimed here.
 
+### Server-TUN Return-Path Isolation
+
+The shared server `routeTun` performs only non-blocking admission to a lazy,
+per-destination dispatcher. Each dispatcher has one FIFO queue (32 packets) and one
+worker that uses the existing route writer and newest-connection selection. A full
+queue drops only that destination's current packet and records
+`dispatch_queue_full`; it never stalls packets for other clients, closes the
+connection, or evicts the route. Per-client gVisor output remains on its independent
+blocking-backpressure path. Dispatcher cancellation and final drain release all
+queued packet references, and `routeTun` joins all workers before its final input
+queue drain.
+
 ## Buffer Memory Layout
 
 Buffers are obtained from `sync.Pool` (64KB each) and laid out to minimize copies:
