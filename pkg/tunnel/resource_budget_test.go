@@ -52,6 +52,28 @@ func TestResourceBudgetHighLowWaterAndClientIsolation(t *testing.T) {
 	}
 }
 
+func TestResourceBudgetOversizedReservationDoesNotLatchShedding(t *testing.T) {
+	controller := newResourceController(resourceBudgetConfig{
+		clientHigh: 16 * 1024, clientLow: 8 * 1024,
+		globalHigh: 128 * 1024, globalLow: 96 * 1024,
+		grace: config.KeepAliveTime * 3, enforce: true,
+	}, nil)
+	defer controller.close()
+	key := string(net.IPv4(198, 18, 0, 6).To4())
+	if _, reason := controller.reserve(context.Background(), key, 32*1024); reason != budgetDropClient {
+		t.Fatalf("oversized reservation reason=%v, want client", reason)
+	}
+	account := controller.accountFor(key)
+	if account.outstanding() != 0 || account.state.Load()&accountShedding != 0 {
+		t.Fatal("rejected oversized reservation latched shedding with no charged bytes")
+	}
+	charged, reason := controller.reserve(context.Background(), key, 4*1024)
+	if reason != budgetDropNone {
+		t.Fatalf("normal reservation after oversized drop failed: %v", reason)
+	}
+	controller.refund(charged, 4*1024)
+}
+
 func TestResourceBudgetGlobalLimitAndRecovery(t *testing.T) {
 	cfg := resourceBudgetConfig{
 		clientHigh: 64 * 1024, clientLow: 32 * 1024,

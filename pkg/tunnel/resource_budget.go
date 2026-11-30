@@ -93,8 +93,17 @@ func reserveState(account *resourceAccount, bytes uint64, enforce bool) bool {
 		closed := current&accountClosed != 0
 		overHigh := bytes > account.high || used > account.high-bytes
 		overflow := bytes > accountBytesMask-used
-		if closed || overflow || (enforce && (current&accountShedding != 0 || overHigh)) {
-			if enforce && !closed {
+		if closed || overflow {
+			return false
+		}
+		if enforce && current&accountShedding != 0 {
+			return false
+		}
+		if enforce && overHigh {
+			// Drop an individually oversized packet without latching shedding when
+			// current usage is already at or below low water. Otherwise a zero-byte
+			// account could never make progress or recover.
+			if used > account.low {
 				account.state.Or(accountShedding)
 			}
 			return false
@@ -144,6 +153,19 @@ func (c *resourceController) reserve(ctx context.Context, key string, bytes uint
 		}
 		return account, budgetDropNone
 	}
+}
+
+func (c *resourceController) admitPacket(ctx context.Context, p *packet, key string) budgetDropReason {
+	if c == nil || p.budgetController != nil {
+		return budgetDropNone
+	}
+	bytes := uint64(len(p.data))
+	account, reason := c.reserve(ctx, key, bytes)
+	if reason != budgetDropNone {
+		return reason
+	}
+	p.attachBudget(c, account, bytes)
+	return budgetDropNone
 }
 
 func (c *resourceController) refund(account *resourceAccount, bytes uint64) {
