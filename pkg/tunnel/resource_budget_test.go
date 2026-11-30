@@ -1,13 +1,19 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
 func TestResourceBudgetHighLowWaterAndClientIsolation(t *testing.T) {
@@ -125,6 +131,42 @@ func TestResourceBudgetAccountingOnlyDoesNotDrop(t *testing.T) {
 		controller.refund(account, 4*1024)
 	}
 	controller.close()
+}
+
+func TestResourceBudgetSamplerTransitions(t *testing.T) {
+	controller := newResourceController(resourceBudgetConfig{
+		clientHigh: smallPacketBufferSize, clientLow: 0,
+		globalHigh: 128 * 1024, globalLow: 96 * 1024,
+		grace: config.KeepAliveTime * 3, enforce: true,
+	}, nil)
+	defer controller.close()
+	key := string(net.IPv4(198, 18, 0, 45).To4())
+	charged, reason := controller.reserve(context.Background(), key, smallPacketBufferSize)
+	if reason != budgetDropNone {
+		t.Fatal(reason)
+	}
+	if _, reason = controller.reserve(context.Background(), key, smallPacketBufferSize); reason != budgetDropClient {
+		t.Fatal("client did not enter shedding")
+	}
+	var output bytes.Buffer
+	ctx := plog.WithLogger(context.Background(), plog.GetLoggerForServer(int32(logrus.DebugLevel), &output))
+	now := time.Now()
+	controller.sample(ctx, now)
+	controller.sample(ctx, now)
+	if got := strings.Count(output.String(), "datapath_budget"); got != 1 {
+		t.Fatalf("enter transition logs=%d, want 1; output=%s", got, output.String())
+	}
+	controller.refund(charged, smallPacketBufferSize)
+	controller.sample(ctx, now.Add(31*time.Second))
+	text := output.String()
+	if got := strings.Count(text, "datapath_budget"); got != 2 {
+		t.Fatalf("total transition logs=%d, want 2; output=%s", got, text)
+	}
+	for _, want := range []string{"state=enter_shedding", "state=recover", "current_bytes=", "peak_bytes=", "high_bytes=", "low_bytes="} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("sampler output missing %q: %s", want, text)
+		}
+	}
 }
 
 func TestResourceAccountGraceReconnectAndFinalReclaim(t *testing.T) {

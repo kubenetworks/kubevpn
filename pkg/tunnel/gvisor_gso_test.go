@@ -35,7 +35,7 @@ func TestReadFromEndpoint_DropsOversizedPacket(t *testing.T) {
 
 	h := testTCPHandler(ctx, hub, netstack.NewStack)
 	endpoint := channel.New(10, uint32(config.DefaultMTU), tcpip.GetRandMacAddr())
-	go h.readFromEndpointWriteToRoute(ctx, endpoint)
+	go h.readFromEndpointWriteToRoute(ctx, endpoint, string(clientIP))
 
 	// Oversized: tunReserve + Size() > LargeBufferSize -> must be dropped.
 	oversized := stack.NewPacketBuffer(stack.PacketBufferOptions{

@@ -31,6 +31,13 @@ func (t *serverTransport) routines() []namedRoutine {
 // routeOutbound hands a packet read from the TUN to the route goroutine. IP data sits at buf[3:]
 // (pumpTun reserved buf[0:3] for the datagram length + type prefix), so routeTun can frame in place.
 func (t *serverTransport) routeOutbound(ctx context.Context, packet *packet) {
+	dstKey := string(packet.dst)
+	if t.hub.hasRoute(dstKey) {
+		if reason := t.hub.peers.resources.admitPacket(ctx, packet, dstKey); reason != budgetDropNone {
+			packet.release()
+			return
+		}
+	}
 	packet.setType(packetTypeToGvisor)
 	logIPPacket(ctx, "[TUN]", packet.ip())
 	if !diagnosticEnqueue(ctx, t.dev.tunInbound, packet, t.dev.enqueueStage) {

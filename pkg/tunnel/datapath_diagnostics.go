@@ -129,7 +129,8 @@ type datapathDiagnostics struct {
 	previous            time.Time // sampler-owned, like rotation
 	rotation            int
 	drops               *datapathDrops // installed before sampler startup
-	interval, threshold time.Duration  // immutable after startup; test seam
+	resources           *resourceController
+	interval, threshold time.Duration // immutable after startup; test seam
 }
 type datapathDiagnosticKey struct{}
 
@@ -378,6 +379,9 @@ func (d *datapathDiagnostics) sampleAt(ctx context.Context, now time.Time, nativ
 	}
 	if d.drops != nil {
 		d.drops.flush(ctx, now)
+	}
+	if d.resources != nil {
+		d.resources.sample(ctx, now)
 	}
 	gap := !d.previous.IsZero() && now.Sub(d.previous) > max(3*d.interval, d.threshold)
 	d.previous = now

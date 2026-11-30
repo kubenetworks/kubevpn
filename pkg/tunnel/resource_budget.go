@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
 const (
@@ -54,6 +55,10 @@ type resourceAccount struct {
 	epoch    uint64
 	retiring bool
 	expired  bool
+
+	// Sampler-only state, protected by resourceController.sampleMu.
+	reportedShedding  bool
+	lastTransitionLog time.Time
 }
 
 func (a *resourceAccount) outstanding() uint64 { return a.state.Load() & accountBytesMask }
@@ -69,6 +74,7 @@ type resourceController struct {
 	global    *resourceAccount
 	accounts  sync.Map
 	timerMu   sync.Mutex
+	sampleMu  sync.Mutex
 	afterFunc func(time.Duration, func()) graceTimer
 }
 
@@ -195,6 +201,43 @@ func (c *resourceController) report(ctx context.Context, reason int, key string)
 		peer = net.IP(key)
 	}
 	c.drops.report(ctx, reason, peer)
+}
+
+// sample emits transition logs outside packet hot paths. Drop counters remain
+// available even when repeated state changes fall inside the 30-second log
+// throttle window.
+func (c *resourceController) sample(ctx context.Context, now time.Time) {
+	c.sampleAccount(ctx, now, c.global)
+	c.accounts.Range(func(_, value any) bool {
+		c.sampleAccount(ctx, now, value.(*resourceAccount))
+		return true
+	})
+}
+
+func (c *resourceController) sampleAccount(ctx context.Context, now time.Time, account *resourceAccount) {
+	shedding := account.state.Load()&accountShedding != 0
+	c.sampleMu.Lock()
+	if account.reportedShedding == shedding || (!account.lastTransitionLog.IsZero() && now.Sub(account.lastTransitionLog) < 30*time.Second) {
+		c.sampleMu.Unlock()
+		return
+	}
+	account.reportedShedding = shedding
+	account.lastTransitionLog = now
+	c.sampleMu.Unlock()
+
+	scope, peer, event := "client", net.IP(account.key).String(), "recover"
+	if account.key == "" {
+		scope, peer = "global", "global"
+	}
+	if shedding {
+		event = "enter_shedding"
+	}
+	fields := []any{scope, peer, event, account.outstanding(), account.peak.Load(), account.high, account.low}
+	if shedding {
+		plog.G(ctx).Warnf("datapath_budget scope=%s peer_tun_ip=%s state=%s current_bytes=%d peak_bytes=%d high_bytes=%d low_bytes=%d", fields...)
+		return
+	}
+	plog.G(ctx).Debugf("datapath_budget scope=%s peer_tun_ip=%s state=%s current_bytes=%d peak_bytes=%d high_bytes=%d low_bytes=%d", fields...)
 }
 
 // accountFor returns the live account for key. New accounts discovered by data

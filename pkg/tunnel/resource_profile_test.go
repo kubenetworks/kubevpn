@@ -101,6 +101,20 @@ func runResourceProfileServer(ctx context.Context) error {
 		hub.bridge.stop()
 		handler.Close()
 	}()
+	defer func() {
+		hub.peers.resources.accounts.Range(func(_, value any) bool {
+			account := value.(*resourceAccount)
+			fmt.Printf("resource_budget_account peer_tun_ip=%s current_bytes=%d peak_bytes=%d high_bytes=%d low_bytes=%d\n", net.IP(account.key), account.outstanding(), account.peak.Load(), account.high, account.low)
+			return true
+		})
+		global := hub.peers.resources.global
+		fmt.Printf("resource_budget_global current_bytes=%d peak_bytes=%d high_bytes=%d low_bytes=%d\n", global.outstanding(), global.peak.Load(), global.high, global.low)
+		hub.peers.drops.mu.Lock()
+		clientDrops := hub.peers.drops.counts[dropBudgetClient]
+		globalDrops := hub.peers.drops.counts[dropBudgetGlobal]
+		hub.peers.drops.mu.Unlock()
+		fmt.Printf("resource_budget_drops client=%d global=%d\n", clientDrops, globalDrops)
+	}()
 	fmt.Printf("READY %s\n", listener.Addr())
 	go func() {
 		<-ctx.Done()

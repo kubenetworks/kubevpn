@@ -48,6 +48,7 @@ type peerRegistry struct {
 	diagnosticDone chan struct{}
 	nextConnID     uint64 // protected by mu; server-local identity
 	drops          datapathDrops
+	resources      *resourceController
 }
 
 // Start binds peers to the service, never to its first accepted connection.
@@ -57,6 +58,7 @@ func (h *peerRegistry) Start(ctx context.Context) {
 	if h.ctx == nil && !h.stopped {
 		h.diagnostics = newDatapathDiagnostics()
 		h.diagnostics.drops = &h.drops
+		h.diagnostics.resources = h.resources
 		h.ctx, h.cancel = context.WithCancel(withDatapathDiagnostics(ctx, h.diagnostics))
 		h.diagnosticDone = make(chan struct{})
 		h.workers.Add(1)
@@ -82,6 +84,9 @@ func (h *peerRegistry) Close() error {
 		cancel()
 	}
 	h.workers.Wait()
+	if h.resources != nil {
+		h.resources.close()
+	}
 	return nil
 }
 
@@ -148,7 +153,7 @@ func (h *peerRegistry) getOrCreateClientStack(srcKey string) *clientStack {
 	go func() {
 		defer close(outputDone)
 		defer netutil.HandleCrash()
-		h.readFromEndpointWriteToRoute(stackCtx, endpoint)
+		h.readFromEndpointWriteToRoute(stackCtx, endpoint, srcKey)
 	}()
 	go func() {
 		defer h.workers.Done()
@@ -175,6 +180,9 @@ func (h *peerRegistry) getOrCreateClientStack(srcKey string) *clientStack {
 func (h *peerRegistry) onRouteEmptyLocked(ipKey string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.resources != nil {
+		h.resources.onRouteEmpty(ipKey)
+	}
 	if cs := h.clients[ipKey]; cs != nil {
 		h.armGraceLocked(ipKey, cs)
 	}
@@ -183,6 +191,9 @@ func (h *peerRegistry) onRouteEmptyLocked(ipKey string) {
 func (h *peerRegistry) onRouteAddedLocked(ipKey string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.resources != nil {
+		h.resources.onRouteAdded(ipKey)
+	}
 	if cs := h.clients[ipKey]; cs != nil {
 		h.invalidateGraceLocked(cs)
 	}

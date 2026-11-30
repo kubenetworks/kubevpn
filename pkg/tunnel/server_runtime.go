@@ -19,6 +19,7 @@ func NewRouter() *Router {
 	table := &routeTable{routes: make(map[string]*ConnList)}
 	writer := &routeWriter{table: table}
 	peers := &peerRegistry{table: table, writer: writer, clients: make(map[string]*clientStack)}
+	peers.resources = newResourceController(defaultResourceBudgetConfig(), &peers.drops)
 	table.peers = peers
 	return &Router{serverRuntime: &serverRuntime{
 		routeTable: table,

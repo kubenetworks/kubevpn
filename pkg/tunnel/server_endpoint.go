@@ -23,7 +23,7 @@ import (
 // readFromEndpointWriteToRoute reads packets from a per-client gvisor stack's endpoint and
 // routes them to the correct client via Router. Each client has its own reader goroutine,
 // so blocking on a slow client only affects that client's stack.
-func (h *peerRegistry) readFromEndpointWriteToRoute(ctx context.Context, endpoint *channel.Endpoint) {
+func (h *peerRegistry) readFromEndpointWriteToRoute(ctx context.Context, endpoint *channel.Endpoint, srcKey string) {
 	stage := diagnosticStage(ctx, "route_dispatch", "server", -1, 0)
 	defer stage.close()
 	for ctx.Err() == nil {
@@ -33,9 +33,11 @@ func (h *peerRegistry) readFromEndpointWriteToRoute(ctx context.Context, endpoin
 		}
 		logStackPacket(ctx, "[gVISOR] ", sniffer.DirectionSend, pkt.NetworkProtocolNumber, pkt)
 
-		p := copyPacketToPool(pkt, packetTypeToTUN, datagramHeaderLen)
+		p, reason := copyPacketToPoolBudgeted(ctx, pkt, packetTypeToTUN, datagramHeaderLen, h.resources, srcKey)
 		if p == nil {
-			h.drops.report(ctx, dropOversized, nil)
+			if reason == budgetDropNone {
+				h.drops.report(ctx, dropOversized, nil)
+			}
 			continue
 		}
 		_, dstIP, _, parseErr := netutil.ParseIPFast(p.ip())
@@ -144,6 +146,10 @@ func (h *gvisorTCPHandler) dispatchServerDataPacket(ctx context.Context, conn ne
 		return true
 	}
 	packet.src, packet.dst = src, dst
+	if reason := h.resources.admitPacket(ctx, packet, string(src)); reason != budgetDropNone {
+		packet.release()
+		return true
+	}
 	inject.setPeer(src)
 	routeStage.setPeer(src)
 	if !h.table.addRoute(ctx, src, conn) {

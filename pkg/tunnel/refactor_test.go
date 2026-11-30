@@ -3,7 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/tunnel/internal/netstack"
+	"net"
 	"testing"
 	"time"
 
@@ -13,6 +13,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/tunnel/internal/netstack"
 )
 
 // --- copyPacketToPool: verify View.Release + pkt.DecRef ---
@@ -186,7 +187,7 @@ func TestReadFromEndpointWriteToRoute_DropsNoRoute(t *testing.T) {
 	h := testTCPHandler(ctx, hub, netstack.NewStack)
 	endpoint := channel.New(MaxSize, uint32(config.DefaultMTU), "")
 
-	go h.readFromEndpointWriteToRoute(ctx, endpoint)
+	go h.readFromEndpointWriteToRoute(ctx, endpoint, string(net.IPv4(198, 18, 0, 1).To4()))
 
 	// Send a packet to an IP with no route — reader should drop it and keep running.
 	ipv4Pkt := buildMinimalIPv4Packet()
