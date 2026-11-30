@@ -17,22 +17,25 @@ const (
 	dropRoutesFailed
 	dropInvalid
 	dropOversized
+	dropBudgetClient
+	dropBudgetGlobal
+	dropReasonCount
 )
 
-var dropReasonNames = [...]string{"route_missing", "all_routes_failed", "invalid", "oversized"}
+var dropReasonNames = [...]string{"route_missing", "all_routes_failed", "invalid", "oversized", "budget_client", "budget_global"}
 
 const maxDropPeers = 128
 
 type datapathDropPeer struct {
-	pending [4]uint64
-	last    [4]time.Time
+	pending [dropReasonCount]uint64
+	last    [dropReasonCount]time.Time
 }
 
 type datapathDrops struct {
 	mu           sync.Mutex
-	counts       [4]uint64
+	counts       [dropReasonCount]uint64
 	peers        map[netip.Addr]datapathDropPeer
-	overflow     [4]uint64
+	overflow     [dropReasonCount]uint64
 	overflowLast time.Time
 }
 
@@ -87,10 +90,10 @@ func (d *datapathDrops) flush(ctx context.Context, now time.Time) {
 			d.peers[addr] = entry
 		}
 	}
-	var overflow [4]uint64
-	if now.Sub(d.overflowLast) >= 30*time.Second && d.overflow != ([4]uint64{}) {
+	var overflow [dropReasonCount]uint64
+	if now.Sub(d.overflowLast) >= 30*time.Second && d.overflow != ([dropReasonCount]uint64{}) {
 		overflow = d.overflow
-		d.overflow = [4]uint64{}
+		d.overflow = [dropReasonCount]uint64{}
 		d.overflowLast = now
 	}
 	d.mu.Unlock()
