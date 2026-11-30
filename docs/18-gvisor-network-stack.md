@@ -206,9 +206,11 @@ Used by the TUN client→server connection to preserve packet boundaries. The ui
 allows **0..65535 payload bytes**, including any tunnel type prefix. The framing layer can
 represent an empty datagram; higher-level consumers may reject or ignore it.
 
-`readDatagramPacket` reads its two-byte header independently of the caller's payload
-storage. Insufficient storage returns `io.ErrShortBuffer`; because the header was consumed,
-the stream is unusable and the wrapper closes it. Oversize outbound payloads are rejected
+`ReadDatagram` reads its two-byte header independently of the payload storage. The
+`wire.Conn.ReadDatagram` method also accepts an allocator callback after the complete header arrives,
+so the tunnel can select a size class before reading the body without a second payload copy. Header
+and body remain under the same read lock. Insufficient storage returns `io.ErrShortBuffer`; because
+the header was consumed, the stream is unusable and the wrapper closes it. Oversize outbound payloads are rejected
 before writing. Specifically, `wire.Conn.Write` uses standalone storage for its
 maximum-size frame (**65537 bytes**), without returning that storage to `config.LPool`.
 This allocation contract belongs to the wrapper, not every framed-packet path. The uint16
@@ -259,8 +261,10 @@ Closed writers cannot be registered again.
 The data plane avoids per-packet allocation and copying via a single canonical buffer layout and a
 reference count. Every `Packet` wraps a pooled `[]byte` with reserved headroom so the wire frame can
 be stamped in place. Known-size construction selects the smallest of 4 KiB, 16 KiB, and 64 KiB
-(`config.LPool`) pools; unknown-size `packetReader` reads retain 64 KiB. Oversized storage is not
-returned to a pool. `copyPacketToPool` chooses a class using `headroom + typePrefixLen + pkt.Size()`
+(`config.LPool`) pools. Framed `packetReader` reads use the datagram length header to choose the same
+classes before reading the payload; an ordinary `net.Conn` without sized-read support retains the
+64 KiB fallback. Maximum-size wire frames use standalone storage. Oversized storage is not returned
+to a pool. `copyPacketToPool` chooses a class using `headroom + typePrefixLen + pkt.Size()`
 before releasing the gVisor packet. If the frame exceeds either the 65535-byte wire payload limit or
 the canonical 64 KiB read buffer (including headroom and type prefix), it returns nil after
 decrementing the source PacketBuffer exactly once; both client and server output pumps drop that packet
@@ -289,12 +293,13 @@ This is modeled on gvisor's chunk refcount (`buffer.View.Clone`/`Release`). Type
 `2` identifies control/heartbeat frames; `3..255` remain reserved.
 
 `packetReader` (`pkg/tunnel/packet_io.go`) is the only framed-socket-to-packet constructor for
-client/server data and control loops. It reads into the canonical `config.LPool` layout; packet
+client/server data and control loops. It reads into the canonical framing layout, using sized reads
+when the framing connection supports them and the 64 KiB `config.LPool` fallback otherwise. Packet
 metadata comes independently from `packetPool`, so every dispatch receives an independent owner.
 Channel success transfers the reference, failure releases it, and canonical pool Get/Put is
 centralized in `packet.go`. gVisor injection copies the raw IP slice with `buffer.MakeWithData`;
-the tunnel does not use `framing.Conn.ReadView` or expose gVisor View ownership across packet
-lifecycle boundaries. Client and server keep separate consume-packet dispatch functions, so routing,
+the tunnel does not expose gVisor View ownership across packet lifecycle boundaries. Client and
+server keep separate consume-packet dispatch functions, so routing,
 heartbeat correlation and gVisor policy do not leak into the shared reader.
 
 ## 8. Gvisor Stack
