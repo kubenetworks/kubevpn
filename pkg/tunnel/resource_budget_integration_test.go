@@ -209,3 +209,215 @@ func TestResourceBudgetServerPathsIntegration(t *testing.T) {
 		lifetimeAwait(t, done, "control cleanup")
 	})
 }
+
+func runResourceFloodCycle(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	hub := NewRouter()
+	cfg := resourceBudgetConfig{
+		clientHigh: 16 * 1024, clientLow: 8 * 1024,
+		globalHigh: 128 * 1024, globalLow: 96 * 1024,
+		grace: config.KeepAliveTime * 3, enforce: true,
+	}
+	controller := newResourceController(cfg, &hub.peers.drops)
+	hub.peers.resources = controller
+	handler := GvisorLocalTCPHandler(hub).(*gvisorTCPHandler)
+	handler.Start(ctx)
+	flooder := newResourceTestPeer(t, ctx, hub, net.IPv4(198, 18, 10, 1).To4(), false)
+	floodSink := newResourceTestPeer(t, ctx, hub, net.IPv4(198, 18, 10, 2).To4(), true)
+	normal := newResourceTestPeer(t, ctx, hub, net.IPv4(198, 18, 10, 3).To4(), false)
+	normalSink := newResourceTestPeer(t, ctx, hub, net.IPv4(198, 18, 10, 4).To4(), false)
+	floodAccount := controller.accountFor(string(flooder.ip))
+	defer func() {
+		floodSink.close()
+		normalSink.close()
+		normal.close()
+		flooder.close()
+		cancel()
+		handler.Close()
+		hub.bridge.stop()
+		for _, account := range []*resourceAccount{floodAccount, controller.global} {
+			if got := account.outstanding(); got != 0 {
+				t.Errorf("final charge key=%q bytes=%d", account.key, got)
+			}
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		sendResourcePacket(handler, ctx, flooder, floodSink)
+	}
+	if got := floodAccount.outstanding(); got != cfg.clientHigh {
+		t.Fatalf("flood outstanding=%d, want client high=%d", got, cfg.clientHigh)
+	}
+	if got := controller.global.outstanding(); got > cfg.globalHigh {
+		t.Fatalf("global outstanding=%d exceeds high=%d", got, cfg.globalHigh)
+	}
+	if controller.global.state.Load()&accountShedding != 0 {
+		t.Fatal("one flooder triggered global shedding")
+	}
+	sendResourcePacket(handler, ctx, normal, normalSink)
+	normalSink.peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, _, err := readDatagram(normalSink.peer)
+	if err != nil {
+		t.Fatalf("normal client blocked by flooder: %v", err)
+	}
+	floodSink.release()
+	awaitResourceChargeZero(t, floodAccount)
+	controller.drops.mu.Lock()
+	before := controller.drops.counts[dropBudgetClient]
+	controller.drops.mu.Unlock()
+	sendResourcePacket(handler, ctx, flooder, floodSink)
+	controller.drops.mu.Lock()
+	after := controller.drops.counts[dropBudgetClient]
+	controller.drops.mu.Unlock()
+	if after != before {
+		t.Fatal("client did not resume admission at low water")
+	}
+	awaitResourceChargeZero(t, floodAccount)
+}
+
+func TestResourceBudgetMultiClientFloodIsolationIntegration(t *testing.T) {
+	runResourceFloodCycle(t)
+}
+
+func assertResourceControlEcho(t *testing.T, ctx context.Context, handler *gvisorTCPHandler, ip net.IP) {
+	t.Helper()
+	peer, raw := batchTCPPair(t, false)
+	done := make(chan struct{})
+	go func() { handler.Handle(ctx, raw); close(done) }()
+	sendFramedPacket(peer, packetTypeControl, nil)
+	sendFramedPacket(peer, packetTypeControl, genEchoRequest(t, ip.String(), config.RouterIP.String()))
+	peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, reply, err := readDatagram(peer)
+	if err != nil || len(reply) == 0 {
+		t.Fatalf("control echo failed during business shedding: reply=%d err=%v", len(reply), err)
+	}
+	peer.Close()
+	lifetimeAwait(t, done, "control connection cleanup")
+}
+
+func TestResourceBudgetAggregateOverloadRecoveryIntegration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	hub := NewRouter()
+	cfg := resourceBudgetConfig{
+		clientHigh: 64 * 1024, clientLow: 32 * 1024,
+		globalHigh: 96 * 1024, globalLow: 48 * 1024,
+		grace: config.KeepAliveTime * 3, enforce: true,
+	}
+	controller := newResourceController(cfg, &hub.peers.drops)
+	hub.peers.resources = controller
+	handler := GvisorLocalTCPHandler(hub).(*gvisorTCPHandler)
+	handler.Start(ctx)
+	sources := make([]*resourceTestPeer, 3)
+	sinks := make([]*resourceTestPeer, 3)
+	accounts := make([]*resourceAccount, 3)
+	for i := 0; i < 3; i++ {
+		sources[i] = newResourceTestPeer(t, ctx, hub, net.IPv4(198, 18, 20, byte(2*i+1)).To4(), false)
+		sinks[i] = newResourceTestPeer(t, ctx, hub, net.IPv4(198, 18, 20, byte(2*i+2)).To4(), true)
+		accounts[i] = controller.accountFor(string(sources[i].ip))
+	}
+	defer func() {
+		for i := 2; i >= 0; i-- {
+			sinks[i].close()
+			sources[i].close()
+		}
+		cancel()
+		handler.Close()
+		hub.bridge.stop()
+		if got := controller.global.outstanding(); got != 0 {
+			t.Errorf("global final charge=%d", got)
+		}
+	}()
+	for i := 0; i < 3; i++ {
+		for packet := 0; packet < 16; packet++ {
+			sendResourcePacket(handler, ctx, sources[i], sinks[i])
+		}
+		if accounts[i].outstanding() > cfg.clientHigh {
+			t.Fatalf("client %d exceeded individual high: %d", i, accounts[i].outstanding())
+		}
+	}
+	if got := controller.global.outstanding(); got != cfg.globalHigh {
+		t.Fatalf("global outstanding=%d, want high=%d", got, cfg.globalHigh)
+	}
+	if controller.global.state.Load()&accountShedding == 0 {
+		t.Fatal("aggregate overload did not enter global shedding")
+	}
+	assertResourceControlEcho(t, ctx, handler, sources[0].ip)
+	for _, sink := range sinks {
+		sink.release()
+	}
+	awaitResourceChargeZero(t, controller.global)
+	controller.drops.mu.Lock()
+	before := controller.drops.counts[dropBudgetGlobal]
+	controller.drops.mu.Unlock()
+	sendResourcePacket(handler, ctx, sources[0], sinks[0])
+	controller.drops.mu.Lock()
+	after := controller.drops.counts[dropBudgetGlobal]
+	controller.drops.mu.Unlock()
+	if after != before {
+		t.Fatal("global admission did not recover at low water")
+	}
+	awaitResourceChargeZero(t, controller.global)
+}
+
+func TestResourceBudgetReconnectRetainsAccountIntegration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	hub := NewRouter()
+	cfg := resourceBudgetConfig{
+		clientHigh: 16 * 1024, clientLow: 8 * 1024,
+		globalHigh: 128 * 1024, globalLow: 96 * 1024,
+		grace: config.KeepAliveTime * 3, enforce: true,
+	}
+	controller := newResourceController(cfg, &hub.peers.drops)
+	scheduler := &lifetimeScheduler{timers: make(chan *lifetimeTimer, 8)}
+	controller.afterFunc = scheduler.after
+	hub.peers.resources = controller
+	handler := GvisorLocalTCPHandler(hub).(*gvisorTCPHandler)
+	handler.Start(ctx)
+	ip := net.IPv4(198, 18, 30, 1).To4()
+	sinkIP := net.IPv4(198, 18, 30, 2).To4()
+	original := newResourceTestPeer(t, ctx, hub, ip, false)
+	sink := newResourceTestPeer(t, ctx, hub, sinkIP, true)
+	account := controller.accountFor(string(ip))
+	defer func() {
+		sink.close()
+		original.close()
+		cancel()
+		handler.Close()
+		hub.bridge.stop()
+		if got := controller.global.outstanding(); got != 0 {
+			t.Errorf("global final charge=%d", got)
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		sendResourcePacket(handler, ctx, original, sink)
+	}
+	hub.RemoveRoutesByConn(ctx, original.conn)
+	stale := scheduler.next(t)
+	reconnect := newResourceTestPeer(t, ctx, hub, ip, false)
+	defer reconnect.close()
+	if got := controller.accountFor(string(ip)); got != account {
+		t.Fatal("same-IP reconnect created a second account")
+	}
+	if account.state.Load()&accountShedding == 0 || account.outstanding() != cfg.clientHigh {
+		t.Fatal("reconnect reset shedding or outstanding bytes")
+	}
+	stale.fn()
+	if current, ok := controller.accounts.Load(string(ip)); !ok || current != account {
+		t.Fatal("stale timer removed reconnected account")
+	}
+	sendResourcePacket(handler, ctx, reconnect, sink)
+	if account.outstanding() != cfg.clientHigh {
+		t.Fatal("shedding reconnect admitted new business data")
+	}
+	hub.RemoveRoutesByConn(ctx, reconnect.conn)
+	current := scheduler.next(t)
+	sink.release()
+	awaitResourceChargeZero(t, account)
+	if _, ok := controller.accounts.Load(string(ip)); !ok {
+		t.Fatal("zero-charge refund bypassed current grace timer")
+	}
+	current.fn()
+	if _, ok := controller.accounts.Load(string(ip)); ok {
+		t.Fatal("current grace timer did not reclaim zero-charge account")
+	}
+}
