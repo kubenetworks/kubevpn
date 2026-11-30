@@ -122,10 +122,14 @@ calling `runDaemon` for whichever is absent.
 1. Acquire the role's startup lock with `DaemonStartupLockTimeout` for waiters, then re-check
    `GetClient` because another CLI may have completed startup while this process waited. The lock
    is separate from the daemon's lifetime instance lock.
-2. If the probe fails but the PID is alive, preserve the PID/socket and return the probe error;
-   timeout is not process-death evidence. A version-mismatched process gets `DaemonExitTimeout` to
-   finish its cleanup before relaunch. The initial version-mismatch result is retained across the
-   second probe, which may observe only `Unavailable` while the old listener is already closed.
+2. If the probe fails but the PID is alive, preserve the PID/socket. Timeout is not process-death
+   evidence; non-`Unavailable` errors retain their fail-fast behavior. An `Unavailable` probe (for
+   example, a listener briefly refusing connections during restart) is retried every 50ms within a
+   bounded `DaemonProbeTimeout` window. Recovery returns the live client; persistent failure returns
+   the probe error without launching a duplicate. A version-mismatched process gets
+   `DaemonExitTimeout` to finish its cleanup before relaunch. The initial version-mismatch result is
+   retained across the second probe, which may observe only `Unavailable` while the old listener is
+   already closed.
 3. Snapshot the previous PID contents/modification time instead of deleting the file.
 4. Call the platform-specific `startDaemonProcess`, which launches via `pkg/daemon/elevate`
    (see [34-privilege-escalation.md](34-privilege-escalation.md)):

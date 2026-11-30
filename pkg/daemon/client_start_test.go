@@ -145,6 +145,66 @@ func runStartupHelper() error {
 		}
 		return nil
 	}
+	if mode == "startup-unavailable" {
+		sockPath := config.GetSockPath(isSudo)
+		listener, err := net.Listen("unix", sockPath)
+		if err != nil {
+			return err
+		}
+		listener.(*net.UnixListener).SetUnlinkOnClose(false)
+		if err = listener.Close(); err != nil {
+			return err
+		}
+		if err = writePIDToFile(isSudo); err != nil {
+			return err
+		}
+		before, err := os.ReadFile(config.GetPidPath(isSudo))
+		if err != nil {
+			return err
+		}
+		recovered := make(chan error, 1)
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			if err := os.Remove(sockPath); err != nil {
+				recovered <- err
+				return
+			}
+			lis, err := net.Listen("unix", sockPath)
+			if err != nil {
+				recovered <- err
+				return
+			}
+			s := grpc.NewServer()
+			hs := health.NewServer()
+			hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+			grpc_health_v1.RegisterHealthServer(s, hs)
+			rpc.RegisterDaemonServer(s, startupServer{})
+			go func() { _ = s.Serve(lis) }()
+			recovered <- nil
+		}()
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		runErr := runDaemon(ctx, exe, isSudo)
+		if recoveryErr := <-recovered; recoveryErr != nil {
+			return recoveryErr
+		}
+		after, readErr := os.ReadFile(config.GetPidPath(isSudo))
+		if readErr != nil || !bytes.Equal(before, after) {
+			return fmt.Errorf("live daemon PID changed: before=%q after=%q err=%v", before, after, readErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(os.Getenv("HOME"), "started")); !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("replacement process was launched: %v", statErr)
+		}
+		result := startupResult{}
+		if runErr != nil {
+			result.Error = runErr.Error()
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
+	}
 	if mode == "upgrade-exit-window" && len(os.Args) <= 1 {
 		listener, err := holdUnresponsiveSocket(isSudo)
 		if err != nil {

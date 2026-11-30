@@ -173,6 +173,25 @@ func TestIntegration_DaemonFailureEvidencePreservesState(t *testing.T) {
 	}
 }
 
+func TestIntegration_DaemonStartupUnavailableRecovers(t *testing.T) {
+	home := newDaemonTestHome(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0])
+	cmd.Env = daemonHelperEnv(home, "startup-unavailable")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("startup-unavailable helper failed: %v\n%s", err, output)
+	}
+	var result startupResult
+	if err = json.Unmarshal(output, &result); err != nil {
+		t.Fatalf("decode startup result %q: %v", output, err)
+	}
+	if result.Error != "" {
+		t.Fatalf("temporary unavailable daemon did not recover: %s", result.Error)
+	}
+}
+
 func TestIntegration_VersionRetirementExitWindow(t *testing.T) {
 	home := newDaemonTestHome(t)
 	t.Cleanup(func() { _ = os.WriteFile(filepath.Join(home, "stop"), nil, 0600) })
