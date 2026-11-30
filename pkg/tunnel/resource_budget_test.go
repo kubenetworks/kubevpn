@@ -191,7 +191,7 @@ func TestResourceAccountGraceReconnectAndFinalReclaim(t *testing.T) {
 	}
 	controller.onRouteAdded(key)
 	first.fn()
-	if current, ok := controller.accounts.Load(key); !ok || current != account || account.expired {
+	if current, ok := controller.accounts.Load(key); !ok || current != account || account.expired.Load() {
 		t.Fatal("stale grace callback retired reconnected account")
 	}
 	controller.onRouteEmpty(key)
@@ -211,6 +211,31 @@ func TestResourceAccountGraceReconnectAndFinalReclaim(t *testing.T) {
 	scheduler.next(t)
 	controller.refund(replacement, 4*1024)
 	controller.close()
+}
+
+func TestBufferedTCPBudgetAccountCache(t *testing.T) {
+	controller := newResourceController(defaultResourceBudgetConfig(), nil)
+	defer controller.close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	conn := newBufferedTCP(ctx, raw, nil)
+	defer func() { conn.Close(); conn.waitRun() }()
+	firstKey := string(net.IPv4(198, 18, 0, 77).To4())
+	first := resolveBudgetAccount(conn, controller, firstKey)
+	if cached := resolveBudgetAccount(conn, controller, firstKey); cached != first {
+		t.Fatal("same source did not reuse the connection account")
+	}
+	secondKey := string(net.IPv4(198, 18, 0, 78).To4())
+	second := resolveBudgetAccount(conn, controller, secondKey)
+	if second == first || second.key != secondKey {
+		t.Fatal("source change retained the wrong account")
+	}
+	first.state.Or(accountClosed)
+	if replacement := resolveBudgetAccount(conn, controller, firstKey); replacement == first || replacement.state.Load()&accountClosed != 0 {
+		t.Fatal("closed account generation was not refreshed")
+	}
 }
 
 func TestResourceBudgetDropReasonSlots(t *testing.T) {

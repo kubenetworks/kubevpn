@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -126,6 +128,9 @@ func TestResourceBudgetServerPathsIntegration(t *testing.T) {
 		sendFramedPacket(peer, packetTypeToGvisor, genEchoRequest(t, sourceIP.String(), config.RouterIP.String()))
 		lifetimeAwait(t, gated.entered, "gVisor echo write")
 		account := controller.accountFor(string(sourceIP))
+		if stack := handler.getOrCreateClientStack(string(sourceIP)); stack == nil || stack.account != account {
+			t.Fatal("client stack did not retain its canonical budget account")
+		}
 		if got := account.outstanding(); got != smallPacketBufferSize {
 			t.Fatalf("gVisor output charge=%d, want %d", got, smallPacketBufferSize)
 		}
@@ -419,5 +424,51 @@ func TestResourceBudgetReconnectRetainsAccountIntegration(t *testing.T) {
 	current.fn()
 	if _, ok := controller.accounts.Load(string(ip)); ok {
 		t.Fatal("current grace timer did not reclaim zero-charge account")
+	}
+}
+
+func TestDefaultResourceBudgetEnforcesMeasuredStaticLimits(t *testing.T) {
+	cfg := defaultResourceBudgetConfig()
+	if !cfg.enforce {
+		t.Fatal("production resource budgets must enforce static limits")
+	}
+	if cfg.clientHigh != 16<<20 || cfg.clientLow != 12<<20 ||
+		cfg.globalHigh != 128<<20 || cfg.globalLow != 96<<20 {
+		t.Fatalf("unexpected production budgets: %+v", cfg)
+	}
+	if cfg.clientHigh >= cfg.globalHigh || cfg.clientLow >= cfg.clientHigh || cfg.globalLow >= cfg.globalHigh {
+		t.Fatalf("invalid hysteresis or client/global relationship: %+v", cfg)
+	}
+}
+
+func TestResourceBudgetMemoryPlateauIntegration(t *testing.T) {
+	if os.Getenv(resourceProfileEnable) == "" {
+		t.Skip("set KUBEVPN_RESOURCE_PROFILE=1 for repeated resource stress")
+	}
+	runtime.GC()
+	var initial runtime.MemStats
+	runtime.ReadMemStats(&initial)
+	initialGoroutines := runtime.NumGoroutine()
+	previousHeap := initial.HeapInuse
+	previousGoroutines := initialGoroutines
+	monotonicHeap, monotonicGoroutines := true, true
+	for cycle := 0; cycle < 5; cycle++ {
+		runResourceFloodCycle(t)
+		runtime.GC()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		goroutines := runtime.NumGoroutine()
+		t.Logf("cycle=%d heap_inuse=%d goroutines=%d", cycle+1, stats.HeapInuse, goroutines)
+		if cycle > 0 {
+			monotonicHeap = monotonicHeap && stats.HeapInuse > previousHeap
+			monotonicGoroutines = monotonicGoroutines && goroutines > previousGoroutines
+		}
+		previousHeap, previousGoroutines = stats.HeapInuse, goroutines
+	}
+	if monotonicHeap && previousHeap > initial.HeapInuse {
+		t.Fatalf("heap increased at every cooldown: initial=%d final=%d", initial.HeapInuse, previousHeap)
+	}
+	if monotonicGoroutines && previousGoroutines > initialGoroutines {
+		t.Fatalf("goroutines increased at every cooldown: initial=%d final=%d", initialGoroutines, previousGoroutines)
 	}
 }

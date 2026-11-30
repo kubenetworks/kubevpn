@@ -65,7 +65,13 @@ func (hub *routeTable) isReserved(key string) bool {
 }
 
 func (hub *routeTable) addRoute(ctx context.Context, srcIP net.IP, conn net.Conn) bool {
-	key := string(srcIP)
+	return hub.addRouteKey(ctx, srcIP, conn, string(srcIP))
+}
+
+// addRouteKey is addRoute with an already canonical key. The framed server
+// dispatch reuses this key for budget admission and stack lookup, avoiding a
+// second allocation for the same source IP on every packet.
+func (hub *routeTable) addRouteKey(ctx context.Context, srcIP net.IP, conn net.Conn, key string) bool {
 	hub.mu.Lock()
 	// Guard: never learn a route for a hub-owned IP (e.g. the traffic manager's own
 	// Service ClusterIP). A packet carrying one as its source is a spoofed reply — a

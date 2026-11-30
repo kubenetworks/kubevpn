@@ -187,7 +187,7 @@ func TestReadFromEndpointWriteToRoute_DropsNoRoute(t *testing.T) {
 	h := testTCPHandler(ctx, hub, netstack.NewStack)
 	endpoint := channel.New(MaxSize, uint32(config.DefaultMTU), "")
 
-	go h.readFromEndpointWriteToRoute(ctx, endpoint, string(net.IPv4(198, 18, 0, 1).To4()))
+	go h.readFromEndpointWriteToRoute(ctx, endpoint, h.resources.accountFor(string(net.IPv4(198, 18, 0, 1).To4())))
 
 	// Send a packet to an IP with no route — reader should drop it and keep running.
 	ipv4Pkt := buildMinimalIPv4Packet()

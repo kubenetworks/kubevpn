@@ -302,6 +302,63 @@ the tunnel does not expose gVisor View ownership across packet lifecycle boundar
 server keep separate consume-packet dispatch functions, so routing,
 heartbeat correlation and gVisor policy do not leak into the shared reader.
 
+### 7.5 Server Resource Budgets (`resource_budget.go`)
+
+The server maintains one global byte account and one account per client TUN IP.
+`packet.budgetController`, `packet.budgetAccount`, and `packet.budgetBytes` attach at most
+one charge to an admitted business packet. The charge is the actual retained
+`len(packet.data)` allocation (4/16/64 KiB class), not merely the IP payload size. In
+particular, an unknown-size server-TUN read retains the 64 KiB class even when its IP
+payload is small.
+
+The lifecycle is one reservation, one final refund:
+
+```text
+admission → attach charge → route/queue/gVisor processing → final release → refund
+```
+
+Queue transfers and `acquire()` do not add charges. Server ingress charges the source
+client; direct client-to-client packets retain that source charge while queued for the
+destination. A server `clientStack` retains its canonical account for gVisor output, and
+server-TUN-origin packets charge the destination client. Control/heartbeat frames bypass
+business-budget shedding.
+
+The production static thresholds are:
+
+| Account | High water | Low water | Behavior |
+|---|---:|---:|---|
+| Per client | 16 MiB | 12 MiB | Reject only that client's new business packets while shedding |
+| Global | 128 MiB | 96 MiB | Reject new business admissions during aggregate overload |
+
+Below high water, existing blocking, cancellable backpressure is unchanged. A rejected
+packet is released without flushing already queued packets or evicting routes. Accounts
+leave shedding only after outstanding bytes reach low water. An individually oversized
+packet rejected while usage is already at or below low water does not latch shedding;
+otherwise a zero-byte account could never recover. The per-client limit is deliberately
+below the global limit so one flooder reaches its own budget first.
+
+Client and global state use packed atomic closed/shedding/byte fields and CAS reservation.
+Global failure rolls back the client reservation. Ordinary zero-charge refunds do not take
+the timer mutex. Source keys are reused across admission/route/stack lookup, each
+`clientStack` retains its output account, and each `bufferedTCP` caches the current source
+account; source changes and closed generations fall back to the canonical controller map.
+
+Accounts survive reconnects. Last-route removal arms `config.KeepAliveTime * 3` grace;
+route registration uses an active account without creating a spurious orphan timer.
+Timer epochs reject stale callbacks. Grace expiry with outstanding bytes leaves the
+account retiring, and final drain then closes it. A same-IP reconnect reactivates the
+account rather than obtaining a second allowance.
+
+`budget_client` and `budget_global` join the bounded drop collector. The existing datapath
+sampler emits rate-limited `datapath_budget` transition records with current/peak bytes and
+high/low thresholds; the packet hot path never formats logs. See
+[50](50-crossclient-throughput-diagnosis.md) for profile commands and measured evidence.
+
+The budget covers **tunnel-owned admitted packet buffers**, not gVisor TCP/UDP state,
+socket buffers, TUN read scratch before classification, Go runtime allocations, or every
+possible process OOM. Whole-process heap/goroutine and repeated-load tests remain
+necessary. It is not a defense against hostile connection floods or source-IP spoofing.
+
 ## 8. Gvisor Stack
 
 ### 8.1 Stack Creation

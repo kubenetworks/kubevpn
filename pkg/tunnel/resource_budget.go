@@ -39,7 +39,7 @@ func defaultResourceBudgetConfig() resourceBudgetConfig {
 	return resourceBudgetConfig{
 		clientHigh: 16 << 20, clientLow: 12 << 20,
 		globalHigh: 128 << 20, globalLow: 96 << 20,
-		grace: config.KeepAliveTime * 3, enforce: false,
+		grace: config.KeepAliveTime * 3, enforce: true,
 	}
 }
 
@@ -49,12 +49,13 @@ type resourceAccount struct {
 	state     atomic.Uint64
 	peak      atomic.Uint64
 
-	// Timer state is protected by resourceController.timerMu. The packed atomic
-	// state above closes admission independently of timer callbacks.
+	// Timer state is protected by resourceController.timerMu, except expired,
+	// which is atomic so an ordinary zero-charge refund can skip that mutex.
+	// The packed atomic state above closes admission independently of callbacks.
 	timer    graceTimer
 	epoch    uint64
 	retiring bool
-	expired  bool
+	expired  atomic.Bool
 
 	// Sampler-only state, protected by resourceController.sampleMu.
 	reportedShedding  bool
@@ -141,33 +142,60 @@ func refundState(account *resourceAccount, bytes uint64) uint64 {
 
 func (c *resourceController) reserve(ctx context.Context, key string, bytes uint64) (*resourceAccount, budgetDropReason) {
 	for {
-		if c.global.state.Load()&accountClosed != 0 {
-			return nil, budgetDropGlobal
-		}
 		account := c.accountFor(key)
-		if !reserveState(account, bytes, c.cfg.enforce) {
-			if account.state.Load()&accountClosed != 0 {
-				continue
-			}
-			c.report(ctx, dropBudgetClient, key)
-			return nil, budgetDropClient
+		reason := c.reserveAccount(ctx, account, bytes)
+		if reason == budgetDropClient && account.state.Load()&accountClosed != 0 {
+			continue
 		}
-		if !reserveState(c.global, bytes, c.cfg.enforce) {
-			c.refundClient(account, bytes)
-			c.report(ctx, dropBudgetGlobal, "")
-			return nil, budgetDropGlobal
+		if reason != budgetDropNone {
+			return nil, reason
 		}
 		return account, budgetDropNone
 	}
 }
 
+// reserveAccount charges an already resolved client identity. Per-client
+// gVisor stacks keep this pointer for their whole lifetime, avoiding a map
+// lookup on every output packet.
+func (c *resourceController) reserveAccount(ctx context.Context, account *resourceAccount, bytes uint64) budgetDropReason {
+	if c.global.state.Load()&accountClosed != 0 {
+		return budgetDropGlobal
+	}
+	if !reserveState(account, bytes, c.cfg.enforce) {
+		c.report(ctx, dropBudgetClient, account.key)
+		return budgetDropClient
+	}
+	if !reserveState(c.global, bytes, c.cfg.enforce) {
+		c.refundClient(account, bytes)
+		c.report(ctx, dropBudgetGlobal, "")
+		return budgetDropGlobal
+	}
+	return budgetDropNone
+}
+
+func resolveBudgetAccount(conn net.Conn, controller *resourceController, key string) *resourceAccount {
+	if controller == nil {
+		return nil
+	}
+	if buffered, ok := conn.(*bufferedTCP); ok {
+		return buffered.budgetAccountFor(controller, key)
+	}
+	return controller.accountFor(key)
+}
+
 func (c *resourceController) admitPacket(ctx context.Context, p *packet, key string) budgetDropReason {
-	if c == nil || p.budgetController != nil {
+	if c == nil {
+		return budgetDropNone
+	}
+	return c.admitPacketAccount(ctx, p, c.accountFor(key))
+}
+
+func (c *resourceController) admitPacketAccount(ctx context.Context, p *packet, account *resourceAccount) budgetDropReason {
+	if c == nil || account == nil || p.budgetController != nil {
 		return budgetDropNone
 	}
 	bytes := uint64(len(p.data))
-	account, reason := c.reserve(ctx, key, bytes)
-	if reason != budgetDropNone {
+	if reason := c.reserveAccount(ctx, account, bytes); reason != budgetDropNone {
 		return reason
 	}
 	p.attachBudget(c, account, bytes)
@@ -182,11 +210,11 @@ func (c *resourceController) refund(account *resourceAccount, bytes uint64) {
 }
 
 func (c *resourceController) refundClient(account *resourceAccount, bytes uint64) {
-	if refundState(account, bytes) != 0 {
+	if refundState(account, bytes) != 0 || !account.expired.Load() {
 		return
 	}
 	c.timerMu.Lock()
-	if account.expired {
+	if account.expired.Load() {
 		c.closeDrainedAccountLocked(account)
 	}
 	c.timerMu.Unlock()
@@ -301,7 +329,7 @@ func (c *resourceController) onRouteAdded(key string) {
 	defer c.timerMu.Unlock()
 	account.epoch++
 	account.retiring = false
-	account.expired = false
+	account.expired.Store(false)
 	if account.timer != nil {
 		account.timer.Stop()
 		account.timer = nil
@@ -321,7 +349,7 @@ func (c *resourceController) onRouteEmpty(key string) {
 		return
 	}
 	account.retiring = true
-	account.expired = false
+	account.expired.Store(false)
 	c.armAccountLocked(account)
 }
 
@@ -361,7 +389,7 @@ func (c *resourceController) expireAccount(expected *resourceAccount, epoch uint
 		return
 	}
 	expected.timer = nil
-	expected.expired = true
+	expected.expired.Store(true)
 	c.closeDrainedAccountLocked(expected)
 }
 
@@ -371,7 +399,7 @@ func (c *resourceController) close() {
 		account := value.(*resourceAccount)
 		c.timerMu.Lock()
 		account.retiring = true
-		account.expired = true
+		account.expired.Store(true)
 		account.epoch++
 		if account.timer != nil {
 			account.timer.Stop()

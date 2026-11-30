@@ -140,6 +140,31 @@ func runResourceProfileServer(ctx context.Context) error {
 	}
 }
 
+func runResourceProfileSink(ctx context.Context, t *testing.T, addr string, source net.IP) error {
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return fmt.Errorf("dial resource sink: %w", err)
+	}
+	defer conn.Close()
+	sendFramedPacket(conn, packetTypeToGvisor, genEchoRequest(t, source.String(), config.RouterIP.String()))
+	if err = conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return fmt.Errorf("set sink registration deadline: %w", err)
+	}
+	_, reply, err := readDatagram(conn)
+	if err != nil {
+		return fmt.Errorf("read sink registration echo: %w", err)
+	}
+	if len(reply) == 0 {
+		return fmt.Errorf("empty sink registration echo")
+	}
+	if err = conn.SetReadDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear sink registration deadline: %w", err)
+	}
+	fmt.Println("SINK READY")
+	<-ctx.Done()
+	return nil
+}
+
 func runResourceProfileClient(ctx context.Context, addr string, source net.IP, scenario string) error {
 	if addr == "" || source == nil {
 		return fmt.Errorf("client profile requires address and source IP")
@@ -173,7 +198,11 @@ func runResourceProfileClient(ctx context.Context, addr string, source net.IP, s
 			if scenario == "flood" {
 				payloadSize = 60_000
 			}
-			ip := buildIPv4Packet(source, config.RouterIP, make([]byte, payloadSize))
+			destination := config.RouterIP
+			if scenario == "flood" {
+				destination = net.IPv4(198, 18, 0, 99).To4()
+			}
+			ip := buildIPv4Packet(source, destination, make([]byte, payloadSize))
 			for runCtx.Err() == nil {
 				if _, err := osTun.Write(ip); err != nil {
 					return
@@ -224,6 +253,8 @@ func TestResourceProfileHelper(t *testing.T) {
 		err = runResourceProfileServer(ctx)
 	case "client":
 		err = runResourceProfileClient(ctx, os.Getenv(resourceProfileAddr), net.ParseIP(os.Getenv(resourceProfileIP)).To4(), scenario)
+	case "sink":
+		err = runResourceProfileSink(ctx, t, os.Getenv(resourceProfileAddr), net.ParseIP(os.Getenv(resourceProfileIP)).To4())
 	default:
 		err = fmt.Errorf("unknown resource profile role %q", role)
 	}
@@ -259,10 +290,30 @@ func TestResourceProfileSuite(t *testing.T) {
 			}
 			addr := strings.TrimSpace(strings.TrimPrefix(line, "READY "))
 			profileNames := []string{scenario + "-server"}
-			clientCount := 1
+			var sinkCmd *exec.Cmd
 			if scenario == "flood" {
-				clientCount = 3
+				sinkIP := "198.18.0.99"
+				profileNames = append(profileNames, scenario+"-sink-"+sinkIP)
+				sinkCmd = exec.Command(os.Args[0], "-test.run=^TestResourceProfileHelper$")
+				sinkCmd.Env = append(os.Environ(),
+					resourceProfileRole+"=sink", resourceProfileScene+"="+scenario,
+					resourceProfileDir+"="+dir, resourceProfileAddr+"="+addr,
+					resourceProfileIP+"="+sinkIP, resourceProfileName+"=sink-"+sinkIP,
+				)
+				sinkCmd.Stderr = os.Stderr
+				sinkStdout, pipeErr := sinkCmd.StdoutPipe()
+				if pipeErr != nil {
+					t.Fatal(pipeErr)
+				}
+				if err = sinkCmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				ready, readErr := bufio.NewReader(sinkStdout).ReadString('\n')
+				if readErr != nil || !strings.Contains(ready, "SINK READY") {
+					t.Fatalf("sink ready line %q: %v", ready, readErr)
+				}
 			}
+			clientCount := 1
 			clients := make([]*exec.Cmd, 0, clientCount)
 			for i := 0; i < clientCount; i++ {
 				ip := fmt.Sprintf("198.18.0.%d", i+2)
@@ -285,6 +336,11 @@ func TestResourceProfileSuite(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if sinkCmd != nil {
+				if err = sinkCmd.Wait(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			remaining, readErr := io.ReadAll(reader)
 			if readErr != nil {
 				t.Fatal(readErr)
@@ -293,6 +349,12 @@ func TestResourceProfileSuite(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("server resource output:\n%s", remaining)
+			if scenario == "flood" {
+				text := string(remaining)
+				if !strings.Contains(text, "resource_budget_drops") || strings.Contains(text, "resource_budget_drops client=0 global=0") {
+					t.Fatalf("flood did not exercise budget shedding: %s", text)
+				}
+			}
 			for _, name := range profileNames {
 				for _, suffix := range []string{".cpu.pprof", ".heap.pprof", ".goroutine.txt", ".meta.txt"} {
 					info, statErr := os.Stat(filepath.Join(dir, name+suffix))

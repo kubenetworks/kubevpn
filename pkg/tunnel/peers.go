@@ -21,6 +21,7 @@ type clientStack struct {
 	endpoint *channel.Endpoint
 	stack    *stack.Stack
 	cancel   context.CancelFunc
+	account  *resourceAccount
 
 	done chan struct{} // output loop and stack destruction have both completed
 
@@ -119,10 +120,15 @@ func (h *peerRegistry) getOrCreateClientStack(srcKey string) *clientStack {
 
 	s := h.newStack(stackCtx, sniffLink(stackCtx, endpoint, "[gVISOR] "))
 
+	var account *resourceAccount
+	if h.resources != nil {
+		account = h.resources.accountFor(srcKey)
+	}
 	cs = &clientStack{
 		endpoint: endpoint,
 		stack:    s,
 		cancel:   stackCancel,
+		account:  account,
 		done:     make(chan struct{}),
 	}
 	h.table.mu.Lock()
@@ -153,7 +159,7 @@ func (h *peerRegistry) getOrCreateClientStack(srcKey string) *clientStack {
 	go func() {
 		defer close(outputDone)
 		defer netutil.HandleCrash()
-		h.readFromEndpointWriteToRoute(stackCtx, endpoint, srcKey)
+		h.readFromEndpointWriteToRoute(stackCtx, endpoint, cs.account)
 	}()
 	go func() {
 		defer h.workers.Done()

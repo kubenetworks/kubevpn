@@ -307,8 +307,8 @@ func copyPacketToPool(pkt *stack.PacketBuffer, prefix byte, headroom int) *packe
 // copyPacketToPoolBudgeted reserves the exact buffer class before allocation.
 // Rejection decrements the source PacketBuffer once without constructing a
 // tunnel packet. Success transfers one charge to the returned packet.
-func copyPacketToPoolBudgeted(ctx context.Context, pkt *stack.PacketBuffer, prefix byte, headroom int, controller *resourceController, key string) (*packet, budgetDropReason) {
-	if controller == nil {
+func copyPacketToPoolBudgeted(ctx context.Context, pkt *stack.PacketBuffer, prefix byte, headroom int, controller *resourceController, account *resourceAccount) (*packet, budgetDropReason) {
+	if controller == nil || account == nil {
 		return copyPacketToPool(pkt, prefix, headroom), budgetDropNone
 	}
 	bufferLength, valid := packetPoolBufferLength(pkt, headroom)
@@ -316,7 +316,7 @@ func copyPacketToPoolBudgeted(ctx context.Context, pkt *stack.PacketBuffer, pref
 		return copyPacketToPool(pkt, prefix, headroom), budgetDropNone
 	}
 	bytes := uint64(bufferLength)
-	account, reason := controller.reserve(ctx, key, bytes)
+	reason := controller.reserveAccount(ctx, account, bytes)
 	if reason != budgetDropNone {
 		pkt.DecRef()
 		return nil, reason

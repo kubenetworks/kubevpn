@@ -73,12 +73,12 @@ func TestCopyPacketToPoolBudgetedAdmission(t *testing.T) {
 	}, nil)
 	defer controller.close()
 	key := string(net.IPv4(198, 18, 0, 9).To4())
+	account := controller.accountFor(key)
 	accepted := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, 1500))})
-	packet, reason := copyPacketToPoolBudgeted(context.Background(), accepted, packetTypeToTUN, datagramHeaderLen, controller, key)
+	packet, reason := copyPacketToPoolBudgeted(context.Background(), accepted, packetTypeToTUN, datagramHeaderLen, controller, account)
 	if reason != budgetDropNone || packet == nil {
 		t.Fatalf("budgeted copy failed: packet=%v reason=%v", packet != nil, reason)
 	}
-	account := controller.accountFor(key)
 	if account.outstanding() != smallPacketBufferSize || controller.global.outstanding() != smallPacketBufferSize {
 		t.Fatalf("copy charge client=%d global=%d", account.outstanding(), controller.global.outstanding())
 	}
@@ -87,7 +87,7 @@ func TestCopyPacketToPoolBudgetedAdmission(t *testing.T) {
 		t.Fatal("budgeted copy did not refund on final release")
 	}
 	rejected := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, 12_000))})
-	packet, reason = copyPacketToPoolBudgeted(context.Background(), rejected, packetTypeToTUN, datagramHeaderLen, controller, key)
+	packet, reason = copyPacketToPoolBudgeted(context.Background(), rejected, packetTypeToTUN, datagramHeaderLen, controller, account)
 	if packet != nil || reason != budgetDropClient {
 		t.Fatalf("over-budget copy: packet=%v reason=%v", packet != nil, reason)
 	}
