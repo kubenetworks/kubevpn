@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	_ "google.golang.org/grpc/resolver/dns"
 	_ "google.golang.org/grpc/resolver/passthrough"
+	"google.golang.org/grpc/status"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/grpcutil"
@@ -266,6 +268,11 @@ func runDaemonWithProbe(ctx context.Context, exe string, isSudo bool, initialPro
 		if !retiringVersion {
 			// A timeout or transient RPC error is not evidence that the process
 			// is dead. Preserve its PID and socket instead of launching a duplicate.
+			// A listener can briefly refuse connections while a live daemon restarts;
+			// give that state a short bounded window to become ready before failing.
+			if probeErr = waitForTransientDaemonClient(ctx, isSudo, probeErr); probeErr == nil {
+				return nil
+			}
 			return fmt.Errorf("%s daemon is running but client probe failed: %w", role, probeErr)
 		}
 		exitCtx, cancelExit := context.WithTimeout(ctx, config.DaemonExitTimeout)
@@ -299,6 +306,37 @@ func runDaemonWithProbe(ctx context.Context, exe string, isSudo bool, initialPro
 		return fmt.Errorf("failed to get %s daemon server client (%s): %w", role, diagnostics, err)
 	}
 	return nil
+}
+
+// waitForTransientDaemonClient retries only an Unavailable probe while the daemon
+// PID is alive. Other probe errors retain their existing fail-fast behavior. The
+// startup lock remains held, so recovery cannot race a duplicate process launch.
+func waitForTransientDaemonClient(ctx context.Context, isSudo bool, initialErr error) error {
+	if status.Code(initialErr) != codes.Unavailable {
+		return initialErr
+	}
+	retryCtx, cancel := context.WithTimeout(ctx, config.DaemonProbeTimeout)
+	defer cancel()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	probeErr := initialErr
+	for {
+		select {
+		case <-retryCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return probeErr
+		case <-ticker.C:
+		}
+		_, probeErr = getClientWithContext(retryCtx, isSudo)
+		if probeErr == nil {
+			return nil
+		}
+		if status.Code(probeErr) != codes.Unavailable {
+			return probeErr
+		}
+	}
 }
 
 type pidFileState struct {

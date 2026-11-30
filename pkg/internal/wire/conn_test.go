@@ -108,6 +108,19 @@ func framingNoPanicRead(t *testing.T, c net.Conn, b []byte) (n int, err error) {
 	return c.Read(b)
 }
 
+type datagramAllocatorReader interface {
+	ReadDatagram(func(int) []byte) (int, error)
+}
+
+func requireDatagramAllocatorReader(t *testing.T, conn net.Conn) datagramAllocatorReader {
+	t.Helper()
+	reader, ok := conn.(datagramAllocatorReader)
+	if !ok {
+		t.Fatal("framing connection does not expose sized datagram reads")
+	}
+	return reader
+}
+
 func TestFramingReadBoundaries(t *testing.T) {
 	for _, tls := range []bool{false, true} {
 		for _, size := range []int{0, 1, 65534, 65535} {
@@ -196,6 +209,83 @@ func TestReadDatagramGolden(t *testing.T) {
 	n, err = ReadDatagram(bytes.NewReader([]byte{0, 0}), nil)
 	if err != nil || n != 0 {
 		t.Fatalf("ReadDatagram empty n=%d err=%v, want 0/nil", n, err)
+	}
+}
+
+func TestFramingReadDatagramAllocator(t *testing.T) {
+	for _, size := range []int{0, 1, 1500, 65534, 65535} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			raw, peer := batchTCPPair(t, false)
+			_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+			c, _ := NewConn(context.Background(), &framingConn{Conn: raw, readLimit: 1})
+			defer c.Close()
+			payload := bytes.Repeat([]byte{0xab}, size)
+			frame := make([]byte, HeaderLen+size)
+			binary.BigEndian.PutUint16(frame, uint16(size))
+			copy(frame[HeaderLen:], payload)
+			go func() {
+				_, _ = peer.Write(frame[:1])
+				_, _ = peer.Write(append(frame[1:], 0, 1, 0xcd))
+			}()
+
+			var allocated []int
+			var got []byte
+			n, err := requireDatagramAllocatorReader(t, c).ReadDatagram(func(dataLength int) []byte {
+				allocated = append(allocated, dataLength)
+				got = make([]byte, dataLength)
+				return got
+			})
+			if err != nil || n != size || !bytes.Equal(got, payload) {
+				t.Fatalf("read n=%d err=%v payload-match=%v", n, err, bytes.Equal(got, payload))
+			}
+			if len(allocated) != 1 || allocated[0] != size {
+				t.Fatalf("allocator calls=%v, want exactly [%d]", allocated, size)
+			}
+			n, err = c.Read(make([]byte, 1))
+			if err != nil || n != 1 {
+				t.Fatalf("next frame n=%d err=%v", n, err)
+			}
+		})
+	}
+}
+
+func TestFramingReadDatagramAllocatorErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		wire           []byte
+		shortBuffer    bool
+		want           error
+		wantAllocCalls int
+	}{
+		{name: "header", wire: []byte{0}, want: io.ErrUnexpectedEOF},
+		{name: "body", wire: []byte{0, 3, 7}, want: io.ErrUnexpectedEOF, wantAllocCalls: 1},
+		{name: "short buffer", wire: []byte{0, 2, 7, 8}, shortBuffer: true, want: io.ErrShortBuffer, wantAllocCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, peer := batchTCPPair(t, false)
+			tracked := &framingConn{Conn: raw}
+			c, _ := NewConn(context.Background(), tracked)
+			defer c.Close()
+			_, _ = peer.Write(tc.wire)
+			_ = peer.Close()
+			calls := 0
+			_, err := requireDatagramAllocatorReader(t, c).ReadDatagram(func(dataLength int) []byte {
+				calls++
+				if tc.shortBuffer {
+					return make([]byte, dataLength-1)
+				}
+				return make([]byte, dataLength)
+			})
+			if err != tc.want {
+				t.Fatalf("got err=%v, want exact %v", err, tc.want)
+			}
+			if calls != tc.wantAllocCalls {
+				t.Fatalf("allocator calls=%d, want %d", calls, tc.wantAllocCalls)
+			}
+			if tracked.closes.Load() != 1 {
+				t.Fatal("framing error did not close transport")
+			}
+		})
 	}
 }
 

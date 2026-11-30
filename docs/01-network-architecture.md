@@ -77,7 +77,9 @@ IP packets are encapsulated in a custom datagram framing protocol over TLS/TCP. 
 
 The framing layer accepts uint16 payload lengths **0..65535**; tunnel payloads include the
 prefix within that length. `wire.ReadDatagram` reads the two-byte header into independent
-storage, then reads the body into the caller's buffer. An undersized buffer returns
+storage, then reads the body into the caller's buffer. `wire.Conn.ReadDatagram` additionally accepts
+an allocator callback, allowing tunnel packets to select their buffer class after the length header
+and before the body read; header and body stay under the same read lock. An undersized buffer returns
 `io.ErrShortBuffer`; the consumed header makes the stream unusable, so the framing wrapper
 closes it rather than trying to resume. Outbound payloads above 65535 are rejected before
 any write. Specifically, `wire.Conn.Write` uses standalone storage for its largest

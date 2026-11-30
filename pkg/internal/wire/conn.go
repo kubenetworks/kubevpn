@@ -54,6 +54,15 @@ func (c *Conn) operationError() error {
 }
 
 func (c *Conn) Read(b []byte) (int, error) {
+	return c.ReadDatagram(func(int) []byte { return b })
+}
+
+// ReadDatagram reads one frame using storage chosen after its length header arrives.
+// The allocator runs exactly once after a complete header and must return a slice
+// large enough for dataLength. Header and body remain under the same read lock;
+// every read error closes the damaged stream just like Read. The allocator retains
+// ownership of its storage and must reclaim it after both success and failure.
+func (c *Conn) ReadDatagram(allocate func(dataLength int) []byte) (int, error) {
 	if err := c.operationError(); err != nil {
 		return 0, err
 	}
@@ -62,7 +71,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 	if err := c.operationError(); err != nil {
 		return 0, err
 	}
-	n, err := ReadDatagram(c.Conn, b)
+	n, err := readDatagram(c.Conn, allocate)
 	if err != nil {
 		// The header may already be consumed. Never reuse a damaged stream.
 		if c.fault != nil {
@@ -126,11 +135,16 @@ func (c *Conn) Close() error {
 // On error the caller must terminate the stream, since a header or partial body
 // may already be consumed.
 func ReadDatagram(r io.Reader, b []byte) (int, error) {
+	return readDatagram(r, func(int) []byte { return b })
+}
+
+func readDatagram(r io.Reader, allocate func(dataLength int) []byte) (int, error) {
 	var header [HeaderLen]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return 0, err
 	}
 	dataLength := int(binary.BigEndian.Uint16(header[:]))
+	b := allocate(dataLength)
 	if dataLength > len(b) {
 		return 0, io.ErrShortBuffer
 	}

@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
@@ -10,6 +11,100 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	framing "github.com/wencaiwulue/kubevpn/v2/pkg/internal/wire"
 )
+
+type plainFramedConn struct{ net.Conn }
+
+func TestPacketReaderUsesWireSizeClasses(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		payloadSize int
+		wantBuffer  int
+		fallback    bool
+	}{
+		{name: "empty", payloadSize: 0, wantBuffer: testSmallBufferSize},
+		{name: "mtu", payloadSize: 1500, wantBuffer: testSmallBufferSize},
+		{name: "medium", payloadSize: 12000, wantBuffer: testMediumBufferSize},
+		{name: "large", payloadSize: 65000, wantBuffer: config.LargeBufferSize},
+		{name: "maximum wire payload", payloadSize: 1<<16 - 1, wantBuffer: config.LargeBufferSize + 1},
+		{name: "ordinary conn fallback", payloadSize: 1500, wantBuffer: config.LargeBufferSize, fallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			raw, peer := net.Pipe()
+			framed, _ := framing.NewConn(ctx, raw)
+			defer framed.Close()
+			defer peer.Close()
+			var conn net.Conn = framed
+			if tc.fallback {
+				conn = plainFramedConn{Conn: framed}
+			}
+			payload := bytes.Repeat([]byte{0x5a}, tc.payloadSize)
+			frame := make([]byte, framing.HeaderLen+len(payload))
+			binary.BigEndian.PutUint16(frame, uint16(len(payload)))
+			copy(frame[framing.HeaderLen:], payload)
+			go func() { _, _ = peer.Write(frame) }()
+
+			packet, err := (&packetReader{conn: conn}).read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer packet.release()
+			if len(packet.data) != tc.wantBuffer {
+				t.Fatalf("buffer=%d, want %d", len(packet.data), tc.wantBuffer)
+			}
+			if packet.length != len(payload) || !bytes.Equal(packet.data[datagramHeaderLen:datagramHeaderLen+packet.length], payload) {
+				t.Fatal("sized read changed payload or packet length")
+			}
+		})
+	}
+}
+
+func BenchmarkPacketReaderReadMTU(b *testing.B) {
+	for _, sized := range []bool{false, true} {
+		name := "legacy"
+		if sized {
+			name = "sized"
+		}
+		b.Run(name, func(b *testing.B) {
+			raw, peer := batchTCPPair(b, false)
+			framed, _ := framing.NewConn(context.Background(), raw)
+			var conn net.Conn = framed
+			if !sized {
+				conn = plainFramedConn{Conn: framed}
+			}
+			payload := bytes.Repeat([]byte{0x5a}, 1500)
+			frame := make([]byte, framing.HeaderLen+len(payload))
+			binary.BigEndian.PutUint16(frame, uint16(len(payload)))
+			copy(frame[framing.HeaderLen:], payload)
+			writerDone := make(chan struct{})
+			go func() {
+				defer close(writerDone)
+				for {
+					if _, err := peer.Write(frame); err != nil {
+						return
+					}
+				}
+			}()
+			defer func() {
+				_ = framed.Close()
+				_ = peer.Close()
+				<-writerDone
+			}()
+			reader := &packetReader{conn: conn}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				packet, err := reader.read()
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.ReportMetric(float64(len(packet.data)), "buffer_B")
+				packet.release()
+			}
+		})
+	}
+}
 
 func TestClientPacketReaderCompatibility(t *testing.T) {
 	for _, tc := range []struct {
