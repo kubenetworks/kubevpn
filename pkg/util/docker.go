@@ -170,28 +170,34 @@ func RunContainer(ctx context.Context, args []string) error {
 	return nil
 }
 
+var inspectContainer = ContainerInspect
+
 // WaitDockerContainerRunning polls until the named Docker container reaches the running state or exits.
 func WaitDockerContainerRunning(ctx context.Context, name string) error {
 	plog.G(ctx).Infof("Wait container %s to be running...", name)
-
-	const containerPollInterval = 1 * time.Second
-	for ctx.Err() == nil {
-		time.Sleep(containerPollInterval)
-		inspect, err := ContainerInspect(ctx, name)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		inspect, err := inspectContainer(ctx, name)
 		if err != nil {
 			return err
 		}
 		if inspect.State != nil && (inspect.State.Status == "exited" || inspect.State.Status == "dead" || inspect.State.Dead) {
-			err = fmt.Errorf("container status: %s", inspect.State.Status)
-			return err
+			return fmt.Errorf("container status: %s", inspect.State.Status)
 		}
 		if inspect.State != nil && inspect.State.Running {
-			break
+			plog.G(ctx).Infof("Container %s is running now", name)
+			return nil
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
 		}
 	}
-
-	plog.G(ctx).Infof("Container %s is running now", name)
-	return nil
 }
 
 // ContainerInspect returns the Docker inspect result for the named container.
