@@ -85,6 +85,12 @@ type packet struct {
 	refs        atomic.Int32
 	probeEpoch  uint64
 	probeQueued bool
+
+	// A packet carries at most one business-budget charge from admission until
+	// final release. Queue transfers and additional references do not add charges.
+	budgetController *resourceController
+	budgetAccount    *resourceAccount
+	budgetBytes      uint64
 }
 
 const (
@@ -100,6 +106,25 @@ var mediumPacketBufferPool = sync.Pool{New: func() any {
 }}
 
 var packetPool = sync.Pool{New: func() any { return new(packet) }}
+
+func (p *packet) attachBudget(controller *resourceController, account *resourceAccount, bytes uint64) {
+	if p.budgetController != nil || controller == nil || account == nil || bytes == 0 {
+		panic("invalid packet budget attachment")
+	}
+	p.budgetController = controller
+	p.budgetAccount = account
+	p.budgetBytes = bytes
+}
+
+func (p *packet) releaseBudget() {
+	controller, account, bytes := p.budgetController, p.budgetAccount, p.budgetBytes
+	p.budgetController = nil
+	p.budgetAccount = nil
+	p.budgetBytes = 0
+	if controller != nil {
+		controller.refund(account, bytes)
+	}
+}
 
 // acquire adds a reference to the packet's buffer. Pair every acquire with a release.
 // The caller must already hold a live reference; an object must never be acquired
@@ -118,6 +143,7 @@ func (p *packet) acquire() {
 func (p *packet) release() {
 	switch n := p.refs.Add(-1); {
 	case n == -1:
+		p.releaseBudget()
 		data := p.data
 		p.data = nil
 		p.length = 0
@@ -151,23 +177,43 @@ func newPacket(data []byte, length int, src net.IP, dst net.IP) *packet {
 	p.dst = dst
 	p.probeEpoch = 0
 	p.probeQueued = false
+	p.budgetController = nil
+	p.budgetAccount = nil
+	p.budgetBytes = 0
 	p.refs.Store(0)
 	return p
+}
+
+func packetBufferLength(size int) int {
+	switch {
+	case size <= smallPacketBufferSize:
+		return smallPacketBufferSize
+	case size <= mediumPacketBufferSize:
+		return mediumPacketBufferSize
+	case size <= config.LargeBufferSize:
+		return config.LargeBufferSize
+	default:
+		return size
+	}
+}
+
+func newPacketWithBufferLength(length int) *packet {
+	switch length {
+	case smallPacketBufferSize:
+		return newPacket(smallPacketBufferPool.Get().([]byte), 0, nil, nil)
+	case mediumPacketBufferSize:
+		return newPacket(mediumPacketBufferPool.Get().([]byte), 0, nil, nil)
+	case config.LargeBufferSize:
+		return newPacket(packetBufferFromPool(), 0, nil, nil)
+	default:
+		return newPacket(make([]byte, length), 0, nil, nil)
+	}
 }
 
 // newPacketFromPool allocates a packet buffer with room for size bytes. Buffers
 // returned to the pool retain the existing LPool ownership policy.
 func newPacketFromPool(size int) *packet {
-	switch {
-	case size <= smallPacketBufferSize:
-		return newPacket(smallPacketBufferPool.Get().([]byte), 0, nil, nil)
-	case size <= mediumPacketBufferSize:
-		return newPacket(mediumPacketBufferPool.Get().([]byte), 0, nil, nil)
-	case size <= config.LargeBufferSize:
-		return newPacket(packetBufferFromPool(), 0, nil, nil)
-	default:
-		return newPacket(make([]byte, size), 0, nil, nil)
-	}
+	return newPacketWithBufferLength(packetBufferLength(size))
 }
 
 func packetBufferFromPool() []byte {
@@ -228,13 +274,21 @@ func (p *packet) writeTo(w io.Writer) (int, error) {
 // ref count is decremented exactly once, including when nil is returned for a packet
 // that exceeds either the uint16 wire limit or the canonical 64 KiB read buffer,
 // including headroom. The caller owns a non-nil returned packet.
-func copyPacketToPool(pkt *stack.PacketBuffer, prefix byte, headroom int) *packet {
+func packetPoolBufferLength(pkt *stack.PacketBuffer, headroom int) (int, bool) {
 	size := pkt.Size()
 	if size < 0 || typePrefixLen+size > maxWirePayloadSize || headroom+typePrefixLen+size > config.LargeBufferSize {
+		return 0, false
+	}
+	return packetBufferLength(headroom + typePrefixLen + size), true
+}
+
+func copyPacketToPool(pkt *stack.PacketBuffer, prefix byte, headroom int) *packet {
+	bufferLength, valid := packetPoolBufferLength(pkt, headroom)
+	if !valid {
 		pkt.DecRef()
 		return nil
 	}
-	packet := newPacketFromPool(headroom + typePrefixLen + size)
+	packet := newPacketWithBufferLength(bufferLength)
 	buf := packet.data
 	// Copy straight from gvisor's section views into the pooled buffer. AsSlices aliases
 	// the views (no copy), so this is a single copy out; ToView().AsSlice() would first
@@ -248,6 +302,32 @@ func copyPacketToPool(pkt *stack.PacketBuffer, prefix byte, headroom int) *packe
 	pkt.DecRef()
 	packet.length = n + typePrefixLen
 	return packet
+}
+
+// copyPacketToPoolBudgeted reserves the exact buffer class before allocation.
+// Rejection decrements the source PacketBuffer once without constructing a
+// tunnel packet. Success transfers one charge to the returned packet.
+func copyPacketToPoolBudgeted(ctx context.Context, pkt *stack.PacketBuffer, prefix byte, headroom int, controller *resourceController, account *resourceAccount) (*packet, budgetDropReason) {
+	if controller == nil || account == nil {
+		return copyPacketToPool(pkt, prefix, headroom), budgetDropNone
+	}
+	bufferLength, valid := packetPoolBufferLength(pkt, headroom)
+	if !valid {
+		return copyPacketToPool(pkt, prefix, headroom), budgetDropNone
+	}
+	bytes := uint64(bufferLength)
+	reason := controller.reserveAccount(ctx, account, bytes)
+	if reason != budgetDropNone {
+		pkt.DecRef()
+		return nil, reason
+	}
+	packet := copyPacketToPool(pkt, prefix, headroom)
+	if packet == nil {
+		controller.refund(account, bytes)
+		return nil, budgetDropNone
+	}
+	packet.attachBudget(controller, account, bytes)
+	return packet, budgetDropNone
 }
 
 // logIPPacket logs one bare IP packet (no framing prefix) via gvisor's sniffer, which renders

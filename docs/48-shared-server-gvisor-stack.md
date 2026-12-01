@@ -196,6 +196,27 @@ the data channel. Server-role `tunHandler.FatalOnReturn` makes device completion
 for `endpoint.Serve`, which cancels and joins accepted handlers before closing service peers;
 ordinary TCP EOF is not fatal. Root-client completion remains owned by `network.Runtime`.
 
+### 6.2.1 Resource-budget isolation
+
+The service-owned `resourceController` adds per-client and global admitted-byte limits on
+top of per-client stacks and writer queues. `clientStack.account` is stable for the stack
+lifetime, while `bufferedTCP.budgetAccount` caches the current source identity and refreshes
+on source changes or closed generations. These are lookup caches only; `resourceController`
+remains the canonical owner of byte accounting and timer state.
+
+A flooding client reaches its own 16 MiB high water before the 128 MiB global limit, so its
+new business packets are dropped without closing routes or blocking other clients' stacks.
+Global shedding is reserved for aggregate overload. Existing queued packets drain normally,
+and low-water recovery does not require reconnecting. Control replies remain outside
+business-budget shedding, subject to the shared outer-transport limitation below.
+
+Route removal arms an independent account grace epoch. Accounts with outstanding packets
+survive expiry in retiring state until final release; same-IP reconnects reactivate them,
+so old/new connection generations cannot each obtain a fresh allowance. `peerRegistry.Close`
+joins owned workers before closing the controller. See
+[18](18-gvisor-network-stack.md#75-server-resource-budgets-resource_budgetgo) for accounting,
+ownership, thresholds, and the memory classes outside this budget.
+
 ### 6.3 Heartbeat independence
 
 `controlSlot` has its own queue and TCP conn, so heartbeat requests bypass the business queue.
@@ -213,6 +234,7 @@ type clientStack struct {
     endpoint   *channel.Endpoint
     stack      *stack.Stack
     cancel     context.CancelFunc
+    account    *resourceAccount // canonical budget identity for this stack
     done       chan struct{} // owned output loop + stack destruction completed
     graceTimer graceTimer
     graceEpoch uint64
@@ -227,6 +249,7 @@ type peerRegistry struct {
     mu       sync.Mutex
     clients  map[string]*clientStack
     workers  sync.WaitGroup // construction + output + destruction
+    resources *resourceController // global/per-client byte budgets and account grace
 }
 
 type gvisorTCPHandler struct {
@@ -250,6 +273,7 @@ type connSlot struct {
 | `pkg/tunnel/client.go` | controlSlot, blocking runConnPool, heartbeats via controlSlot |
 | `pkg/tunnel/slot.go`, `attempt.go` | Long-lived queue/retry loop; single-dial handshake, failure timestamp and joined pumps |
 | `pkg/tunnel/server_runtime.go`, `route_table.go`, `route_writer.go`, `bridge.go` | Runtime composition, route/member identity transactions and separately owned TUN bridge |
+| `pkg/tunnel/resource_budget.go` | Atomic byte accounts, overload hysteresis, and reconnect-safe account grace |
 | `pkg/internal/wire` | Framing, uint16 limits, damaged-stream closure and reusable batch socket writer |
 | `pkg/tunnel/internal/netstack` | Stateless stack construction and TCP/UDP/ICMP forwarders |
 
@@ -259,6 +283,10 @@ type connSlot struct {
 - 50 clients ≈ 100–200 MB; traffic manager pod (512 MB–1 GB) handles this comfortably
 - 2 conns per client by default (1 data + 1 control), down from the historical 4 data + 1 control
 - Each client: 1 stack reader goroutine (lightweight)
+- Tunnel-owned admitted packet buffers: 16 MiB high / 12 MiB low per client;
+  128 MiB high / 96 MiB low globally. These budgets are additional to the stack estimates
+  above and deliberately leave at least 384 MiB of the documented 512 MiB lower envelope
+  for non-tunnel allocations.
 
 ## 9. Related
 

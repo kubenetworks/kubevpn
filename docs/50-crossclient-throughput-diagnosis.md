@@ -423,6 +423,96 @@ nothing listens, and the 120 s idle deadline (`config.UDPSessionTimeout`) expire
 expiry now logs at debug level ("Idle session closed"); real relay failures keep error
 level ("Disconnected").
 
+## 2026-11-30: Resource profiles, static budgets, and matched benchmarks
+
+A separate historical report described a local CLI at 100% CPU followed by server OOM.
+The trigger and version were not retained. The work below does **not** claim to reproduce
+or root-cause that incident. It adds repeatable diagnostics and bounds tunnel-owned server
+packet bytes. The observed idle/reconnect CPU samples did not reproduce 100% CPU.
+
+### Profile and overload procedure
+
+`pkg/tunnel/resource_profile_test.go` runs server, client, and sink roles in independent
+helper processes. Every role writes CPU, heap, goroutine, and RFC3339-timestamp metadata;
+there is no production pprof listener. Run all scenarios with:
+
+```sh
+rm -rf /tmp/kubevpn-resource-profiles-after
+KUBEVPN_RESOURCE_PROFILE=1 \
+KUBEVPN_RESOURCE_PROFILE_DIR=/tmp/kubevpn-resource-profiles-after \
+  go test ./pkg/tunnel \
+  -run '^(TestResourceProfileSuite|TestResourceBudgetMemoryPlateauIntegration)$' \
+  -v -timeout=120s
+
+go tool pprof -top \
+  /tmp/kubevpn-resource-profiles-after/reconnect-client-198.18.0.2.cpu.pprof
+go tool pprof -top \
+  /tmp/kubevpn-resource-profiles-after/flood-server.heap.pprof
+```
+
+The flood scenario registers a real sink data connection and then stops reading it. One
+client sends 60,000-byte IP payloads to that sink, producing actual route/writer backlog
+instead of relying on malformed-packet drops. In the recorded enforcement run, the source
+reached **16,777,216 bytes** (its 16 MiB high water), emitted **511,165 `budget_client`
+drops**, and emitted **zero `budget_global` drops**. Counts vary by run; nonzero client
+shedding with zero global shedding is the assertion.
+
+Normal accounting peaks were **4 KiB idle** and **8 KiB during forced reconnects**, far
+below the 12 MiB client and 96 MiB global low-water values. Five flood/join/cooldown cycles
+ended with zero client/global charges, stable goroutine counts (2 in the test process), and
+HeapInuse of approximately **2.91–2.94 MiB** rather than a monotonic increase. These are
+fixture measurements, not a universal server RSS guarantee.
+
+Production thresholds and their coverage are documented in
+[18](18-gvisor-network-stack.md#75-server-resource-budgets-resource_budgetgo). The 128 MiB
+global high-water limit reserves at least 384 MiB of the documented 512 MiB lower server
+memory envelope for gVisor state, sockets, the Go runtime, and other allocations.
+
+### Matched throughput evidence
+
+Early sequential runs showed significant regressions on some paths. CPU/allocation profiles
+identified a duplicate source-key conversion and timer-mutex admission on every zero-charge
+release. The final implementation reuses source keys, skips that mutex for ordinary refunds,
+and caches accounts on `clientStack` and `bufferedTCP`. The final comparison used the same
+benchmark binary sources for baseline and current code, alternating one full matrix at a
+time so time-varying load affected both sides. Each side had ten 2-second samples per path.
+The exact artifacts were `/tmp/kubevpn-resource-final-baseline.txt`,
+`/tmp/kubevpn-resource-final-current.txt`, and `/tmp/kubevpn-resource-benchstat.txt`.
+
+Reproduce the matrix with two checkouts assigned to `BASELINE_REPO` and `CURRENT_REPO`:
+
+```sh
+for i in {1..10}; do
+  go -C "$BASELINE_REPO" test ./pkg/tunnel -run '^$' \
+    -bench '^BenchmarkCrossClientThroughput$' -benchmem -benchtime=2s -count=1 \
+    >> /tmp/kubevpn-resource-final-baseline.txt
+  go -C "$CURRENT_REPO" test ./pkg/tunnel -run '^$' \
+    -bench '^BenchmarkCrossClientThroughput$' -benchmem -benchtime=2s -count=1 \
+    >> /tmp/kubevpn-resource-final-current.txt
+done
+"$(go env GOPATH)/bin/benchstat" \
+  /tmp/kubevpn-resource-final-baseline.txt \
+  /tmp/kubevpn-resource-final-current.txt
+```
+
+| Path | sec/op p-value | Interpretation |
+|---|---:|---|
+| A→B, 1 flow | 0.143 | No significant regression |
+| A→cluster, 1 flow | 0.218 | No significant regression |
+| A→B, 8 flows | 0.529 | No significant regression |
+| A→cluster, 8 flows | 0.247 | No significant regression |
+| Obfuscated A→B, 1 flow | 0.739 | No significant regression |
+| Obfuscated A→cluster, 1 flow | 0.436 | No significant regression |
+| Obfuscated A→B, 8 flows | 0.739 | No significant regression |
+| Obfuscated A→cluster, 8 flows | 0.436 | No significant regression |
+
+The geomean changed by **+0.38% sec/op**, **-0.40% B/s**, and **-0.06% B/op**;
+`allocs/op` fell by **4.44%** overall, with significant reductions on several cluster paths
+and no significant increase on any path. All throughput comparisons had `n=10`. Earlier
+non-interleaved regressions are not hidden by these results; they motivated the hot-path
+changes and the final alternating methodology. This remains clean-loopback evidence on
+Apple M1 Pro darwin/arm64, not a WAN, real-TUN, or production throughput guarantee.
+
 ## Remaining work
 
 - **CI minikube e2e** (real RTT): `iperf3` A→B single-stream vs `-P 8`, and A→cluster, on both

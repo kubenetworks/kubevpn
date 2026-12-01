@@ -18,22 +18,25 @@ const (
 	dropInvalid
 	dropOversized
 	dropDispatchQueueFull
+	dropBudgetClient
+	dropBudgetGlobal
+	dropReasonCount
 )
 
-var dropReasonNames = [...]string{"route_missing", "all_routes_failed", "invalid", "oversized", "dispatch_queue_full"}
+var dropReasonNames = [...]string{"route_missing", "all_routes_failed", "invalid", "oversized", "dispatch_queue_full", "budget_client", "budget_global"}
 
 const maxDropPeers = 128
 
 type datapathDropPeer struct {
-	pending [5]uint64
-	last    [5]time.Time
+	pending [dropReasonCount]uint64
+	last    [dropReasonCount]time.Time
 }
 
 type datapathDrops struct {
 	mu           sync.Mutex
-	counts       [5]uint64
+	counts       [dropReasonCount]uint64
 	peers        map[netip.Addr]datapathDropPeer
-	overflow     [5]uint64
+	overflow     [dropReasonCount]uint64
 	overflowLast time.Time
 }
 
@@ -88,10 +91,10 @@ func (d *datapathDrops) flush(ctx context.Context, now time.Time) {
 			d.peers[addr] = entry
 		}
 	}
-	var overflow [5]uint64
-	if now.Sub(d.overflowLast) >= 30*time.Second && d.overflow != ([5]uint64{}) {
+	var overflow [dropReasonCount]uint64
+	if now.Sub(d.overflowLast) >= 30*time.Second && d.overflow != ([dropReasonCount]uint64{}) {
 		overflow = d.overflow
-		d.overflow = [5]uint64{}
+		d.overflow = [dropReasonCount]uint64{}
 		d.overflowLast = now
 	}
 	d.mu.Unlock()
@@ -131,7 +134,8 @@ type datapathDiagnostics struct {
 	previous            time.Time // sampler-owned, like rotation
 	rotation            int
 	drops               *datapathDrops // installed before sampler startup
-	interval, threshold time.Duration  // immutable after startup; test seam
+	resources           *resourceController
+	interval, threshold time.Duration // immutable after startup; test seam
 }
 type datapathDiagnosticKey struct{}
 
@@ -380,6 +384,9 @@ func (d *datapathDiagnostics) sampleAt(ctx context.Context, now time.Time, nativ
 	}
 	if d.drops != nil {
 		d.drops.flush(ctx, now)
+	}
+	if d.resources != nil {
+		d.resources.sample(ctx, now)
 	}
 	gap := !d.previous.IsZero() && now.Sub(d.previous) > max(3*d.interval, d.threshold)
 	d.previous = now

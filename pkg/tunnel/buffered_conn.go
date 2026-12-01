@@ -23,6 +23,7 @@ type bufferedTCP struct {
 	closeErr                 error
 	onStop                   func(*bufferedTCP) // immutable, installed before run starts
 	enqueueStage, writeStage *datapathStage
+	budgetAccount            atomic.Pointer[resourceAccount]
 }
 
 func newBufferedTCP(ctx context.Context, conn net.Conn, onStop func(*bufferedTCP)) *bufferedTCP {
@@ -33,6 +34,21 @@ func newBufferedTCP(ctx context.Context, conn net.Conn, onStop func(*bufferedTCP
 	c.writeStage.setQueue(c.ch)
 	go c.run(ctx)
 	return c
+}
+
+// budgetAccountFor caches the current source account on this data connection.
+// A source change or closed generation falls back to the canonical controller
+// map, preserving multi-source connections and reconnect lifecycle semantics.
+func (c *bufferedTCP) budgetAccountFor(controller *resourceController, key string) *resourceAccount {
+	if controller == nil {
+		return nil
+	}
+	if cached := c.budgetAccount.Load(); cached != nil && cached.key == key && cached.state.Load()&accountClosed == 0 {
+		return cached
+	}
+	account := controller.accountFor(key)
+	c.budgetAccount.Store(account)
+	return account
 }
 
 // writePacket transfers one reference only on success. The read lock joins an
