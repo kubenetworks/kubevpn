@@ -55,7 +55,7 @@ func GetVolume(ctx context.Context, clientset kubernetes.Interface, f util.Facto
 			if err != nil {
 				return nil, err
 			}
-			err = copyOptions.Run()
+			err = copyOptions.RunContext(ctx)
 			if err != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "Failed to download volume %s path %s to %s, err: %v, ignore...\n", volumeMount.Name, remotePath, localPath, err)
 				continue

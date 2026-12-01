@@ -19,7 +19,6 @@ import (
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
-	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
@@ -34,7 +33,8 @@ type CopyOptions struct {
 	Clientset         kubernetes.Interface
 	ExecParentCmdName string
 
-	args []string
+	args     []string
+	executor exec.RemoteExecutor
 
 	genericiooptions.IOStreams
 }
@@ -119,8 +119,13 @@ func (o *CopyOptions) Validate() error {
 	return nil
 }
 
-// Run performs the execution
+// Run performs the copy using a background operation for compatibility.
 func (o *CopyOptions) Run() error {
+	return o.RunContext(context.Background())
+}
+
+// RunContext performs the copy and cancels remote I/O and retry waits with ctx.
+func (o *CopyOptions) RunContext(ctx context.Context) error {
 	srcSpec, err := extractFileSpec(o.args[0])
 	if err != nil {
 		return err
@@ -138,10 +143,10 @@ func (o *CopyOptions) Run() error {
 	}
 
 	if len(srcSpec.PodName) != 0 {
-		return o.copyFromPod(srcSpec, destSpec)
+		return o.retryCopyFromPod(ctx, srcSpec, destSpec.File.(localPath))
 	}
 	if len(destSpec.PodName) != 0 {
-		return o.copyToPod(srcSpec, destSpec, &exec.ExecOptions{})
+		return o.copyToPod(ctx, srcSpec, destSpec, &exec.ExecOptions{})
 	}
 	return fmt.Errorf("one of src or dest must be a remote file specification")
 }
@@ -150,7 +155,7 @@ func (o *CopyOptions) Run() error {
 // determines if the provided destination path exists on the
 // pod. If the destination path does not exist or is _not_ a
 // directory, an error is returned with the exit code received.
-func (o *CopyOptions) checkDestinationIsDir(dest fileSpec) error {
+func (o *CopyOptions) checkDestinationIsDir(ctx context.Context, dest fileSpec) error {
 	options := &exec.ExecOptions{
 		StreamOptions: exec.StreamOptions{
 			IOStreams: genericiooptions.IOStreams{
@@ -162,14 +167,13 @@ func (o *CopyOptions) checkDestinationIsDir(dest fileSpec) error {
 			PodName:   dest.PodName,
 		},
 
-		Command:  []string{"test", "-d", dest.File.String()},
-		Executor: &exec.DefaultRemoteExecutor{},
+		Command: []string{"test", "-d", dest.File.String()},
 	}
 
-	return o.execute(options)
+	return o.execute(ctx, options)
 }
 
-func (o *CopyOptions) copyToPod(src, dest fileSpec, options *exec.ExecOptions) error {
+func (o *CopyOptions) copyToPod(ctx context.Context, src, dest fileSpec, options *exec.ExecOptions) error {
 	if _, err := os.Stat(src.File.String()); err != nil {
 		return fmt.Errorf("%s doesn't exist in local filesystem", src.File)
 	}
@@ -178,17 +182,18 @@ func (o *CopyOptions) copyToPod(src, dest fileSpec, options *exec.ExecOptions) e
 	srcFile := src.File.(localPath)
 	destFile := dest.File.(remotePath)
 
-	if err := o.checkDestinationIsDir(dest); err == nil {
+	if err := o.checkDestinationIsDir(ctx, dest); err == nil {
 		// If no error, dest.File was found to be a directory.
 		// Copy specified src into it
 		destFile = destFile.Join(srcFile.Base())
 	}
 
-	go func(src localPath, dest remotePath, writer io.WriteCloser) {
-		defer writer.Close()
+	go func(src localPath, dest remotePath, writer *io.PipeWriter) {
 		if err := makeTar(src, dest, writer); err != nil {
-			plog.G(context.Background()).Errorf("Error making tar: %v", err)
+			_ = writer.CloseWithError(fmt.Errorf("local tar: %w", err))
+			return
 		}
+		_ = writer.Close()
 	}(srcFile, destFile, writer)
 	var cmdArr []string
 
@@ -215,82 +220,37 @@ func (o *CopyOptions) copyToPod(src, dest fileSpec, options *exec.ExecOptions) e
 	}
 
 	options.Command = cmdArr
-	options.Executor = &exec.DefaultRemoteExecutor{}
-	return o.execute(options)
+	return o.execute(ctx, options)
 }
 
-func (o *CopyOptions) copyFromPod(src, dest fileSpec) error {
-	reader := newTarPipe(src, o)
+func (o *CopyOptions) copyFromPod(ctx context.Context, src fileSpec, dest localPath) error {
+	attemptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reader, writer := io.Pipe()
 	srcFile := src.File.(remotePath)
-	destFile := dest.File.(localPath)
-	// remove extraneous path shortcuts - these could occur if a path contained extra "../"
-	// and attempted to navigate beyond "/" in a remote filesystem
 	prefix := stripPathShortcuts(srcFile.StripSlashes().Clean().String())
-	return o.untarAll(prefix, destFile, reader)
-}
-
-// TarPipe streams tar data from a remote pod with automatic retry on connection loss.
-type TarPipe struct {
-	src       fileSpec
-	o         *CopyOptions
-	reader    *io.PipeReader
-	outStream *io.PipeWriter
-	bytesRead uint64
-	retries   int
-}
-
-func newTarPipe(src fileSpec, o *CopyOptions) *TarPipe {
-	t := new(TarPipe)
-	t.src = src
-	t.o = o
-	t.initReadFrom(0)
-	return t
-}
-
-func (t *TarPipe) initReadFrom(n uint64) {
-	t.reader, t.outStream = io.Pipe()
 	options := &exec.ExecOptions{
 		StreamOptions: exec.StreamOptions{
-			IOStreams: genericiooptions.IOStreams{
-				In:     nil,
-				Out:    t.outStream,
-				ErrOut: t.o.Out,
-			},
-
-			Namespace: t.src.PodNamespace,
-			PodName:   t.src.PodName,
+			IOStreams: genericiooptions.IOStreams{Out: writer, ErrOut: o.ErrOut},
+			Namespace: src.PodNamespace,
+			PodName:   src.PodName,
 		},
-
-		Command:  []string{"tar", "cfh", "-", t.src.File.String()},
-		Executor: &exec.DefaultRemoteExecutor{},
+		Command: []string{"tar", "cfh", "-", src.File.String()},
 	}
-	if t.o.MaxTries != 0 {
-		options.Command = []string{"sh", "-c", fmt.Sprintf("tar cfh - %s | tail -c+%d", t.src.File, n)}
-	}
-
+	done := make(chan struct{})
 	go func() {
-		defer t.outStream.Close()
-		if err := t.o.execute(options); err != nil {
-			plog.G(context.Background()).Errorf("Error executing command: %v", err)
+		defer close(done)
+		if err := o.execute(attemptCtx, options); err != nil {
+			_ = writer.CloseWithError(fmt.Errorf("remote tar: %w", err))
+			return
 		}
+		_ = writer.Close()
 	}()
-}
-
-func (t *TarPipe) Read(p []byte) (n int, err error) {
-	n, err = t.reader.Read(p)
-	if err != nil {
-		if t.o.MaxTries < 0 || t.retries < t.o.MaxTries {
-			t.retries++
-			fmt.Printf("Resuming copy at %d bytes, retry %d/%d\n", t.bytesRead, t.retries, t.o.MaxTries)
-			t.initReadFrom(t.bytesRead + 1)
-			err = nil
-		} else {
-			fmt.Printf("Dropping out copy after %d retries\n", t.retries)
-		}
-	} else {
-		t.bytesRead += uint64(n)
-	}
-	return
+	err := o.untarAll(prefix, dest, reader)
+	cancel()
+	_ = reader.Close()
+	<-done
+	return err
 }
 
 func makeTar(src localPath, dest remotePath, writer io.Writer) error {
@@ -454,7 +414,7 @@ func (o *CopyOptions) untarAll(prefix string, dest localPath, reader io.Reader) 
 	return nil
 }
 
-func (o *CopyOptions) execute(options *exec.ExecOptions) error {
+func (o *CopyOptions) execute(ctx context.Context, options *exec.ExecOptions) error {
 	if len(options.Namespace) == 0 {
 		options.Namespace = o.Namespace
 	}
@@ -465,6 +425,13 @@ func (o *CopyOptions) execute(options *exec.ExecOptions) error {
 
 	options.Config = o.ClientConfig
 	options.PodClient = o.Clientset.CoreV1()
+	if options.Executor == nil {
+		if o.executor != nil {
+			options.Executor = o.executor
+		} else {
+			options.Executor = &util.DefaultRemoteExecutor{Ctx: ctx}
+		}
+	}
 
 	if err := options.Validate(); err != nil {
 		return err
