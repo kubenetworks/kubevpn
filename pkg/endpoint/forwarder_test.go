@@ -2,6 +2,7 @@ package endpoint
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -16,9 +17,6 @@ func TestTunnelConfigTypedConnectorBoundary(t *testing.T) {
 			attempts := 0
 			f := &Forwarder{Addr: "pipe", MaxRetries: 2, Transporter: &mockTransporter{dialFn: func(context.Context, string) (net.Conn, error) {
 				attempts++
-				if attempts == 1 {
-					return nil, net.ErrClosed
-				}
 				return raw, nil
 			}}, Connector: &mockConnector{connectFn: func(ctx context.Context, c net.Conn) (net.Conn, error) {
 				if framed {
@@ -27,8 +25,8 @@ func TestTunnelConfigTypedConnectorBoundary(t *testing.T) {
 				return c, nil
 			}}}
 			conn, err := f.TunnelConfig().DialContext(context.Background())
-			if attempts != 2 {
-				t.Fatalf("retry policy changed: %d", attempts)
+			if attempts != 1 {
+				t.Fatalf("tunnel callback attempts: %d", attempts)
 			}
 			if !framed {
 				if err == nil || conn != nil {
@@ -56,6 +54,26 @@ func TestTunnelConfigTypedConnectorBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestTunnelConfigDialDoesNotRetryInternally(t *testing.T) {
+	attempts := 0
+	f := &Forwarder{
+		Addr:       "pipe",
+		MaxRetries: 5,
+		Transporter: &mockTransporter{dialFn: func(context.Context, string) (net.Conn, error) {
+			attempts++
+			return nil, net.ErrClosed
+		}},
+		Connector: &mockConnector{connectFn: func(_ context.Context, c net.Conn) (net.Conn, error) { return c, nil }},
+	}
+	conn, err := f.TunnelConfig().DialContext(context.Background())
+	if !errors.Is(err, net.ErrClosed) || conn != nil {
+		t.Fatalf("conn=%v err=%v", conn, err)
+	}
+	if attempts != 1 {
+		t.Fatalf("tunnel callback performed %d dials, want 1", attempts)
 	}
 }
 
