@@ -15,7 +15,6 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
 // applyDebugLevel raises the logger to DebugLevel when --debug is set. The
@@ -39,28 +38,6 @@ type RunOptions struct {
 	Health    *health.Server
 	Ready     func()
 	Watch     WatchFunc
-}
-
-// Main starts the envoy xDS control plane using a kubectl factory.
-func Main(ctx context.Context, factory cmdutil.Factory, port uint, logger *log.Entry) error {
-	namespace, err := util.GetNamespace(factory)
-	if err != nil {
-		return err
-	}
-	restConfig, err := factory.ToRESTConfig()
-	if err != nil {
-		return err
-	}
-	clientset, err := kubernetes.NewForConfig(restConfig)
-	if err != nil {
-		return err
-	}
-	return Run(ctx, RunOptions{
-		Factory: factory, Clientset: clientset, Namespace: namespace, Port: port, Logger: logger,
-		Watch: func(ctx context.Context, ch chan<- NotifyMessage, callbacks ...OnDHCPChange) error {
-			return Watch(ctx, factory, ch, callbacks...)
-		},
-	})
 }
 
 // Run starts the envoy xDS control plane with injectable Kubernetes dependencies.

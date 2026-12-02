@@ -44,3 +44,15 @@ func TestTunnelCommandRegistered(t *testing.T) {
 		t.Fatal("tunnel command is not registered")
 	}
 }
+
+func TestUnifiedServerCommandSurface(t *testing.T) {
+	names := rootCommandNames(t)
+	if !names["server"] || !names["tunnel"] {
+		t.Fatalf("server/tunnel must both be registered: %v", names)
+	}
+	for _, name := range []string{"xds", "dns"} {
+		if names[name] {
+			t.Errorf("standalone command %q is still registered", name)
+		}
+	}
+}

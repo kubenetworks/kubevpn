@@ -88,14 +88,6 @@ func Serve(ctx context.Context, conn net.PacketConn, forwardDNS *miekgdns.Client
 	return err
 }
 
-func ListenAndServe(network, address string, forwardDNS *miekgdns.ClientConfig) error {
-	conn, err := Listen(network, address)
-	if err != nil {
-		return err
-	}
-	return Serve(context.Background(), conn, forwardDNS, nil)
-}
-
 func (s *server) log() *log.Entry {
 	if s.logger != nil {
 		return s.logger

@@ -63,11 +63,9 @@ func NewKubeVPNCommand() *cobra.Command {
 				CmdUnsync(factory),
 				CmdRun(factory),
 				// Hidden, Server Commands (DO NOT USE IT !!!)
-				CmdXDS(factory),
 				CmdTunnel(factory),
 				CmdServer(factory),
 				CmdDaemon(factory),
-				CmdDNS(factory),
 				CmdSyncthing(factory),
 				CmdHelmInit(factory),
 				CmdNodeAgent(),
