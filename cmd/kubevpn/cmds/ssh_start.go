@@ -13,18 +13,18 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 )
 
-// CmdSSHDaemon
-// set local tun ip 198.18.0.1/32, remember to use mask 32
-func CmdSSHDaemon(cmdutil.Factory) *cobra.Command {
+// CmdSSHStart starts the remote SSH data-plane session through the sudo daemon.
+// Set the local TUN IP with a /32 mask because SSH uses 198.18.0.0/16.
+func CmdSSHStart(cmdutil.Factory) *cobra.Command {
 	var clientIP string
 	cmd := &cobra.Command{
-		Use:    "ssh-daemon",
+		Use:    "ssh-start",
 		Hidden: true,
-		Short:  "Ssh daemon server",
-		Long:   templates.LongDesc(i18n.T(`Ssh daemon server`)),
+		Short:  "Start an SSH data-plane session",
+		Long:   templates.LongDesc(i18n.T(`Start an SSH data-plane session through the sudo daemon.`)),
 		Example: templates.Examples(i18n.T(`
-        # SSH daemon server
-        kubevpn ssh-daemon --client-ip 198.18.0.123/32
+        # Start an SSH data-plane session
+        kubevpn ssh-start --client-ip 198.18.0.123/32
 		`)),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			err := daemon.StartupDaemon(cmd.Context())

@@ -44,7 +44,7 @@ func (w *wsHandler) createTunnel(ctx context.Context, cli *ssh.Client) error {
 		return err
 	}
 
-	serverIP, stderr, err := pkgssh.RemoteRun(cli, fmt.Sprintf("kubevpn ssh-daemon --client-ip %s", clientIP.String()), nil)
+	serverIP, stderr, err := pkgssh.RemoteRun(cli, fmt.Sprintf("kubevpn ssh-start --client-ip %s", clientIP.String()), nil)
 	if err != nil {
 		plog.G(ctx).Errorf("Failed to run remote command: %v, stdout: %s, stderr: %s", err, string(serverIP), string(stderr))
 		w.log("Start kubevpn server error: %v", err)

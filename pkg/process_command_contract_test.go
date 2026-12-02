@@ -24,3 +24,17 @@ func TestLegacyAgentCommandsRemoved(t *testing.T) {
 		}
 	}
 }
+
+func TestInternalLifecycleCommandNames(t *testing.T) {
+	names := rootCommandNames(t)
+	for _, name := range []string{"helm-init", "ssh-start"} {
+		if !names[name] {
+			t.Errorf("command %q is not registered", name)
+		}
+	}
+	for _, name := range []string{"once", "ssh-daemon"} {
+		if names[name] {
+			t.Errorf("old command %q is still registered", name)
+		}
+	}
+}
