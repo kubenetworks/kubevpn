@@ -24,6 +24,7 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 	var sshConf = &pkgssh.SshConfig{}
 	cmd := &cobra.Command{
 		Use:   "uninstall",
+		Args:  cobra.NoArgs,
 		Short: "Uninstall all resource create by kubevpn in k8s cluster",
 		Long: templates.LongDesc(i18n.T(`
 		Uninstall all resource create by kubevpn in k8s cluster
@@ -68,7 +69,7 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 			}
 			disconnectResp, err := cli.Disconnect(context.Background())
 			if err != nil {
-				plog.G(cmd.Context()).Warnf("Failed to disconnect from cluter: %v", err)
+				plog.G(cmd.Context()).Warnf("Failed to disconnect from cluster: %v", err)
 			} else {
 				err = disconnectResp.Send(&rpc.DisconnectRequest{
 					KubeconfigBytes: ptr.To(string(bytes)),
@@ -77,7 +78,7 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 					Level:           plog.GetLogLevel(),
 				})
 				if err != nil {
-					plog.G(cmd.Context()).Warnf("Failed to disconnect from cluter: %v", err)
+					plog.G(cmd.Context()).Warnf("Failed to disconnect from cluster: %v", err)
 				}
 				_, _ = printProgressStream[rpc.DisconnectResponse](cmd.Context(), disconnectResp, os.Stdout)
 			}

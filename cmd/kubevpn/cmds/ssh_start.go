@@ -19,6 +19,7 @@ func CmdSSHStart(cmdutil.Factory) *cobra.Command {
 	var clientIP string
 	cmd := &cobra.Command{
 		Use:    "ssh-start",
+		Args:   cobra.NoArgs,
 		Hidden: true,
 		Short:  "Start an SSH data-plane session",
 		Long:   templates.LongDesc(i18n.T(`Start an SSH data-plane session through the sudo daemon.`)),

@@ -37,6 +37,7 @@ func CmdConnect(f cmdutil.Factory) *cobra.Command {
 	var managerNamespace string
 	cmd := &cobra.Command{
 		Use:   "connect",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Connect to kubernetes cluster network"),
 		Long: templates.LongDesc(i18n.T(`
 		Connect to kubernetes cluster network
@@ -154,7 +155,7 @@ func CmdConnect(f cmdutil.Factory) *cobra.Command {
 		},
 	}
 	handler.AddCommonFlags(cmd.Flags(), &transferImage, &imagePullSecretName)
-	cmd.Flags().BoolVar(&foreground, "foreground", false, "Hang up")
+	cmd.Flags().BoolVar(&foreground, "foreground", false, "Run in the foreground and clean up the connection on exit")
 	cmd.Flags().BoolVar(&enableSocks, "socks", false, "Start a user-daemon-managed local SOCKS5 proxy after connect for nested VPN or route-conflict cases")
 	cmd.Flags().BoolVar(&enableEgress, "egress", false, "With --socks: the managed proxy dials directly from the host (host DNS + network, socks5h egress), reaching the internet and — under this VPN — the cluster too")
 	cmd.Flags().StringVar(&socksListen, "socks-listen", "127.0.0.1:1080", "Listen address for the managed local SOCKS5 proxy")

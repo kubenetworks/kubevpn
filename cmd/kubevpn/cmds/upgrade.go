@@ -13,6 +13,7 @@ import (
 func CmdUpgrade(cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "upgrade",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Upgrade kubevpn client to latest version"),
 		Long: templates.LongDesc(i18n.T(`
 		Upgrade kubevpn client to latest version, automatically download and install latest kubevpn from GitHub.

@@ -35,6 +35,7 @@ func reformatDate(buildTime string) string {
 func CmdVersion(cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "version",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Print the client version information"),
 		Long: templates.LongDesc(i18n.T(`
 		Print the client version information

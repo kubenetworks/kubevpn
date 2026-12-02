@@ -19,6 +19,7 @@ var (
 func CmdOptions(cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "options",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Print the list of flags inherited by all commands"),
 		Long: templates.LongDesc(i18n.T(`
 		Print the list of flags inherited by all commands

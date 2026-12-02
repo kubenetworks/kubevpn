@@ -14,6 +14,7 @@ import (
 func CmdMCP(f cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "mcp",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Start the MCP (Model Context Protocol) stdio server for AI coding agents"),
 		Long: templates.LongDesc(i18n.T(`Start a Model Context Protocol server over stdio exposing KubeVPN's session
 workflow (status, connect, proxy, leave, disconnect, logs) to AI coding agents.

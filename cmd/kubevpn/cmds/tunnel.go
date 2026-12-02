@@ -25,6 +25,7 @@ func CmdTunnel(cmdutil.Factory) *cobra.Command {
 	var listeners []string
 	cmd := &cobra.Command{
 		Use:    "tunnel",
+		Args:   cobra.NoArgs,
 		Hidden: true,
 		Short:  "Run protocol listeners and tunnel forwarding",
 		Long: templates.LongDesc(i18n.T(`

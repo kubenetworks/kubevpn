@@ -41,6 +41,7 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 	var format string
 	cmd := &cobra.Command{
 		Use:   "status",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Show connect status and list proxy/sync resource"),
 		Long: templates.LongDesc(i18n.T(`
 		Show connect status and list proxy/sync resource

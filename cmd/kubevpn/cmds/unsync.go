@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
+	utilcomp "k8s.io/kubectl/pkg/util/completion"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
 
@@ -19,8 +20,9 @@ import (
 
 func CmdUnsync(f cmdutil.Factory) *cobra.Command {
 	var cmd = &cobra.Command{
-		Use:   "unsync",
-		Short: "unsync target resource",
+		Use:   "unsync TYPE/NAME...",
+		Args:  cobra.MatchAll(cobra.OnlyValidArgs, cobra.MinimumNArgs(1)),
+		Short: "Unsync target resource",
 		Long: templates.LongDesc(i18n.T(`
 		Remove sync resource
 
@@ -63,5 +65,6 @@ func CmdUnsync(f cmdutil.Factory) *cobra.Command {
 		},
 	}
 	handler.AddDebugFlag(cmd.Flags())
+	cmd.ValidArgsFunction = utilcomp.ResourceTypeAndNameCompletionFunc(f)
 	return cmd
 }

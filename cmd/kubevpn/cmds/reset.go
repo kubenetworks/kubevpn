@@ -23,20 +23,19 @@ func CmdReset(f cmdutil.Factory) *cobra.Command {
 	var sshConf = &pkgssh.SshConfig{}
 	cmd := &cobra.Command{
 		Use:   "reset",
-		Short: "Reset workloads to origin spec",
+		Short: "Remove all proxy rules from workloads",
 		Long: templates.LongDesc(i18n.T(`
-		Reset workloads to origin spec
-		
-		Reset will remove injected container envoy and vpn, and restore service mesh rules.
-		`)),
+			Remove all users' proxy rules for the selected workloads, regardless of OwnerID.
+			Reset never modifies workload PodTemplates, Services, or containers.
+			`)),
 		Example: templates.Examples(i18n.T(`
-        # Reset default namespace workloads depooyment/productpage
+        # Reset default namespace workloads deployment/productpage
 		  kubevpn reset deployment/productpage
 
-		# Reset another namespace test workloads depooyment/productpage
+		# Reset another namespace test workloads deployment/productpage
 		  kubevpn reset deployment/productpage -n test
 
-		# Reset workloads depooyment/productpage which api-server behind of bastion host or ssh jump host
+		# Reset workloads deployment/productpage which api-server behind of bastion host or ssh jump host
 		kubevpn reset deployment/productpage --ssh-addr 192.168.1.100:22 --ssh-username root --ssh-keyfile ~/.ssh/ssh.pem
 
 		# It also supports ProxyJump, like

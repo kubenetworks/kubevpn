@@ -11,7 +11,7 @@ import (
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
@@ -22,7 +22,7 @@ import (
 func CmdDisconnect(f cmdutil.Factory) *cobra.Command {
 	var all = false
 	cmd := &cobra.Command{
-		Use:   "disconnect",
+		Use:   "disconnect [CONNECTION_ID]",
 		Short: i18n.T("Disconnect from kubernetes cluster network"),
 		Long: templates.LongDesc(i18n.T(`
 		Disconnect from kubernetes cluster network
@@ -44,11 +44,16 @@ func CmdDisconnect(f cmdutil.Factory) *cobra.Command {
 			err = daemon.StartupDaemon(cmd.Context())
 			return err
 		},
-		Args: cobra.MatchAll(cobra.OnlyValidArgs),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 && !all {
-				return fmt.Errorf("either specify --all or connecetion ID")
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.MaximumNArgs(1)(cmd, args); err != nil {
+				return err
 			}
+			if (len(args) == 1) == all {
+				return fmt.Errorf("specify exactly one connection ID or --all")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
 			var id string
 			if len(args) > 0 {
 				id = args[0]
@@ -59,7 +64,7 @@ func CmdDisconnect(f cmdutil.Factory) *cobra.Command {
 			}
 			req := &rpc.DisconnectRequest{
 				ConnectionID: &id,
-				All:          pointer.Bool(all),
+				All:          ptr.To(all),
 				Level:        plog.GetLogLevel(),
 			}
 			resp, err := cli.Disconnect(context.Background())

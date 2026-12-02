@@ -13,6 +13,7 @@ import (
 func CmdHelmInit(factory cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "helm-init",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Initialize TLS and restart the deployment for Helm installation"),
 		Long:  templates.LongDesc(i18n.T(`Initialize TLS and restart the deployment for Helm installation.`)),
 		RunE: func(cmd *cobra.Command, args []string) (err error) {

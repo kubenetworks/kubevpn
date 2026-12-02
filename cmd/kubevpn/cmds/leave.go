@@ -21,16 +21,11 @@ import (
 func CmdLeave(f cmdutil.Factory) *cobra.Command {
 	var leaveCmd = &cobra.Command{
 		Use:   "leave",
-		Short: i18n.T("Leave proxy resource"),
+		Short: i18n.T("Leave proxied resources"),
 		Long: templates.LongDesc(i18n.T(`
-		Leave proxy resource and restore it to origin
-	
-		This command is used to leave proxy resources. after use command 'kubevpn proxy xxx',
-		you can use this command to leave proxy resources.
-		you can just leave proxy resources which do proxy by yourself.
-		and the last one leave proxy resource, it will also restore workloads container.
-		otherwise it will keep containers [vpn, envoy] until last one to leave.
-		`)),
+			Remove only the current connection OwnerID rules from the selected workloads.
+			Other users' rules are preserved. Leave never modifies workload PodTemplates or containers.
+			`)),
 		Example: templates.Examples(i18n.T(`
 		# leave proxy resource and restore it to origin
 		kubevpn leave deployment/authors
