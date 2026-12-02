@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 func TestIsTransientExecStreamErr(t *testing.T) {
@@ -40,7 +43,7 @@ func TestIsTransientExecStreamErr(t *testing.T) {
 
 func TestRetryTransientExec_RetriesThenSucceeds(t *testing.T) {
 	calls := 0
-	err := retryTransientExec(func() error {
+	err := retryTransientExec(context.Background(), func() error {
 		calls++
 		if calls < 3 {
 			return errors.New("error stream protocol error: unknown error")
@@ -58,7 +61,7 @@ func TestRetryTransientExec_RetriesThenSucceeds(t *testing.T) {
 func TestRetryTransientExec_PermanentNotRetried(t *testing.T) {
 	calls := 0
 	permanent := errors.New("command terminated with exit code 1")
-	err := retryTransientExec(func() error {
+	err := retryTransientExec(context.Background(), func() error {
 		calls++
 		return permanent
 	})
@@ -72,7 +75,7 @@ func TestRetryTransientExec_PermanentNotRetried(t *testing.T) {
 
 func TestRetryTransientExec_ContextCanceledNotRetried(t *testing.T) {
 	calls := 0
-	err := retryTransientExec(func() error {
+	err := retryTransientExec(context.Background(), func() error {
 		calls++
 		return fmt.Errorf("exec: %w", context.Canceled)
 	})
@@ -81,5 +84,30 @@ func TestRetryTransientExec_ContextCanceledNotRetried(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("expected no retry on context cancellation, got %d calls", calls)
+	}
+}
+
+func TestRetryTransientExec_CancelDuringBackoff(t *testing.T) {
+	old := execStreamRetryBackoff
+	execStreamRetryBackoff = wait.Backoff{Steps: 2, Duration: time.Hour, Factor: 1}
+	t.Cleanup(func() { execStreamRetryBackoff = old })
+	ctx, cancel := context.WithCancel(context.Background())
+	called := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- retryTransientExec(ctx, func() error {
+			called <- struct{}{}
+			return io.EOF
+		})
+	}()
+	<-called
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("exec retry ignored cancellation")
 	}
 }

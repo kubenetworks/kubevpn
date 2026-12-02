@@ -62,7 +62,7 @@ func GetEnv(ctx context.Context, set kubernetes.Interface, config *rest.Config, 
 // on such transient stream errors. See retryTransientExec.
 func Shell(ctx context.Context, clientset kubernetes.Interface, config *rest.Config, podName, containerName, ns string, cmd []string) (string, error) {
 	var stdout, stderr string
-	err := retryTransientExec(func() error {
+	err := retryTransientExec(ctx, func() error {
 		var e error
 		stdout, stderr, e = shellOnce(ctx, clientset, config, podName, containerName, ns, cmd)
 		return e

@@ -9,7 +9,6 @@ import (
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 )
 
 // connectReadRetryBackoff bounds retries of a read-only apiserver call made while
@@ -77,6 +76,24 @@ func isTransientAPIReadErr(err error) bool {
 // retryAPIRead runs fn (a read-only apiserver call), retrying with a bounded backoff
 // only while it returns a transient error (see isTransientAPIReadErr). It returns the
 // last error on exhaustion, or fn's non-transient error immediately.
-func retryAPIRead(fn func() error) error {
-	return retry.OnError(connectReadRetryBackoff, isTransientAPIReadErr, fn)
+func retryAPIRead(ctx context.Context, fn func() error) error {
+	var lastErr error
+	err := wait.ExponentialBackoffWithContext(ctx, connectReadRetryBackoff, func(context.Context) (bool, error) {
+		err := fn()
+		if err == nil {
+			return true, nil
+		}
+		if !isTransientAPIReadErr(err) {
+			return false, err
+		}
+		lastErr = err
+		return false, nil
+	})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if wait.Interrupted(err) && lastErr != nil {
+		return lastErr
+	}
+	return err
 }

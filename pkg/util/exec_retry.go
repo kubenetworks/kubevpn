@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 )
 
 // execStreamRetryBackoff bounds retries of a pod-exec stream: ~5 attempts over a
@@ -60,6 +59,24 @@ func isTransientExecStreamErr(err error) bool {
 // retryTransientExec runs fn, retrying with a bounded backoff only while it returns
 // a transient exec-stream error (see isTransientExecStreamErr). It returns the last
 // error on exhaustion, or fn's non-transient error immediately.
-func retryTransientExec(fn func() error) error {
-	return retry.OnError(execStreamRetryBackoff, isTransientExecStreamErr, fn)
+func retryTransientExec(ctx context.Context, fn func() error) error {
+	var lastErr error
+	err := wait.ExponentialBackoffWithContext(ctx, execStreamRetryBackoff, func(context.Context) (bool, error) {
+		err := fn()
+		if err == nil {
+			return true, nil
+		}
+		if !IsTransientExecStreamErr(err) {
+			return false, err
+		}
+		lastErr = err
+		return false, nil
+	})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if wait.Interrupted(err) && lastErr != nil {
+		return lastErr
+	}
+	return err
 }

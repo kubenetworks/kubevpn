@@ -121,3 +121,28 @@ func TestDetectPodExists_NoRetryOnForbidden(t *testing.T) {
 		t.Fatalf("expected no retry on Forbidden, got %d calls", calls)
 	}
 }
+
+func TestRetryAPIRead_CancelDuringBackoff(t *testing.T) {
+	old := connectReadRetryBackoff
+	connectReadRetryBackoff = wait.Backoff{Steps: 2, Duration: time.Hour, Factor: 1}
+	t.Cleanup(func() { connectReadRetryBackoff = old })
+	ctx, cancel := context.WithCancel(context.Background())
+	called := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- retryAPIRead(ctx, func() error {
+			called <- struct{}{}
+			return io.EOF
+		})
+	}()
+	<-called
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("API retry ignored cancellation")
+	}
+}
