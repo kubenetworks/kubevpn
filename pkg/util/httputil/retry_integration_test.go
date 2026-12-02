@@ -6,10 +6,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestShouldRetry_PermanentURLFailure(t *testing.T) {
+	err := &url.Error{Op: "Get", URL: "https://example.com", Err: errors.New("certificate verification failed")}
+	if shouldRetry(context.Background(), nil, err) {
+		t.Fatal("permanent TLS failure must not be retried")
+	}
+}
 
 func TestGet_TransientResponsesThenSuccess(t *testing.T) {
 	var calls atomic.Int32
