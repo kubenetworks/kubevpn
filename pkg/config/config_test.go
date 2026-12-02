@@ -377,9 +377,8 @@ func TestConfigMapAndKeyConstants(t *testing.T) {
 
 func TestContainerNameConstants(t *testing.T) {
 	names := []string{
+		ContainerTrafficManager,
 		ContainerSidecarEnvoy,
-		ContainerSidecarXDS,
-		ContainerSidecarDNS,
 		ContainerSidecarVPN,
 		ContainerSidecarSyncthing,
 	}

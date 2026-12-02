@@ -49,6 +49,11 @@ func TestManagerUpgrade_TLSDeploymentServiceLifecycle(t *testing.T) {
 			ctx := context.Background()
 			const ns = "team"
 			dep := genDeploySpec(ns, "old-image", "registry-credentials")
+			dep.Spec.Template.Spec.Containers = []v1.Container{
+				{Name: "vpn", Image: "old-image"},
+				{Name: "xds", Image: "old-image"},
+				{Name: "dns", Image: "old-image"},
+			}
 			dep.APIVersion, dep.Kind = "apps/v1", "Deployment"
 			dep.ResourceVersion, dep.Generation = "1", 1
 			dep.Status = appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}
@@ -218,6 +223,9 @@ func TestManagerUpgrade_TLSDeploymentServiceLifecycle(t *testing.T) {
 				if container.Image != "new-image" {
 					t.Fatalf("container %s image=%s", container.Name, container.Image)
 				}
+			}
+			if !failRollout && (len(result.Spec.Template.Spec.Containers) != 1 || result.Spec.Template.Spec.Containers[0].Name != "manager") {
+				t.Fatalf("legacy topology did not collapse: %+v", result.Spec.Template.Spec.Containers)
 			}
 			if result.Spec.Template.Spec.ImagePullSecrets[0].Name != "registry-credentials" {
 				t.Fatal("lost image pull secret")

@@ -33,13 +33,12 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
-        - name: vpn
+        - name: manager
           command:
             - kubevpn
           args:
             - server
-            - -l gtcp://:10801
-            - -l gudp://:10802
+            - --debug
           envFrom:
             - secretRef:
                 name: {{ include "kubevpn.fullname" . }}
@@ -47,23 +46,32 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - containerPort: 10801
-              name: 10801-for-tcp
+              name: tunnel-tcp
               protocol: TCP
+            - containerPort: 10802
+              name: tunnel-gudp
+              protocol: TCP
+            - containerPort: 9002
+              name: xds
+              protocol: TCP
+            - containerPort: 53
+              name: dns
+              protocol: UDP
           livenessProbe:
-            tcpSocket:
-              port: 10802
+            grpc:
+              port: 9002
             initialDelaySeconds: 5
             periodSeconds: 15
             failureThreshold: 3
           readinessProbe:
-            tcpSocket:
-              port: 10802
+            grpc:
+              port: 9002
             initialDelaySeconds: 3
             periodSeconds: 10
             failureThreshold: 3
           startupProbe:
-            tcpSocket:
-              port: 10802
+            grpc:
+              port: 9002
             initialDelaySeconds: 1
             periodSeconds: 2
             failureThreshold: 15
@@ -71,50 +79,6 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
             privileged: false
-        - name: xds
-          command:
-            - kubevpn
-          args:
-            - xds
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          ports:
-            - containerPort: 9002
-              name: 9002-for-envoy
-              protocol: TCP
-          livenessProbe:
-            tcpSocket:
-              port: 9002
-            initialDelaySeconds: 5
-            periodSeconds: 15
-            failureThreshold: 3
-          readinessProbe:
-            tcpSocket:
-              port: 9002
-            initialDelaySeconds: 3
-            periodSeconds: 10
-            failureThreshold: 3
-          startupProbe:
-            tcpSocket:
-              port: 9002
-            initialDelaySeconds: 1
-            periodSeconds: 2
-            failureThreshold: 15
-          resources:
-            {{- toYaml .Values.resourcesSmall | nindent 12 }}
-        - name: dns
-          command:
-            - kubevpn
-          args:
-            - dns
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          ports:
-            - containerPort: 53
-              name: 53-for-dns
-              protocol: UDP
-          resources:
-            {{- toYaml .Values.resourcesSmall | nindent 12 }}
       {{- with .Values.volumes }}
       volumes:
         {{- toYaml . | nindent 8 }}

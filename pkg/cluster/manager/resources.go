@@ -1,8 +1,6 @@
 package manager
 
 import (
-	"fmt"
-
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -253,28 +251,15 @@ func genSecret(namespace string, crt []byte, key []byte, host []byte) *v1.Secret
 	return secret
 }
 
-func tcpProbes(port int32) (*v1.Probe, *v1.Probe, *v1.Probe) {
-	handler := v1.ProbeHandler{TCPSocket: &v1.TCPSocketAction{Port: intstr.FromInt32(port)}}
+func grpcProbes(port int32) (*v1.Probe, *v1.Probe, *v1.Probe) {
+	handler := v1.ProbeHandler{GRPC: &v1.GRPCAction{Port: port}}
 	return &v1.Probe{ProbeHandler: handler, InitialDelaySeconds: 5, PeriodSeconds: 15, FailureThreshold: 3},
 		&v1.Probe{ProbeHandler: handler, InitialDelaySeconds: 3, PeriodSeconds: 10, FailureThreshold: 3},
 		&v1.Probe{ProbeHandler: handler, InitialDelaySeconds: 1, PeriodSeconds: 2, FailureThreshold: 15}
 }
 
 func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deployment {
-	tcp10801 := config.PortNameTCP
-	tcp9002 := config.PortNameEnvoy
-	udp53 := config.PortNameDNS
-	var resourcesSmall = v1.ResourceRequirements{
-		Requests: map[v1.ResourceName]resource.Quantity{
-			v1.ResourceCPU:    resource.MustParse("100m"),
-			v1.ResourceMemory: resource.MustParse("128Mi"),
-		},
-		Limits: map[v1.ResourceName]resource.Quantity{
-			v1.ResourceCPU:    resource.MustParse("200m"),
-			v1.ResourceMemory: resource.MustParse("256Mi"),
-		},
-	}
-	var resourcesLarge = v1.ResourceRequirements{
+	resources := v1.ResourceRequirements{
 		Requests: map[v1.ResourceName]resource.Quantity{
 			v1.ResourceCPU:    resource.MustParse("500m"),
 			v1.ResourceMemory: resource.MustParse("512Mi"),
@@ -292,14 +277,7 @@ func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deploym
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: ptr.To[int32](1),
-			// Recreate (not the default RollingUpdate) guarantees at most one
-			// traffic-manager pod at a time. The xds TunConfigServer
-			// keeps its IP-lease state in an in-memory map serialized by a single
-			// mutex; two concurrent pods during a rollout would diverge and the
-			// blind ConfigMap writes would clobber each other, losing leases of
-			// connected clients. Clients keep their IPs across the brief restart
-			// (state is persisted in the ConfigMap), and the data plane (client
-			// TUN/routes, workload envoy sidecars) is unaffected.
+			// Recreate guarantees at most one DHCP lease writer during rollout.
 			Strategy: appsv1.DeploymentStrategy{
 				Type: appsv1.RecreateDeploymentStrategyType,
 			},
@@ -316,74 +294,36 @@ func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deploym
 				Spec: v1.PodSpec{
 					ServiceAccountName: config.ConfigMapPodTrafficManager,
 					Volumes:            []v1.Volume{},
-					Containers: []v1.Container{
-						{
-							Name:    config.ContainerSidecarVPN,
-							Image:   image,
-							Command: []string{"kubevpn"},
-							Args: []string{
-								"server",
-								"--debug",
-								fmt.Sprintf("-l gtcp://:%d", config.PortTCP),
-								fmt.Sprintf("-l gudp://:%d", config.PortUDP),
-							},
-							EnvFrom: []v1.EnvFromSource{{
-								SecretRef: &v1.SecretEnvSource{
-									LocalObjectReference: v1.LocalObjectReference{
-										Name: config.ConfigMapPodTrafficManager,
-									},
-								},
+					Containers: []v1.Container{{
+						Name:    config.ContainerTrafficManager,
+						Image:   image,
+						Command: []string{"kubevpn"},
+						Args:    []string{"server", "--debug"},
+						EnvFrom: []v1.EnvFromSource{{
+							SecretRef: &v1.SecretEnvSource{LocalObjectReference: v1.LocalObjectReference{
+								Name: config.ConfigMapPodTrafficManager,
 							}},
-							Ports: []v1.ContainerPort{{
-								Name:          tcp10801,
-								ContainerPort: config.PortTCP,
-								Protocol:      v1.ProtocolTCP,
-							}},
-							Resources:       resourcesLarge,
-							ImagePullPolicy: v1.PullIfNotPresent,
-							SecurityContext: &v1.SecurityContext{
-								Capabilities: &v1.Capabilities{
-									Add: []v1.Capability{},
-								},
-								Privileged: ptr.To(false),
-							},
+						}},
+						Ports: []v1.ContainerPort{
+							{Name: "tunnel-tcp", ContainerPort: config.PortTCP, Protocol: v1.ProtocolTCP},
+							{Name: "tunnel-gudp", ContainerPort: config.PortUDP, Protocol: v1.ProtocolTCP},
+							{Name: "xds", ContainerPort: config.PortXDS, Protocol: v1.ProtocolTCP},
+							{Name: "dns", ContainerPort: config.PortDNS, Protocol: v1.ProtocolUDP},
 						},
-						{
-							Name:    config.ContainerSidecarXDS,
-							Image:   image,
-							Command: []string{"kubevpn"},
-							Args:    []string{"xds", "--debug"},
-							Ports: []v1.ContainerPort{{
-								Name:          tcp9002,
-								ContainerPort: config.PortXDS,
-								Protocol:      v1.ProtocolTCP,
-							}},
-							VolumeMounts:    []v1.VolumeMount{},
-							ImagePullPolicy: v1.PullIfNotPresent,
-							Resources:       resourcesSmall,
+						Resources:       resources,
+						ImagePullPolicy: v1.PullIfNotPresent,
+						SecurityContext: &v1.SecurityContext{
+							Capabilities: &v1.Capabilities{Add: []v1.Capability{}},
+							Privileged:   ptr.To(false),
 						},
-						{
-							Name:    config.ContainerSidecarDNS,
-							Image:   image,
-							Command: []string{"kubevpn"},
-							Args:    []string{"dns", "--debug"},
-							Ports: []v1.ContainerPort{{
-								Name:          udp53,
-								ContainerPort: 53,
-								Protocol:      v1.ProtocolUDP,
-							}},
-							ImagePullPolicy: v1.PullIfNotPresent,
-							Resources:       resourcesSmall,
-						},
-					},
+					}},
 					RestartPolicy: v1.RestartPolicyAlways,
 				},
 			},
 		},
 	}
-	containers := deploy.Spec.Template.Spec.Containers
-	containers[0].LivenessProbe, containers[0].ReadinessProbe, containers[0].StartupProbe = tcpProbes(config.PortUDP)
-	containers[1].LivenessProbe, containers[1].ReadinessProbe, containers[1].StartupProbe = tcpProbes(config.PortXDS)
+	manager := &deploy.Spec.Template.Spec.Containers[0]
+	manager.LivenessProbe, manager.ReadinessProbe, manager.StartupProbe = grpcProbes(config.PortXDS)
 
 	if imagePullSecretName != "" {
 		deploy.Spec.Template.Spec.ImagePullSecrets = []v1.LocalObjectReference{{
