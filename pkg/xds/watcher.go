@@ -31,8 +31,6 @@ const cmResyncInterval = 5 * time.Second
 
 // Watch monitors the traffic-manager ConfigMap for changes and sends updates to notifyCh.
 func Watch(ctx context.Context, f cmdutil.Factory, notifyCh chan<- NotifyMessage, onDHCPChange ...OnDHCPChange) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	namespace, err := util.GetNamespace(f)
 	if err != nil {
 		return err
@@ -49,12 +47,19 @@ func Watch(ctx context.Context, f cmdutil.Factory, notifyCh chan<- NotifyMessage
 		plog.G(ctx).Errorf("Failed to create clientset: %v", err)
 		return err
 	}
+	return WatchClient(ctx, clientSet, namespace, notifyCh, onDHCPChange...)
+}
+
+// WatchClient runs the ConfigMap watcher with an injected client.
+func WatchClient(ctx context.Context, clientSet kubernetes.Interface, namespace string, notifyCh chan<- NotifyMessage, onDHCPChange ...OnDHCPChange) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	cmIndexers := cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}
 	cmInformer := informerv1.NewFilteredConfigMapInformer(clientSet, namespace, 0, cmIndexers, func(options *metav1.ListOptions) {
 		options.FieldSelector = fields.OneTermEqualSelector("metadata.name", config.ConfigMapPodTrafficManager).String()
 	})
 	cmTicker := time.NewTicker(cmResyncInterval)
-	_, err = cmInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	_, err := cmInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			cmTicker.Reset(time.Nanosecond * 1)
 		},
