@@ -2,6 +2,7 @@ package leases
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -10,8 +11,10 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -114,5 +117,22 @@ func TestInit_PermanentAPIFailure_IsFatal(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "connection refused") {
 		t.Fatalf("error should surface the underlying InitDHCP cause, got: %v", err)
+	}
+}
+
+func TestInit_ForbiddenFailsWithoutRetry(t *testing.T) {
+	setFastInitBackoff(t, 8)
+	clientset := fake.NewSimpleClientset(trafficManagerObjects()...)
+	var calls atomic.Int32
+	clientset.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		calls.Add(1)
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, config.ConfigMapPodTrafficManager, errors.New("RBAC denied"))
+	})
+	s, err := newManager(context.Background(), clientset, "kubevpn")
+	if err == nil || s != nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("server=%v err=%v", s, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("Forbidden attempted %d times", calls.Load())
 	}
 }

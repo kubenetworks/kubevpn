@@ -2,6 +2,7 @@ package leases
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 
@@ -217,6 +219,12 @@ func New(ctx context.Context, clientset kubernetes.Interface, namespace string, 
 	return s, nil
 }
 
+func permanentDHCPInitError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) ||
+		apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)
+}
+
 // initDHCPWithRetry runs mgr.InitDHCP with a bounded exponential backoff, so a
 // transient API-server connectivity blip at fresh-pod startup does not leave the
 // xds server permanently without TunConfigService. It returns the last InitDHCP
@@ -225,6 +233,9 @@ func initDHCPWithRetry(ctx context.Context, mgr *dhcp.Manager) error {
 	var lastErr error
 	err := wait.ExponentialBackoffWithContext(ctx, initDHCPBackoff, func(ctx context.Context) (bool, error) {
 		if err := mgr.InitDHCP(ctx); err != nil {
+			if permanentDHCPInitError(err) {
+				return false, err
+			}
 			lastErr = err
 			plog.G(ctx).Warnf("[TunConfig] InitDHCP failed, will retry: %v", err)
 			return false, nil
