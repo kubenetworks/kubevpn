@@ -456,6 +456,64 @@ func TestTransportReview_WatchUnaryDeadline(t *testing.T) {
 	}
 }
 
+type rentIPExhaustionServer struct {
+	rpc.UnimplementedTunConfigServiceServer
+	calls atomic.Int32
+	err   error
+	ip    string
+}
+
+func (s *rentIPExhaustionServer) GetTunIP(context.Context, *rpc.TunIPRequest) (*rpc.TunIPResponse, error) {
+	s.calls.Add(1)
+	if s.err != nil {
+		return nil, s.err
+	}
+	return &rpc.TunIPResponse{IPv4: s.ip}, nil
+}
+
+func newRentIPExhaustionRuntime(t *testing.T, service *rentIPExhaustionServer, attempts int) *Runtime {
+	t.Helper()
+	old := rentIPMaxRetries
+	rentIPMaxRetries = attempts
+	t.Cleanup(func() { rentIPMaxRetries = old })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	rpc.RegisterTunConfigServiceServer(server, service)
+	go server.Serve(ln)
+	t.Cleanup(server.Stop)
+	t.Cleanup(func() { ln.Close() })
+	nm := New(Config{ManagerNamespace: "test-ns", OwnerID: "exhaustion"})
+	seedTransportEndpoint(t, nm, ln.Addr().String())
+	return nm
+}
+
+func TestRentIPExhaustionPreservesCause(t *testing.T) {
+	t.Run("transport", func(t *testing.T) {
+		service := &rentIPExhaustionServer{err: status.Error(codes.Unavailable, "bootstrap unavailable")}
+		nm := newRentIPExhaustionRuntime(t, service, 1)
+		defer nm.Stop()
+		err := nm.rentIP(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "bootstrap unavailable") || errors.Is(err, config.ErrTunIPConflict) {
+			t.Fatalf("err=%v", err)
+		}
+		if service.calls.Load() != 1 {
+			t.Fatalf("calls=%d", service.calls.Load())
+		}
+	})
+	t.Run("local conflict", func(t *testing.T) {
+		service := &rentIPExhaustionServer{ip: "127.0.0.1/32"}
+		nm := newRentIPExhaustionRuntime(t, service, 2)
+		defer nm.Stop()
+		err := nm.rentIP(context.Background())
+		if !errors.Is(err, config.ErrTunIPConflict) || service.calls.Load() != 2 {
+			t.Fatalf("calls=%d err=%v", service.calls.Load(), err)
+		}
+	})
+}
+
 type bootstrapTransportServer struct {
 	rpc.UnimplementedTunConfigServiceServer
 	delegate rpc.TunConfigServiceServer
