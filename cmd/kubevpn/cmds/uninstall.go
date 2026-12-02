@@ -22,8 +22,8 @@ import (
 func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 	var sshConf = &pkgssh.SshConfig{}
 	cmd := &cobra.Command{
-		Use:   "uninstall",
-		Args:  cobra.NoArgs,
+		Use:   "uninstall [MANAGER_NAMESPACE]",
+		Args:  cobra.MaximumNArgs(1),
 		Short: "Uninstall all resource create by kubevpn in k8s cluster",
 		Long: templates.LongDesc(i18n.T(`
 		Uninstall all resource create by kubevpn in k8s cluster
@@ -38,6 +38,9 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 
 		# Uninstall another namespace test
 		  kubevpn uninstall -n test
+
+		# Uninstall a centrally installed manager by manager namespace
+		  kubevpn uninstall kubevpn
 
 		# Uninstall cluster api-server behind of bastion host or ssh jump host
 		kubevpn uninstall --ssh-addr 192.168.1.100:22 --ssh-username root --ssh-keyfile ~/.ssh/ssh.pem
@@ -61,6 +64,9 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 			bytes, ns, err := util.ConvertToKubeConfigBytes(f)
 			if err != nil {
 				return err
+			}
+			if len(args) == 1 {
+				ns = args[0]
 			}
 			cli, err := daemon.GetClient(false)
 			if err != nil {

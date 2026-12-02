@@ -52,6 +52,18 @@ func TestUnsyncArgumentContract(t *testing.T) {
 	}
 }
 
+func TestUninstallArgumentContract(t *testing.T) {
+	cmd := cmds.CmdUninstall(nil)
+	for _, args := range [][]string{nil, {"kubevpn"}} {
+		if err := cmd.Args(cmd, args); err != nil {
+			t.Errorf("valid manager namespace args %v: %v", args, err)
+		}
+	}
+	if err := cmd.Args(cmd, []string{"one", "two"}); err == nil {
+		t.Fatal("uninstall accepted multiple manager namespaces")
+	}
+}
+
 func TestNoPositionalArgumentContract(t *testing.T) {
 	var f cmdutil.Factory
 	commands := map[string]*cobra.Command{
@@ -60,7 +72,7 @@ func TestNoPositionalArgumentContract(t *testing.T) {
 		"logs": cmds.CmdLogs(f), "quit": cmds.CmdQuit(f),
 		"upgrade": cmds.CmdUpgrade(f), "version": cmds.CmdVersion(f),
 		"mcp": cmds.CmdMCP(f), "ssh": cmds.CmdSSH(f),
-		"proxy-out": cmds.CmdProxyOut(f), "uninstall": cmds.CmdUninstall(f),
+		"proxy-out": cmds.CmdProxyOut(f),
 		"helm-init": cmds.CmdHelmInit(f), "ssh-start": cmds.CmdSSHStart(f),
 		"daemon": cmds.CmdDaemon(f), "syncthing": cmds.CmdSyncthing(f),
 		"options": cmds.CmdOptions(f), "node-agent": cmds.CmdNodeAgent(),
