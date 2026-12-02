@@ -38,3 +38,9 @@ func TestInternalLifecycleCommandNames(t *testing.T) {
 		}
 	}
 }
+
+func TestTunnelCommandRegistered(t *testing.T) {
+	if !rootCommandNames(t)["tunnel"] {
+		t.Fatal("tunnel command is not registered")
+	}
+}

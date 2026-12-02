@@ -180,7 +180,7 @@ func reconcileAttachments(ctx context.Context, opts Options, supervisor *Supervi
 func buildTunnelCommand(ctx context.Context, executable, managerService, nodeName string) *exec.Cmd {
 	managerAddr := fmt.Sprintf("%s:%d", managerService, config.PortTCP)
 	url := fmt.Sprintf("tun:/tcp://%s?route=%s&agent=%s", managerAddr, config.CIDR.String(), nodeName)
-	cmd := exec.CommandContext(ctx, executable, "server", "--debug", "-l", url)
+	cmd := exec.CommandContext(ctx, executable, "tunnel", "--debug", "-l", url)
 	cmd.Env = append(os.Environ(), "TrafficManagerService="+managerService)
 	return cmd
 }
