@@ -7,6 +7,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
@@ -52,6 +54,15 @@ func quitDaemons(ctx context.Context, quitFunc func(context.Context, bool) error
 	return errors.Join(userErr, sudoErr)
 }
 
+func normalizeQuitError(err error) error {
+	if status.Code(err) == codes.Unavailable {
+		// A quit daemon may exit before closing its response stream. An already
+		// unreachable daemon also satisfies the requested terminal state.
+		return nil
+	}
+	return err
+}
+
 func quit(ctx context.Context, isSudo bool) error {
 	cleanupCtx, cancel := detachedCleanupContext(ctx)
 	defer cancel()
@@ -62,5 +73,5 @@ func quit(ctx context.Context, isSudo bool) error {
 	_, err = runRPCStream[rpc.QuitRequest, rpc.QuitResponse](cleanupCtx, func(streamCtx context.Context) (grpc.ClientStream, error) {
 		return cli.Quit(streamCtx)
 	}, &rpc.QuitRequest{Level: plog.GetLogLevel()}, os.Stdout)
-	return err
+	return normalizeQuitError(err)
 }

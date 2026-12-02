@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestQuitDaemonsAttemptsBothAndJoinsErrors(t *testing.T) {
@@ -22,5 +25,24 @@ func TestQuitDaemonsAttemptsBothAndJoinsErrors(t *testing.T) {
 	}
 	if !errors.Is(err, userErr) || !errors.Is(err, sudoErr) {
 		t.Fatalf("joined error = %v", err)
+	}
+}
+
+func TestNormalizeQuitErrorDaemonUnavailableIsSuccess(t *testing.T) {
+	for _, message := range []string{
+		"error reading from server: EOF",
+		`connection error: desc = "transport: Error while dialing: dial unix /tmp/user_daemon.sock: connect: connection refused"`,
+	} {
+		err := status.Error(codes.Unavailable, message)
+		if normalized := normalizeQuitError(err); normalized != nil {
+			t.Errorf("daemon shutdown %q returned %v", message, normalized)
+		}
+	}
+}
+
+func TestNormalizeQuitErrorPreservesFailures(t *testing.T) {
+	sentinel := errors.New("cleanup failed")
+	if err := normalizeQuitError(sentinel); !errors.Is(err, sentinel) {
+		t.Fatalf("cleanup error = %v", err)
 	}
 }
