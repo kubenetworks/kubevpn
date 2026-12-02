@@ -19,10 +19,16 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
+// resolveUninstallNamespace keeps namespace selection on --namespace. The optional
+// positional manager name is accepted for compatibility but never overrides it.
+func resolveUninstallNamespace(namespace string, _ []string) string {
+	return namespace
+}
+
 func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 	var sshConf = &pkgssh.SshConfig{}
 	cmd := &cobra.Command{
-		Use:   "uninstall [MANAGER_NAMESPACE]",
+		Use:   "uninstall [MANAGER_NAME]",
 		Args:  cobra.MaximumNArgs(1),
 		Short: "Uninstall all resource create by kubevpn in k8s cluster",
 		Long: templates.LongDesc(i18n.T(`
@@ -38,9 +44,6 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 
 		# Uninstall another namespace test
 		  kubevpn uninstall -n test
-
-		# Uninstall a centrally installed manager by manager namespace
-		  kubevpn uninstall kubevpn
 
 		# Uninstall cluster api-server behind of bastion host or ssh jump host
 		kubevpn uninstall --ssh-addr 192.168.1.100:22 --ssh-username root --ssh-keyfile ~/.ssh/ssh.pem
@@ -65,9 +68,7 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if len(args) == 1 {
-				ns = args[0]
-			}
+			ns = resolveUninstallNamespace(ns, args)
 			cli, err := daemon.GetClient(false)
 			if err != nil {
 				return err
