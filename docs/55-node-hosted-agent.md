@@ -52,7 +52,7 @@ ProxyInject (server-side)
   │   └─ persist AGENT_PORT_ALLOCATIONS tombstones
   │
   └─ node-boundary DaemonSet agent (one per node)
-      ├─ one kubevpn server tunnel: OwnerID=<nodeName>, IsAgent=true
+      ├─ one kubevpn tunnel: OwnerID=<nodeName>, IsAgent=true
       ├─ watch the manager ConfigMap through a metadata.name-filtered informer
       ├─ filter attachments to this node
       ├─ insert marked host-netns PREROUTING rules BEFORE KUBE-SERVICES:
@@ -84,7 +84,7 @@ explicit return endpoints are required. This was proven by real-cluster errors
 | SA UID annotation | `kubevpn.io/service-account-uid` | forces a rollout after manager reinstall |
 | imagePullPolicy | `IfNotPresent` | supports CI-loaded images |
 
-The agent image contains both `kubevpn server` and `envoy`; each workload's Envoy gets a
+The agent image contains both `kubevpn tunnel` and `envoy`; each workload's Envoy gets a
 unique admin port (`adminBase+5000`) and `--base-id`.
 
 ## 5. Control-plane model

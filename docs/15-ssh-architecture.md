@@ -36,13 +36,13 @@ pkg/daemon/handler/            WebSocket SSH terminal service
 └── registry.go                SSH session registry (sync.Map)
 
 pkg/daemon/action/
-├── sshdaemon.go               SshStart/SshStop RPC — remote TUN server
+├── ssh_start.go               SshStart/SshStop RPC — remote TUN server
 ├── sshconv.go                 RPC SshJump → SshConfig conversion
 └── writer.go                  resolveKubeconfigBytes — SSH tunnel kubeconfig resolution (in-memory bytes)
 
 cmd/kubevpn/cmds/
 ├── ssh.go                     `kubevpn ssh` command
-└── sshdaemon.go               `kubevpn ssh-daemon` command (hidden, called on remote)
+└── ssh_start.go               `kubevpn ssh-start` command (hidden, called on remote)
 ```
 
 ## Feature 1: SSH Jump Host
@@ -419,7 +419,7 @@ handle(lite):
     │   │
     │   ├── Get local IP
     │   ├── PortMapUntil: 127.0.0.1:localPort → 127.0.0.1:10801 (remote)
-    │   ├── RemoteRun: kubevpn ssh-daemon --client-ip <localIP>
+    │   ├── RemoteRun: kubevpn ssh-start --client-ip <localIP>
     │   │   └── Remote daemon executes SshStart RPC
     │   │       ├── Create TUN device (net=198.18.0.0/32 route IP)
     │   │       ├── Start gvisor TCP listener (:10801)
@@ -473,7 +473,7 @@ type connWatcher struct {
 
 When the WebSocket disconnects, the `closed()` channel is closed, triggering context cancel, which cascades cleanup across the entire session.
 
-## Feature 3: SSH Remote TUN Server (`ssh-daemon`)
+## Feature 3: SSH Remote TUN Server (`ssh-start`)
 
 ### RPC Definitions
 
@@ -487,7 +487,7 @@ message SshStopRequest { string ClientIP = 1; }
 message SshStopResponse { string ServerIP = 1; }
 ```
 
-### SshStart Logic (`daemon/action/sshdaemon.go`)
+### SshStart Logic (`daemon/action/ssh_start.go`)
 
 ```
 SshStart(ctx, req):
@@ -562,7 +562,7 @@ Creation (Full mode):                        Teardown:
     → DialSshRemote                            ├── WebSocket disconnect (connWatcher)
     → installKubevpnOnRemote                   ├── SSH shell exit (session.Wait)
     → Set up SSH port forwarding               ├── User ctrl+c (ctx cancel)
-    → RemoteRun ssh-daemon                     └── daemon exit
+    → RemoteRun ssh-start                     └── daemon exit
       → remote SshStart RPC                  Cascade:
         → create TUN + gvisor                  → cancel ctx
     → Create local TUN + gvisor                → SSH session closed

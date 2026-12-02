@@ -29,3 +29,11 @@ Proxy and Service interception use the `kubevpn-nodeagent` DaemonSet. The manage
 namespace must allow privileged pods with `hostPID=true` and a read-only host
 `/proc` mount. The agent does not use `hostNetwork`, and workloads/Services are
 not modified. Unprivileged AWS Fargate data planes are not supported.
+
+## Unified traffic manager
+
+The chart creates one `manager` container running `kubevpn server --debug`. VPN,
+xDS/DHCP, and DNS share one Go process and one `resources` configuration. Startup,
+readiness, and liveness use the aggregate gRPC health service on port 9002, so the
+cluster must support native gRPC probes (Kubernetes 1.24+). The post-install Job
+runs `kubevpn helm-init` to initialize TLS and restart the manager.

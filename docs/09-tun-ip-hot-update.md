@@ -67,7 +67,7 @@ The existing envoy control-plane (`pkg/xds`) already provides:
                           |
               +-----------+-----------+
               |  Sidecar (workload)    |
-              |  kubevpn server        |
+              |  kubevpn tunnel        |
               |  +-- startup: GetTunIP |
               |      (once, no watcher) |
               |  envoy sidecar         |
@@ -214,7 +214,7 @@ func runServer(ctx context.Context, server serverv3.Server, tunConfig *TunConfig
 
 #### 4.4 Sidecar: Fetch IP at Startup + Background Watch
 
-Modify the TUN protocol factory (`tunProtocolFactory`) in `kubevpn server`:
+Modify the TUN protocol factory (`tunProtocolFactory`) in `kubevpn tunnel`:
 
 ```go
 func tunProtocolFactory(node *Node, hub *RouteHub) (net.Listener, Handler, error) {
@@ -260,7 +260,7 @@ The reasoning:
 - The sidecar's own TUN IP only matters for its data-plane connection back to the traffic manager (`:10801`); it does not need to track client IP changes.
 - The value that *does* change at runtime is the **client's** TUN IP, which is the envoy routing target (`Rule.LocalTunIPv4/v6`). That is now updated at the control-plane by `syncEnvoyRuleIP` and propagated to the sidecar's envoy via the standard `ConfigMap → Watcher → Processor → xDS` push. There is no hardcoded DNAT-to-client-IP anymore — all traffic is DNAT'd to the local envoy listener (`:15006`), and envoy routes to the current client IP.
 
-So the sidecar's `kubevpn server` container has no IP-watch logic. `pkg/tun.ChangeIP` is now used **only on the client side** (see below); `pkg/tun.UpdateDNAT` is no longer called by either side (it remains as a low-level helper but has no callers after the unified proxy mode).
+So the sidecar's `kubevpn tunnel` container has no IP-watch logic. `pkg/tun.ChangeIP` is now used **only on the client side** (see below); `pkg/tun.UpdateDNAT` is no longer called by either side (it remains as a low-level helper but has no callers after the unified proxy mode).
 
 #### 4.6 Webhook IP Allocation (Removed)
 
@@ -289,7 +289,7 @@ if tunIPPoolChanged(old, new) {
 ```
 Pod created (with sidecar, no webhook IP allocation)
   |
-Sidecar container starts (kubevpn server -l "tun:/tcp://tm:10801?net=&route=...")
+Sidecar container starts (kubevpn tunnel -l "tun:/tcp://tm:10801?net=&route=...")
   -> gRPC dial traffic-manager:9002
   -> GetTunIP(ownerID=podName) -> 198.18.0.5/32   (once, at startup)
   -> createTun("utun0", "198.18.0.5/32")

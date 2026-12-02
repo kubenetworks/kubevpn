@@ -69,6 +69,7 @@ pkg/
 ├── config/            Constants, image config, syncthing paths
 ├── controlplane/      Envoy xDS control plane (gRPC, config cache)
 ├── endpoint/          Protocol/URI/TLS/SSH/UDP-relay assembly and Serve
+├── trafficmanager/    Single-process traffic manager (VPN + xDS/DHCP + DNS, aggregate health and lifecycle)
 ├── cp/                File copy (kubectl cp equivalent)
 ├── daemon/            gRPC daemon server
 │   ├── action/        Per-command daemon handlers (connect, proxy, leave, etc.)

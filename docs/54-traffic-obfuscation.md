@@ -26,7 +26,7 @@ Two weaknesses made the kubevpn data plane identifiable and, in one path, unencr
 **Zero production impact**: the traffic-manager unconditionally creates the TLS Secret
 (`pkg/cluster/manager/manager.go`), the server container injects it via `EnvFrom`
 SecretRef, and sidecars get the env explicitly (`pkg/inject/container.go`). The only
-affected path is running `kubevpn server` locally **without** the TLS env, which now fails
+affected path is running `kubevpn tunnel` locally **without** the TLS env, which now fails
 at startup with an actionable message instead of silently running plaintext. That is the
 intended behavior change.
 

@@ -41,41 +41,47 @@ The traffic manager is a pod deployed in the cluster that provides the VPN serve
 >
 > Injection is server-side only (no client fallback), so if neither grants access the
 > proxy/leave fails.
-| 5 | Service | `kubevpn-traffic-manager` | ClusterIP: 10801/TCP, 9002/TCP, 53/UDP |
+| 5 | Service | `kubevpn-traffic-manager` | ClusterIP: 10801/TCP, 10802/TCP, 9002/TCP, 53/UDP |
 | 6 | ConfigMap | `kubevpn-traffic-manager` | Initial keys: ENVOY_CONFIG, TUN_IP_POOL, CLUSTER_CIDRS (TUN_ALLOCS added lazily on first IP allocation) |
 | 7 | Secret | `kubevpn-traffic-manager` | TLS cert/key/server_name (Opaque type, env-var friendly keys) |
-| 8 | Deployment | `kubevpn-traffic-manager` | 3 containers: vpn, xds, dns |
+| 8 | Deployment | `kubevpn-traffic-manager` | 1 container: manager |
 
 If any step fails, `cleanupTrafficManagerResources` deletes all resources (best-effort).
 
 ## 3. Deployment Spec (`genDeploySpec`)
 
-### Containers
+### Unified container
 
 | Container | Command | Ports | Resources | Security |
 |-----------|---------|-------|-----------|----------|
-| `vpn` | `kubevpn server -l gtcp://:10801 -l gudp://:10802` | 10801/TCP | 500m-2000m CPU, 512Mi-2Gi mem | `privileged: false` |
-| `xds` | `kubevpn xds` | 9002/TCP | 100m-200m CPU, 128Mi-256Mi mem | — |
-| `dns` | `kubevpn dns` | 53/UDP | 100m-200m CPU, 128Mi-256Mi mem | — |
+| `manager` | `kubevpn server --debug` | 10801/TCP, 10802/TCP, 9002/TCP, 53/UDP | requests 500m/512Mi; limits 2 CPU/2Gi | `privileged: false` |
 
-### Health Probes
+`trafficmanager.Run` starts VPN, xDS/DHCP, and DNS in one Go process. The original
+standalone listener command is now `kubevpn tunnel`, which node-agent uses for its
+node tunnel. Any core component's fatal error stops the other components and exits
+the process so Kubernetes restarts the whole manager. Normal shutdown has a 25-second bound.
 
-vpn and xds containers have TCP socket probes:
+### Health probes
+
+The 9002 gRPC server exposes the standard gRPC health service. It reports
+`SERVING` only after the VPN listeners, DNS UDP socket, and xDS/DHCP server are all
+ready. Startup, readiness, and liveness probes all use the aggregate gRPC check:
 
 ```
-Liveness:  TCP port, initialDelay=5s, period=15s, failureThreshold=3
-Readiness: TCP port, initialDelay=3s, period=10s, failureThreshold=3
-Startup:   TCP port, initialDelay=1s, period=2s,  failureThreshold=15
+Liveness:  gRPC 9002, initialDelay=5s, period=15s, failureThreshold=3
+Readiness: gRPC 9002, initialDelay=3s, period=10s, failureThreshold=3
+Startup:   gRPC 9002, initialDelay=1s, period=2s,  failureThreshold=15
 ```
 
-**VPN container probes use port 10802 (gudp)**, not 10801 (gtcp). The gudp listener is a TCP listener (UDP-over-TCP relay), so `tcpSocket` probes work. Using 10802 avoids polluting the gtcp handler logs with probe-triggered EOF errors, since the gtcp handler expects length-prefixed framing on every connection.
+The unified health check requires Kubernetes 1.24+ (native gRPC probes).
 
-### Other Settings
+### Other settings
 
 - `sidecar.istio.io/inject: "false"` annotation (prevent Istio sidecar injection)
 - `restartPolicy: Always`
+- `Recreate` rollout strategy (at most one DHCP lease writer)
 - Selector: `app: kubevpn-traffic-manager`
-- `envFrom: secretRef` on vpn container (TLS env vars)
+- `envFrom: secretRef` on the manager container (TLS env vars)
 - Optional `imagePullSecrets` if configured
 
 ## 4. TLS Secret
@@ -114,7 +120,7 @@ Before creating, `createOutboundPod` calls `util.DetectPodExists` to check if a 
 
 ## 8. Helm Chart vs Code
 
-The Helm chart (`charts/kubevpn/`) creates the same resources but via templates. The chart also includes a `Job` (post-install hook running `kubevpn once`) for TLS cert generation and namespace labeling that `createOutboundPod` does inline.
+The Helm chart (`charts/kubevpn/`) creates the same resources but via templates. The chart also includes a `Job` (post-install hook running `kubevpn helm-init`) for TLS cert generation and namespace labeling that `createOutboundPod` does inline.
 
 ## 9. Related Files
 
@@ -127,5 +133,8 @@ The Helm chart (`charts/kubevpn/`) creates the same resources but via templates.
 | `pkg/cluster/workload/pod.go` | Pod readiness and status reporting |
 | `pkg/handler/connect_upgrade.go` | Session-level version checks, CLI banner and upgrade progress |
 | `pkg/handler/once.go` | Helm post-install hook entry point |
+| `pkg/trafficmanager/` | Single-process VPN/xDS/DNS orchestration, aggregate health and bounded shutdown |
+| `cmd/kubevpn/cmds/server.go` | Unified manager process entry point |
+| `cmd/kubevpn/cmds/tunnel.go` | Generic listener/tunnel command used by node-agent |
 | `pkg/util/netutil/tls.go` | GenTLSCert, GetTlsClientConfig, GetTlsServerConfig |
 | `charts/kubevpn/` | Helm chart equivalent |
