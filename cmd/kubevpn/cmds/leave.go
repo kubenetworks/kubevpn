@@ -5,8 +5,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/grpc"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
@@ -48,19 +47,10 @@ func CmdLeave(f cmdutil.Factory) *cobra.Command {
 				Workloads: args,
 				Level:     plog.GetLogLevel(),
 			}
-			resp, err := cli.Leave(context.Background())
+			_, err = runRPCStream[rpc.LeaveRequest, rpc.LeaveResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Leave(ctx)
+			}, req, os.Stdout)
 			if err != nil {
-				return err
-			}
-			err = resp.Send(req)
-			if err != nil {
-				return err
-			}
-			_, err = printProgressStream[rpc.LeaveResponse](cmd.Context(), resp, os.Stdout)
-			if err != nil {
-				if status.Code(err) == codes.Canceled {
-					return nil
-				}
 				return err
 			}
 			return nil

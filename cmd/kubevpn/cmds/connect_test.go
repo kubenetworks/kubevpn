@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
@@ -62,7 +63,9 @@ func TestPrintConnectGRPCStreamReturnsConnectionID(t *testing.T) {
 	}
 	var out bytes.Buffer
 
-	connectionID, err := printConnectGRPCStream(context.Background(), stream, &out)
+	connectionID, err := runRPCStream[rpc.ConnectRequest, rpc.ConnectResponse](context.Background(), func(context.Context) (grpc.ClientStream, error) {
+		return stream, nil
+	}, &rpc.ConnectRequest{}, &out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +84,9 @@ func TestPrintConnectGRPCStreamSendsCancelOnContextDone(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = printConnectGRPCStream(ctx, stream, io.Discard)
+		_, _ = runRPCStream[rpc.ConnectRequest, rpc.ConnectResponse](ctx, func(context.Context) (grpc.ClientStream, error) {
+			return stream, nil
+		}, &rpc.ConnectRequest{}, io.Discard)
 	}()
 
 	cancel()

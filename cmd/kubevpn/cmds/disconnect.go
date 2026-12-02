@@ -6,8 +6,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/grpc"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
@@ -67,19 +66,10 @@ func CmdDisconnect(f cmdutil.Factory) *cobra.Command {
 				All:          ptr.To(all),
 				Level:        plog.GetLogLevel(),
 			}
-			resp, err := cli.Disconnect(context.Background())
+			_, err = runRPCStream[rpc.DisconnectRequest, rpc.DisconnectResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Disconnect(ctx)
+			}, req, os.Stdout)
 			if err != nil {
-				return err
-			}
-			err = resp.Send(req)
-			if err != nil {
-				return err
-			}
-			_, err = printProgressStream[rpc.DisconnectResponse](cmd.Context(), resp, os.Stdout)
-			if err != nil {
-				if status.Code(err) == codes.Canceled {
-					return nil
-				}
 				return err
 			}
 			printSuccess(os.Stdout, "Disconnect completed")

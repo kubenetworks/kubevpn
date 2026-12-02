@@ -3,14 +3,11 @@ package cmds
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
@@ -122,30 +119,19 @@ func CmdConnect(f cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var resp grpc.BidiStreamingClient[rpc.ConnectRequest, rpc.ConnectResponse]
-			resp, err = cli.Connect(context.Background())
+			_, err = runRPCStream[rpc.ConnectRequest, rpc.ConnectResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Connect(ctx)
+			}, req, os.Stdout)
 			if err != nil {
-				return err
-			}
-			err = resp.Send(req)
-			if err != nil {
-				return err
-			}
-			if err != nil {
-				return err
-			}
-			_, err = printConnectGRPCStream(cmd.Context(), resp, os.Stdout)
-			if err != nil {
-				if status.Code(err) == codes.Canceled {
-					return nil
-				}
 				return err
 			}
 			if !foreground {
 				printSlogan(os.Stdout)
 			} else {
 				<-cmd.Context().Done()
-				err = disconnect(cli, bytes, ns, sshConf)
+				cleanupCtx, cleanupCancel := detachedCleanupContext(cmd.Context())
+				defer cleanupCancel()
+				err = disconnect(cleanupCtx, cli, bytes, ns, sshConf)
 				if err != nil {
 					return err
 				}
@@ -166,31 +152,18 @@ func CmdConnect(f cmdutil.Factory) *cobra.Command {
 	return cmd
 }
 
-func printConnectGRPCStream(ctx context.Context, clientStream grpc.ClientStream, out io.Writer) (string, error) {
-	return printProgressStream[rpc.ConnectResponse](ctx, clientStream, out)
-}
-
-func disconnect(cli rpc.DaemonClient, bytes []byte, ns string, sshConf *pkgssh.SshConfig) error {
-	resp, err := cli.Disconnect(context.Background())
-	if err != nil {
-		plog.G(context.Background()).Errorf("Disconnect error: %v", err)
-		return err
-	}
-	err = resp.Send(&rpc.DisconnectRequest{
+func disconnect(ctx context.Context, cli rpc.DaemonClient, bytes []byte, ns string, sshConf *pkgssh.SshConfig) error {
+	req := &rpc.DisconnectRequest{
 		KubeconfigBytes: ptr.To(string(bytes)),
 		Namespace:       ptr.To(ns),
 		SshJump:         handler.SshConfigToRPC(sshConf),
 		Level:           plog.GetLogLevel(),
-	})
-	if err != nil {
-		plog.G(context.Background()).Errorf("Disconnect error: %v", err)
-		return err
 	}
-	_, err = printProgressStream[rpc.DisconnectResponse](nil, resp, os.Stdout)
+	_, err := runRPCStream[rpc.DisconnectRequest, rpc.DisconnectResponse](ctx, func(streamCtx context.Context) (grpc.ClientStream, error) {
+		return cli.Disconnect(streamCtx)
+	}, req, os.Stdout)
 	if err != nil {
-		if status.Code(err) == codes.Canceled {
-			return nil
-		}
+		plog.G(ctx).Errorf("Disconnect error: %v", err)
 		return err
 	}
 	return nil

@@ -7,8 +7,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/grpc"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	utilcomp "k8s.io/kubectl/pkg/util/completion"
 	"k8s.io/kubectl/pkg/util/i18n"
@@ -119,19 +118,10 @@ func CmdSync(f cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := cli.Sync(context.Background())
+			_, err = runRPCStream[rpc.SyncRequest, rpc.SyncResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Sync(ctx)
+			}, req, os.Stdout)
 			if err != nil {
-				return err
-			}
-			err = resp.Send(req)
-			if err != nil {
-				return err
-			}
-			_, err = printProgressStream[rpc.SyncResponse](cmd.Context(), resp, os.Stdout)
-			if err != nil {
-				if status.Code(err) == codes.Canceled {
-					return nil
-				}
 				return err
 			}
 			printSlogan(os.Stdout)

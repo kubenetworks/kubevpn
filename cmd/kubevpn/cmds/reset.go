@@ -5,8 +5,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/grpc"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
@@ -70,19 +69,10 @@ func CmdReset(f cmdutil.Factory) *cobra.Command {
 				SshJump:         handler.SshConfigToRPC(sshConf),
 				Level:           plog.GetLogLevel(),
 			}
-			resp, err := cli.Reset(context.Background())
+			_, err = runRPCStream[rpc.ResetRequest, rpc.ResetResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Reset(ctx)
+			}, req, os.Stdout)
 			if err != nil {
-				return err
-			}
-			err = resp.Send(req)
-			if err != nil {
-				return err
-			}
-			_, err = printProgressStream[rpc.ResetResponse](cmd.Context(), resp, os.Stdout)
-			if err != nil {
-				if status.Code(err) == codes.Canceled {
-					return nil
-				}
 				return err
 			}
 			return nil

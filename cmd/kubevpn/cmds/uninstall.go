@@ -5,8 +5,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/grpc"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
@@ -67,20 +66,16 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			disconnectResp, err := cli.Disconnect(context.Background())
-			if err != nil {
-				plog.G(cmd.Context()).Warnf("Failed to disconnect from cluster: %v", err)
-			} else {
-				err = disconnectResp.Send(&rpc.DisconnectRequest{
-					KubeconfigBytes: ptr.To(string(bytes)),
-					Namespace:       ptr.To(ns),
-					SshJump:         handler.SshConfigToRPC(sshConf),
-					Level:           plog.GetLogLevel(),
-				})
-				if err != nil {
-					plog.G(cmd.Context()).Warnf("Failed to disconnect from cluster: %v", err)
-				}
-				_, _ = printProgressStream[rpc.DisconnectResponse](cmd.Context(), disconnectResp, os.Stdout)
+			_, disconnectErr := runRPCStream[rpc.DisconnectRequest, rpc.DisconnectResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Disconnect(ctx)
+			}, &rpc.DisconnectRequest{
+				KubeconfigBytes: ptr.To(string(bytes)),
+				Namespace:       ptr.To(ns),
+				SshJump:         handler.SshConfigToRPC(sshConf),
+				Level:           plog.GetLogLevel(),
+			}, os.Stdout)
+			if disconnectErr != nil {
+				plog.G(cmd.Context()).Warnf("Failed to disconnect from cluster: %v", disconnectErr)
 			}
 
 			req := &rpc.UninstallRequest{
@@ -89,19 +84,10 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 				SshJump:         handler.SshConfigToRPC(sshConf),
 				Level:           plog.GetLogLevel(),
 			}
-			resp, err := cli.Uninstall(context.Background())
+			_, err = runRPCStream[rpc.UninstallRequest, rpc.UninstallResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Uninstall(ctx)
+			}, req, os.Stdout)
 			if err != nil {
-				return err
-			}
-			err = resp.Send(req)
-			if err != nil {
-				return err
-			}
-			_, err = printProgressStream[rpc.UninstallResponse](cmd.Context(), resp, os.Stdout)
-			if err != nil {
-				if status.Code(err) == codes.Canceled {
-					return nil
-				}
 				return err
 			}
 			return nil
