@@ -69,8 +69,6 @@ func NewKubeVPNCommand() *cobra.Command {
 				CmdDNS(factory),
 				CmdSyncthing(factory),
 				CmdOnce(factory),
-				CmdAgent(factory),
-				CmdAgentEnvoyConfig(factory),
 				CmdNodeAgent(),
 			},
 		},
