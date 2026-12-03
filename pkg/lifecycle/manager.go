@@ -14,8 +14,10 @@ import (
 type keyedMutex struct {
 	mu    sync.Mutex
 	locks map[ResourceKey]*sync.Mutex
-	// contended observes actual ResourceKey contention in deterministic tests.
-	contended chan<- ResourceKey
+	// beforeLock and contended provide deterministic lock-boundary handshakes
+	// for concurrency tests without changing production lock semantics.
+	beforeLock func(ResourceKey)
+	contended  chan<- ResourceKey
 }
 
 func (m *keyedMutex) lock(key ResourceKey) *sync.Mutex {
@@ -29,6 +31,9 @@ func (m *keyedMutex) lock(key ResourceKey) *sync.Mutex {
 		m.locks[key] = lock
 	}
 	m.mu.Unlock()
+	if m.beforeLock != nil {
+		m.beforeLock(key)
+	}
 	if !lock.TryLock() {
 		if m.contended != nil {
 			m.contended <- key
@@ -416,12 +421,14 @@ func (m *Manager) Delete(ctx context.Context, key ResourceKey) error {
 			return err
 		}
 	}
-	rootLock := m.resources.lock(key)
-	defer rootLock.Unlock()
 	if gate != nil && key.Kind == KindConnection {
+		// Join admitted readers before taking the root key. A reader that was
+		// admitted but has not acquired that key must be free to finish.
 		gate.operations.Lock()
 		joined = true
 	}
+	rootLock := m.resources.lock(key)
+	defer rootLock.Unlock()
 
 	// Re-read after exclusive admission so children admitted before Deleting are
 	// included in this graph cleanup rather than left behind by a stale snapshot.

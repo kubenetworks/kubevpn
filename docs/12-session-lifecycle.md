@@ -142,8 +142,9 @@ admission and key acquisition, the complete persisted Owner chain is checked fro
 snapshot; any Deleting, CleanupPending, or Removed ancestor rejects the child with
 `ErrParentDeleting`, even when a fresh Manager has no in-memory gate history.
 Disconnect, quit, and Connection replacement close new child admission before joining started
-readers. Connection deletion also publishes Deleting before waiting on the root ResourceKey, then
-holds exclusive admission and the graph root through cleanup. Store updates
+readers. Connection deletion also publishes Deleting before waiting on the root ResourceKey, joins
+admitted readers before acquiring that root key, then holds exclusive admission and the graph root
+through cleanup. Store updates
 are never held across Adapter/RPC/Kubernetes calls. Creating and adapter-result writebacks compare
 the expected Revision and return `ErrResourceConflict` rather than overwriting newer state. Recover
 re-reads every record immediately before dispatch, and ObserveOnly observation failures retain the

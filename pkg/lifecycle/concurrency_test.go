@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -281,6 +282,82 @@ func TestConcurrentDisconnectPublishesDeletingBeforeBlockedConnectionObserve(t *
 	}
 	if err := receiveOperationResult(t, deleteDone); err != nil {
 		t.Fatalf("disconnect failed: %v", err)
+	}
+	if got := store.Snapshot().Resources[connection]; got.Phase != PhaseRemoved {
+		t.Fatalf("connection phase=%s, want Removed", got.Phase)
+	}
+}
+
+func TestConcurrentDeleteJoinsObserveWaitingForRootKey(t *testing.T) {
+	connection := ResourceKey{Kind: KindConnection, ID: "conn"}
+	store := newConcurrencyStore(t, ResourceRecord{Key: connection, Phase: PhaseActive})
+	deleteStarted := make(chan ResourceKey, 1)
+	releaseDelete := make(chan struct{})
+	var releaseDeleteOnce sync.Once
+	unblockDelete := func() { releaseDeleteOnce.Do(func() { close(releaseDelete) }) }
+	defer unblockDelete()
+	adapter := &concurrentAdapter{deleteStarted: deleteStarted, releaseDelete: releaseDelete}
+	manager := NewManager(store, map[Kind]Adapter{KindConnection: adapter})
+	contended := make(chan ResourceKey, 1)
+	manager.resources.contended = contended
+	observeAtRootKey := make(chan struct{})
+	allowRootKey := make(chan struct{})
+	var pauseFirst atomic.Bool
+	pauseFirst.Store(true)
+	manager.resources.beforeLock = func(key ResourceKey) {
+		if key == connection && pauseFirst.CompareAndSwap(true, false) {
+			close(observeAtRootKey)
+			<-allowRootKey
+		}
+	}
+
+	observeDone := make(chan error, 1)
+	go func() {
+		_, err := manager.Observe(context.Background(), connection)
+		observeDone <- err
+	}()
+	select {
+	case <-observeAtRootKey:
+	case <-time.After(concurrencyTestTimeout):
+		t.Fatal("Observe did not reach the pre-root-key handshake")
+	}
+	deleteDone := make(chan error, 1)
+	go func() { deleteDone <- manager.Delete(context.Background(), connection) }()
+	if !store.waitPhase(connection, PhaseDeleting) {
+		close(allowRootKey)
+		_ = receiveOperationResult(t, observeDone)
+		_ = receiveOperationResult(t, deleteDone)
+		t.Fatal("Connection Delete did not publish Deleting")
+	}
+
+	close(allowRootKey)
+	select {
+	case err := <-observeDone:
+		if err != nil {
+			t.Fatalf("admitted Observe failed: %v", err)
+		}
+	case <-contended:
+		// Broken ordering: Delete owns the root key and waits for Observe's
+		// read admission, while Observe now waits for that root key. Unlock the
+		// test mutex once solely to join the deliberately deadlocked old code.
+		manager.resources.mu.Lock()
+		rootLock := manager.resources.locks[connection]
+		manager.resources.mu.Unlock()
+		rootLock.Unlock()
+		_ = receiveOperationResult(t, observeDone)
+		receiveResourceKey(t, deleteStarted)
+		// Keep the mutex locked on Delete's behalf until its deferred Unlock.
+		rootLock.Lock()
+		unblockDelete()
+		_ = receiveOperationResult(t, deleteDone)
+		t.Fatal("Connection Delete deadlocked with an admitted Observe waiting for the root key")
+	case <-time.After(concurrencyTestTimeout):
+		t.Fatal("Observe and Delete did not reach a bounded outcome")
+	}
+	receiveResourceKey(t, deleteStarted)
+	unblockDelete()
+	if err := receiveOperationResult(t, deleteDone); err != nil {
+		t.Fatalf("Connection Delete failed: %v", err)
 	}
 	if got := store.Snapshot().Resources[connection]; got.Phase != PhaseRemoved {
 		t.Fatalf("connection phase=%s, want Removed", got.Phase)
