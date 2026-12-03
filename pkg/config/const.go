@@ -170,3 +170,8 @@ func GetPProfPath() string {
 func GetDBPath() string {
 	return filepath.Join(daemonPath, DBFile)
 }
+
+// GetLifecycleStorePath returns the file path for the lifecycle resource store.
+func GetLifecycleStorePath() string {
+	return filepath.Join(daemonPath, "resources.yaml")
+}
