@@ -260,8 +260,12 @@ func genSyncMsg(w *tabwriter.Writer, list []*rpc.Status) {
 	_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", strings.Repeat(" ", len("CURRENT")), "CONNECTION ID", "NAMESPACE", "NAME", "HEADERS", "TO NAME", "SYNCTHING GUI")
 	for _, c := range list {
 		for _, sync := range c.SyncList {
-			//_, _ = fmt.Fprintf(w, "%s\n", sync.Workload)
-			for _, rule := range sync.RuleList {
+			sources := strings.Split(sync.Workload, ",")
+			for i, rule := range sync.RuleList {
+				workload := sync.Workload
+				if len(sources) == len(sync.RuleList) {
+					workload = sources[i]
+				}
 				var headers []string
 				for k, v := range rule.Headers {
 					headers = append(headers, fmt.Sprintf("%s=%s", k, v))
@@ -273,7 +277,7 @@ func genSyncMsg(w *tabwriter.Writer, list []*rpc.Status) {
 					"",
 					c.ConnectionID,
 					sync.Namespace,
-					sync.Workload,
+					workload,
 					strings.Join(headers, ","),
 					rule.DstWorkload,
 					sync.SyncthingGUIAddr,

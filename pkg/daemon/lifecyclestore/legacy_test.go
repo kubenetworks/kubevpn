@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -268,6 +269,56 @@ func TestMigrateLegacyConsumesSyncSessionsDeterministically(t *testing.T) {
 	}
 	if !bytes.Equal(firstOutput, secondOutput) {
 		t.Fatal("migration output depends on SyncSessions input order")
+	}
+}
+
+func TestMigrateLegacySplitsMultiSourceIdentifiedSession(t *testing.T) {
+	raw := marshalConnectRequest(t, &rpc.ConnectRequest{ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Namespace: "default"})
+	legacy := legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{
+		RequestRaw: raw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", WorkloadNamespace: "default",
+		SyncSessions: []*legacySync{{
+			SessionID: "group-id", WorkloadNamespace: "workloads", ManagerNamespace: "kubevpn", Headers: map[string]string{"user": "alice"},
+			Workloads: []string{"deployments/z", "deployments/a"}, TargetContainer: "app", TargetImage: "sync:v1",
+			TargetWorkloadNames:  map[string]string{"deployments/z": "deployments/z-sync", "deployments/a": "deployments/a-sync"},
+			OriginKubeconfigPath: "/sync/config", LocalDir: "/local", RemoteDir: "/remote",
+		}},
+	}}}
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "config.yaml")
+	newPath := filepath.Join(dir, "resources.yaml")
+	writeLegacyConfig(t, oldPath, legacy)
+	if err := MigrateLegacy(oldPath, newPath); err != nil {
+		t.Fatal(err)
+	}
+	state, err := Read(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: "group-id"}] != nil {
+		t.Fatal("multi-source group retained a single ambiguous lifecycle ID")
+	}
+	for _, source := range []string{"deployments/z", "deployments/a"} {
+		id := lifecycle.StableID("group-id", source)
+		sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: id}
+		cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: id}
+		routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: id}
+		session := state.Resources[sessionKey]
+		clone := state.Resources[cloneKey]
+		route := state.Resources[routeKey]
+		if session == nil || clone == nil || route == nil {
+			t.Fatalf("source %s did not receive matching session/clone/route IDs %s", source, id)
+		}
+		if clone.Owner == nil || *clone.Owner != sessionKey || route.Owner == nil || *route.Owner != sessionKey {
+			t.Fatalf("split ownership for %s: clone=%+v route=%+v", source, clone, route)
+		}
+		var payload SyncPayload
+		decodeDomainPayload(t, session, "sync", &payload)
+		if payload.SessionID != id || payload.Source != source || payload.TargetWorkloadNames[source] != "deployments/"+strings.TrimPrefix(source, "deployments/")+"-sync" {
+			t.Fatalf("split payload for %s=%+v", source, payload)
+		}
+		if !reflect.DeepEqual(payload.Workloads, []string{"deployments/z", "deployments/a"}) || payload.LocalDir != "/local" || payload.RemoteDir != "/remote" {
+			t.Fatalf("split lost original group configuration for %s: %+v", source, payload)
+		}
 	}
 }
 

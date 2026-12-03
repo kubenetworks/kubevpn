@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -138,7 +140,11 @@ func (svr *Server) LoadFromConfig(ctx context.Context) error {
 // restoreSyncMetadata reattaches persisted sync configuration without starting
 // Syncthing, initializing Kubernetes clients, or recovering runtime workers.
 func (svr *Server) restoreSyncMetadata(record *connectionRecord) error {
-	if len(record.SyncSessions) == 0 {
+	sessions, err := syncMetadataFromRecord(record)
+	if err != nil {
+		return err
+	}
+	if len(sessions) == 0 {
 		return nil
 	}
 	connection, _ := svr.registry.find(record.ConnectionID)
@@ -146,11 +152,8 @@ func (svr *Server) restoreSyncMetadata(record *connectionRecord) error {
 	if !ok {
 		return fmt.Errorf("connection %s: %w", record.ConnectionID, config.ErrConnectionNotFound)
 	}
-	for _, sync := range record.SyncSessions {
-		if sync == nil {
-			return fmt.Errorf("connection %s contains an empty sync session", record.ConnectionID)
-		}
-		control.SetSyncSession(sync.SessionID, syncOptionsFromRecord(sync))
+	for _, id := range slices.Sorted(maps.Keys(sessions)) {
+		control.SetSyncSession(id, sessions[id])
 	}
 	return nil
 }

@@ -1,10 +1,13 @@
 package action
 
 import (
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
 // connectionRecord is the historical on-disk JSON contract, independent of the
@@ -64,6 +67,63 @@ func syncOptionsFromRecord(record *syncRecord) *handler.SyncOptions {
 		TargetContainer: record.TargetContainer, TargetImage: record.TargetImage, TargetWorkloadNames: maps.Clone(record.TargetWorkloadNames),
 		OriginKubeconfigPath: record.OriginKubeconfigPath, LocalDir: record.LocalDir, RemoteDir: record.RemoteDir,
 	}
+}
+
+func syncMetadataFromRecord(record *connectionRecord) (map[string]*handler.SyncOptions, error) {
+	result := make(map[string]*handler.SyncOptions)
+	sourceOwners := make(map[string]string)
+	claimSource := func(source, sessionID string) error {
+		if source == "" {
+			return fmt.Errorf("connection %s contains an empty sync source", record.ConnectionID)
+		}
+		if previous, exists := sourceOwners[source]; exists {
+			return fmt.Errorf("sync source %s is owned by both %s and %s", source, previous, sessionID)
+		}
+		sourceOwners[source] = sessionID
+		return nil
+	}
+
+	if historical := record.Sync; historical != nil {
+		if len(historical.Workloads) == 0 {
+			return nil, fmt.Errorf("connection %s historical sync has no sources", record.ConnectionID)
+		}
+		for _, source := range historical.Workloads {
+			sessionID := lifecycle.StableID(record.ConnectionID, source)
+			if _, exists := result[sessionID]; exists {
+				return nil, fmt.Errorf("duplicate sync session %s", sessionID)
+			}
+			if err := claimSource(source, sessionID); err != nil {
+				return nil, err
+			}
+			options := syncOptionsFromRecord(historical)
+			options.Workloads = []string{source}
+			options.TargetWorkloadNames = map[string]string{source: historical.TargetWorkloadNames[source]}
+			result[sessionID] = options
+		}
+	}
+
+	ordered := slices.Clone(record.SyncSessions)
+	for i, sync := range ordered {
+		if sync == nil {
+			return nil, fmt.Errorf("connection %s contains an empty sync session", record.ConnectionID)
+		}
+		if sync.SessionID == "" {
+			return nil, fmt.Errorf("connection %s sync session %d has no session ID", record.ConnectionID, i)
+		}
+	}
+	slices.SortFunc(ordered, func(a, b *syncRecord) int { return strings.Compare(a.SessionID, b.SessionID) })
+	for _, sync := range ordered {
+		if _, exists := result[sync.SessionID]; exists {
+			return nil, fmt.Errorf("duplicate sync session %s", sync.SessionID)
+		}
+		for _, source := range sync.Workloads {
+			if err := claimSource(source, sync.SessionID); err != nil {
+				return nil, err
+			}
+		}
+		result[sync.SessionID] = syncOptionsFromRecord(sync)
+	}
+	return result, nil
 }
 
 func recordConnection(c *handler.ConnectOptions) *connectionRecord {

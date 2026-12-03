@@ -244,6 +244,8 @@ func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.
 			sessionID := explicitSessionID
 			if sessionID == "" {
 				sessionID = lifecycle.StableID(record.ConnectionID, source)
+			} else if len(sync.Workloads) > 1 {
+				sessionID = lifecycle.StableID(explicitSessionID, source)
 			}
 			if previousOwner, exists := sourceOwners[source]; exists {
 				return fmt.Errorf("legacy sync source %s is owned by both %s and %s", source, previousOwner, sessionID)
