@@ -258,6 +258,8 @@ type pipeClient struct {
 	os      net.Conn
 	replies <-chan []byte
 	packets <-chan []byte
+	device  *tunDevice
+	cancel  context.CancelFunc
 }
 
 type pipeClientOptions struct {
@@ -278,6 +280,7 @@ func startPipeClient(ctx context.Context, t testing.TB, serverPort int, tunIP st
 
 func startPipeClientWithOptions(ctx context.Context, t testing.TB, serverPort int, tunIP string, opts pipeClientOptions) pipeClient {
 	t.Helper()
+	clientCtx, clientCancel := context.WithCancel(ctx)
 	osSide, tunSide := net.Pipe()
 	transporter := opts.transporter
 	if transporter == nil {
@@ -309,9 +312,12 @@ func startPipeClientWithOptions(ctx context.Context, t testing.TB, serverPort in
 	// pings are application traffic, so their replies must be observed at the TUN.
 	device.transport = newClientTransport(device, forwarder, &HeartbeatStats{})
 	for _, r := range device.routines() {
-		go r.fn(ctx)
+		go r.fn(clientCtx)
 	}
-	t.Cleanup(func() { device.Close() })
+	t.Cleanup(func() {
+		clientCancel()
+		device.Close()
+	})
 
 	// Drain the OS side continuously. packets retains every delivered IP packet so
 	// reconnect tests can detect traffic accidentally routed to the wrong client.
@@ -320,7 +326,7 @@ func startPipeClientWithOptions(ctx context.Context, t testing.TB, serverPort in
 	go func() {
 		self := net.ParseIP(tunIP)
 		buf := make([]byte, config.LargeBufferSize)
-		for ctx.Err() == nil {
+		for clientCtx.Err() == nil {
 			n, err := osSide.Read(buf)
 			if err != nil {
 				return
@@ -342,7 +348,7 @@ func startPipeClientWithOptions(ctx context.Context, t testing.TB, serverPort in
 			}
 		}
 	}()
-	return pipeClient{os: osSide, replies: replies, packets: packets}
+	return pipeClient{os: osSide, replies: replies, packets: packets, device: device, cancel: clientCancel}
 }
 
 // registerRoute makes the server learn this client's route by emitting a heartbeat-style ICMP
