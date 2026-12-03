@@ -4,17 +4,19 @@ package logfile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
 	"strings"
 
 	"github.com/hpcloud/tail"
+	"gopkg.in/tomb.v1"
 
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
-const logFieldConnID = "connID"
+var tailFile = tail.TailFile
 
 // Options controls which local daemon logs are read and which lines are emitted.
 type Options struct {
@@ -26,41 +28,209 @@ type Options struct {
 	RootPath     string
 }
 
+type logSource struct {
+	prefix      string
+	path        string
+	offset      int64
+	openErr     error
+	tail        *tail.Tail
+	lines       <-chan *tail.Line
+	terminalErr error
+	reaped      bool
+}
+
 // Stream emits recent log lines and optionally follows new lines until ctx is cancelled.
 // If only one log cannot be opened, Stream emits a warning and continues with the other.
 func Stream(ctx context.Context, opts Options, send func(string) error) error {
-	lines := int64(max(opts.Lines, -opts.Lines))
-	userLine, userSize, userErr := seekToLastLine(opts.UserPath, lines)
-	rootLine, rootSize, rootErr := seekToLastLine(opts.RootPath, lines)
-	if userErr != nil && rootErr != nil {
-		return errors.Join(userErr, rootErr)
+	lines := int64(opts.Lines)
+	if lines < 0 {
+		lines = -lines
 	}
-	if userErr != nil {
-		userLine, userSize = 0, 0
-		if err := send("warning: " + userErr.Error() + "\n"); err != nil {
-			return err
-		}
-		opts.UserPath = ""
+	sources := []*logSource{
+		{prefix: "[USER] ", path: opts.UserPath},
+		{prefix: "[ROOT] ", path: opts.RootPath},
 	}
-	if rootErr != nil {
-		rootLine, rootSize = 0, 0
-		if err := send("warning: " + rootErr.Error() + "\n"); err != nil {
-			return err
+	for _, source := range sources {
+		source.offset, _, source.openErr = seekToLastLine(ctx, source.path, lines)
+		if ctx.Err() != nil {
+			return nil
 		}
-		opts.RootPath = ""
+	}
+
+	openSources(sources, opts.Follow)
+	if activeSources(sources) == 0 {
+		return joinOpenErrors(sources)
+	}
+	for _, source := range sources {
+		if source.openErr == nil {
+			continue
+		}
+		if err := send("warning: " + source.openErr.Error() + "\n"); err != nil {
+			stopSources(sources)
+			return errors.Join(err, joinTerminalErrors(sources))
+		}
 	}
 
 	keep := makeLogFilter(opts.ConnectionID, opts.Tun)
-	if err := recent(ctx, opts.UserPath, opts.RootPath, userLine, rootLine, keep, send); err != nil {
+	var streamErr error
+	if opts.Follow {
+		streamErr = streamFollow(ctx, sources, keep, send)
+	} else {
+		streamErr = streamRecent(ctx, sources, keep, send)
+	}
+	stopSources(sources)
+	return errors.Join(streamErr, joinTerminalErrors(sources))
+}
+
+func openSources(sources []*logSource, follow bool) {
+	for _, source := range sources {
+		if source.openErr != nil {
+			continue
+		}
+		source.tail, source.openErr = tailFile(source.path, newTailConfig(source.offset, follow))
+		if source.openErr != nil {
+			source.openErr = errorWithPath(source.path, source.openErr)
+			continue
+		}
+		source.lines = source.tail.Lines
+	}
+}
+
+func errorWithPath(path string, err error) error {
+	if strings.Contains(err.Error(), path) {
 		return err
 	}
-	if ctx.Err() != nil {
-		return nil
+	return fmt.Errorf("open %s: %w", path, err)
+}
+
+func activeSources(sources []*logSource) int {
+	active := 0
+	for _, source := range sources {
+		if source.lines != nil {
+			active++
+		}
 	}
-	if opts.Follow {
-		return tee(ctx, opts.UserPath, opts.RootPath, userSize, rootSize, keep, send)
+	return active
+}
+
+func joinOpenErrors(sources []*logSource) error {
+	errs := make([]error, 0, len(sources))
+	for _, source := range sources {
+		if source.openErr != nil {
+			errs = append(errs, source.openErr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func joinTerminalErrors(sources []*logSource) error {
+	errs := make([]error, 0, len(sources))
+	for _, source := range sources {
+		if source.terminalErr != nil {
+			errs = append(errs, source.terminalErr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// stopSources kills every producer before draining any channel. hpcloud/tail sends on an
+// unbuffered channel, so Stop alone can deadlock: draining until closure lets blocked sends finish.
+func stopSources(sources []*logSource) {
+	for _, source := range sources {
+		if source.tail != nil && !source.reaped {
+			source.tail.Kill(nil)
+		}
+	}
+	for _, source := range sources {
+		reapSource(source)
+	}
+}
+
+func reapSource(source *logSource) {
+	if source.reaped {
+		return
+	}
+	source.reaped = true
+	if source.tail == nil {
+		return
+	}
+	source.tail.Kill(nil)
+	for range source.tail.Lines {
+	}
+	source.lines = nil
+	if err := source.tail.Wait(); isTerminalError(err) {
+		source.terminalErr = errors.Join(source.terminalErr, err)
+	}
+}
+
+func isTerminalError(err error) bool {
+	return err != nil && !errors.Is(err, tomb.ErrDying) && !errors.Is(err, tail.ErrStop)
+}
+
+func streamRecent(ctx context.Context, sources []*logSource, keep func(string) bool, send func(string) error) error {
+	for _, source := range sources {
+		for source.lines != nil {
+			select {
+			case <-ctx.Done():
+				return nil
+			case line, ok := <-source.lines:
+				closed, err := handleLine(source, line, ok, keep, send)
+				if err != nil {
+					return err
+				}
+				if closed {
+					break
+				}
+			}
+		}
 	}
 	return nil
+}
+
+func streamFollow(ctx context.Context, sources []*logSource, keep func(string) bool, send func(string) error) error {
+	active := activeSources(sources)
+	for active > 0 {
+		select {
+		case <-ctx.Done():
+			return nil
+		case line, ok := <-sources[0].lines:
+			closed, err := handleLine(sources[0], line, ok, keep, send)
+			if err != nil {
+				return err
+			}
+			if closed {
+				active--
+			}
+		case line, ok := <-sources[1].lines:
+			closed, err := handleLine(sources[1], line, ok, keep, send)
+			if err != nil {
+				return err
+			}
+			if closed {
+				active--
+			}
+		}
+	}
+	return nil
+}
+
+func handleLine(source *logSource, line *tail.Line, ok bool, keep func(string) bool, send func(string) error) (bool, error) {
+	if !ok {
+		reapSource(source)
+		return true, nil
+	}
+	if line.Err != nil {
+		source.terminalErr = errors.Join(source.terminalErr, line.Err)
+		reapSource(source)
+		return true, nil
+	}
+	if !keep(line.Text) {
+		return false, nil
+	}
+	if err := send(source.prefix + line.Text + "\n"); err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 // makeLogFilter keeps untagged/shared lines and lines whose tags match. Connection and TUN
@@ -70,7 +240,7 @@ func makeLogFilter(id, tun string) func(string) bool {
 		return func(string) bool { return true }
 	}
 	return func(text string) bool {
-		if id != "" && strings.Contains(text, logFieldConnID+"=") && !hasField(text, logFieldConnID, id) {
+		if id != "" && strings.Contains(text, plog.FieldConnID+"=") && !hasField(text, plog.FieldConnID, id) {
 			return false
 		}
 		if tun != "" && strings.Contains(text, plog.FieldTun+"=") && !hasField(text, plog.FieldTun, tun) {
@@ -108,113 +278,13 @@ func newTailConfig(offset int64, follow bool) tail.Config {
 	}
 }
 
-func sendLines(ctx context.Context, t *tail.Tail, prefix string, keep func(string) bool, send func(string) error) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case line, ok := <-t.Lines:
-			if !ok {
-				return nil
-			}
-			if line.Err != nil {
-				return line.Err
-			}
-			if !keep(line.Text) {
-				continue
-			}
-			if err := send(prefix + line.Text + "\n"); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-func recent(ctx context.Context, userPath, rootPath string, userOffset, rootOffset int64, keep func(string) bool, send func(string) error) error {
-	if userPath != "" {
-		userFile, err := tail.TailFile(userPath, newTailConfig(userOffset, false))
-		if err != nil {
-			return err
-		}
-		defer userFile.Stop()
-		if err = sendLines(ctx, userFile, "[USER] ", keep, send); err != nil {
-			return err
-		}
-	}
-	if rootPath != "" {
-		rootFile, err := tail.TailFile(rootPath, newTailConfig(rootOffset, false))
-		if err != nil {
-			return err
-		}
-		defer rootFile.Stop()
-		return sendLines(ctx, rootFile, "[ROOT] ", keep, send)
-	}
-	return nil
-}
-
-func tee(ctx context.Context, userPath, rootPath string, userOffset, rootOffset int64, keep func(string) bool, send func(string) error) error {
-	var userFile, rootFile *tail.Tail
-	var err error
-	if userPath != "" {
-		userFile, err = tail.TailFile(userPath, newTailConfig(userOffset, true))
-		if err != nil {
-			return err
-		}
-		defer userFile.Stop()
-	}
-	if rootPath != "" {
-		rootFile, err = tail.TailFile(rootPath, newTailConfig(rootOffset, true))
-		if err != nil {
-			return err
-		}
-		defer rootFile.Stop()
-	}
-
-	var userLines, rootLines <-chan *tail.Line
-	if userFile != nil {
-		userLines = userFile.Lines
-	}
-	if rootFile != nil {
-		rootLines = rootFile.Lines
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case line, ok := <-userLines:
-			if !ok {
-				return nil
-			}
-			if line.Err != nil {
-				return line.Err
-			}
-			if !keep(line.Text) {
-				continue
-			}
-			if err = send("[USER] " + line.Text + "\n"); err != nil {
-				return err
-			}
-		case line, ok := <-rootLines:
-			if !ok {
-				return nil
-			}
-			if line.Err != nil {
-				return line.Err
-			}
-			if !keep(line.Text) {
-				continue
-			}
-			if err = send("[ROOT] " + line.Text + "\n"); err != nil {
-				return err
-			}
-		}
-	}
-}
-
 // tailBlockSize is the chunk size used when scanning a log file backwards for the last N lines.
 const tailBlockSize = 4096
 
-func seekToLastLine(filename string, lines int64) (int64, int64, error) {
+func seekToLastLine(ctx context.Context, filename string, lines int64) (int64, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	file, err := os.Open(filename)
 	if err != nil {
 		return 0, 0, err
@@ -231,6 +301,9 @@ func seekToLastLine(filename string, lines int64) (int64, int64, error) {
 	remaining := size
 
 	for remaining > 0 {
+		if err = ctx.Err(); err != nil {
+			return 0, 0, err
+		}
 		chunkSize := bufSize
 		if remaining < bufSize {
 			chunkSize = remaining

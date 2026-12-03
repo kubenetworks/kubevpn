@@ -142,32 +142,57 @@ func TestStreamFollowStopsOnCancellation(t *testing.T) {
 			return nil
 		})
 	}()
-	for _, want := range []string{"[USER] user-initial\n", "[ROOT] root-initial\n"} {
-		waitForLogMessage(t, messages, want)
-	}
-	file, err := os.OpenFile(user, os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = file.WriteString("user-followed\n"); err != nil {
-		_ = file.Close()
-		t.Fatal(err)
-	}
-	if err = file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	waitForLogMessage(t, messages, "[USER] user-followed\n")
+	waitForLogMessages(t, messages, "[USER] user-initial\n", "[ROOT] root-initial\n")
+	appendUntilLogMessage(t, messages, user, "user-followed\n", "[USER] user-followed\n")
 	cancel()
 	select {
-	case err = <-done:
+	case err := <-done:
 		if err != nil {
 			t.Fatalf("follow returned cancellation error: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("follow did not stop after context cancellation")
 	}
-	if err = os.RemoveAll(dir); err != nil {
+	if err := os.RemoveAll(dir); err != nil {
 		t.Fatalf("tail resources remained open: %v", err)
+	}
+}
+
+func appendUntilLogMessage(t *testing.T, messages <-chan string, path, content, want string) {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		if err := appendFile(path, content); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-messages:
+			if got == want {
+				return
+			}
+		case <-time.After(50 * time.Millisecond):
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for appended log message %q", want)
+		}
+	}
+}
+
+func waitForLogMessages(t *testing.T, messages <-chan string, wants ...string) {
+	t.Helper()
+	pending := make(map[string]struct{}, len(wants))
+	for _, want := range wants {
+		pending[want] = struct{}{}
+	}
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for len(pending) > 0 {
+		select {
+		case got := <-messages:
+			delete(pending, got)
+		case <-timeout.C:
+			t.Fatalf("timed out waiting for log messages %q", pending)
+		}
 	}
 }
 

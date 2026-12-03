@@ -134,7 +134,7 @@ them to the CLI.
 ### 3a. Per-connection tagging (`connID`, `tun`) and `kubevpn logs` filtering
 
 Connection-scoped handlers tag their context with the connection ID via
-`plog.WithField(ctx, action.LogFieldConnID, id)`, and the data plane adds the TUN device name via
+`plog.WithField(ctx, plog.FieldConnID, id)`, and the data plane adds the TUN device name via
 `plog.WithField(ctx, plog.FieldTun, name)` (`pkg/tunnel/device_handler.go`, `tunHandler`). The server format renders them as a
 `[connID=xxxx tun=utun5]` prefix (via `GenStr`), so concurrent operations sharing one daemon log
 file can be filtered apart. The StreamHook uses the message-only client format, so the prefix never
@@ -153,7 +153,12 @@ is dropped. Tags match as whole tokens, so `connID=abc` doesn't match `connID=ab
 still seeks the last N raw lines before filtering. The CLI and the Logs RPC call the same reader; the
 CLI reads the local files directly without starting or acquiring a daemon, while the RPC adapts each
 emitted string to `LogResponse`. If only one log is unreadable, the reader emits a warning containing
-its path and continues with the other; if both are unreadable, it returns their joined errors.
+its path and continues with the other; if both are unreadable, it returns their joined errors. Follow
+mode opens each source once at its last-N offset and keeps that tail for initial lines, new lines, and
+rotation/reopen, avoiding a stale recent-to-follow offset. One source closing does not close its peer;
+real terminal errors are retained and joined. On cancellation or output failure, cleanup kills every
+producer, drains each unbuffered `Lines` channel until closure, and waits for tail termination, so a
+blocked producer cannot deadlock shutdown.
 
 ### Default anomaly summaries
 
@@ -250,7 +255,7 @@ holds at Debug (Rule 1) — a small number of one-time setup lines that are not 
 | `newServerStreamLogger` | `pkg/daemon/action/writer.go` | Build per-RPC logger: file and StreamHook both at streamLevel (req.Level) |
 | `initStreamLogger` | `pkg/daemon/action/writer.go` | `newServerStreamLogger` + `WithLogger(resp.Context())` |
 | `logfile.Stream` | `pkg/daemon/logfile/reader.go` | Shared local user/root log tail, lenient filters, follow, and partial-failure handling for CLI and Logs RPC |
-| `LogFieldConnID` | `pkg/daemon/action/writer.go` | ctx field key `"connID"` → `[connID=xxxx]` prefix for per-connection isolation |
+| `plog.FieldConnID` | `pkg/log/context.go` | Shared ctx/log-filter field key `"connID"` → `[connID=xxxx]` prefix for per-connection isolation; `action.LogFieldConnID` is a compatibility alias |
 | `serverFormat` | `pkg/log/logger.go` | `2006-01-02 15:04:05.000 file.go:42 level: message` |
 | `format` (client) | `pkg/log/logger.go` | `message\n` |
 

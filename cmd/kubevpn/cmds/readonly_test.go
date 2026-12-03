@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,6 +46,57 @@ func TestRouteSearchRejectsInvalidIPLocally(t *testing.T) {
 	err := cmd.RunE(cmd, []string{"not-an-ip"})
 	if err == nil || !strings.Contains(err.Error(), "invalid ip: not-an-ip") {
 		t.Fatalf("route search error=%v, want local IP validation", err)
+	}
+}
+
+func TestLogsCommandReadsLocalFilesWithoutDaemon(t *testing.T) {
+	const helperEnv = "KUBEVPN_TEST_LOGS_COMMAND_HELPER"
+	if os.Getenv(helperEnv) == "1" {
+		cmd := CmdLogs(nil)
+		cmd.SetArgs([]string{"--lines", "1", "--connection-id", "abc"})
+		if err := cmd.Execute(); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, config.HOME, config.Log)
+	if err := os.MkdirAll(logDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, config.UserLogFile), []byte("user-old\n[connID=abc] user-new\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, config.SudoLogFile), []byte("root-old\n[connID=abc] root-new\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLogsCommandReadsLocalFilesWithoutDaemon$")
+	cmd.Env = append(os.Environ(), "HOME="+dir, "USERPROFILE="+dir, helperEnv+"=1", "KUBECONFIG="+filepath.Join(dir, "missing-kubeconfig"))
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("logs command failed: %v\n%s", err, output)
+	}
+	got := string(output)
+	for _, want := range []string{"[USER] [connID=abc] user-new\n", "[ROOT] [connID=abc] root-new\n"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("logs output=%q, missing %q", got, want)
+		}
+	}
+	if strings.Contains(got, "user-old") || strings.Contains(got, "root-old") {
+		t.Fatalf("logs command ignored last-N lines: %q", got)
+	}
+	for _, name := range []string{config.PidPath, config.SudoPidPath, config.SockPath, config.SudoSockPath} {
+		if _, err = os.Stat(filepath.Join(dir, config.HOME, config.Daemon, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("logs command created daemon artifact %s", name)
+		}
+	}
+	for _, name := range []string{config.UserLogFile, config.SudoLogFile} {
+		startupLog := strings.TrimSuffix(name, ".log") + ".startup.log"
+		if _, err = os.Stat(filepath.Join(logDir, startupLog)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("logs command created daemon startup log %s", startupLog)
+		}
 	}
 }
 
