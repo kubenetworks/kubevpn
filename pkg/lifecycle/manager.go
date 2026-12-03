@@ -14,6 +14,8 @@ import (
 type keyedMutex struct {
 	mu    sync.Mutex
 	locks map[ResourceKey]*sync.Mutex
+	// contended observes actual ResourceKey contention in deterministic tests.
+	contended chan<- ResourceKey
 }
 
 func (m *keyedMutex) lock(key ResourceKey) *sync.Mutex {
@@ -27,7 +29,12 @@ func (m *keyedMutex) lock(key ResourceKey) *sync.Mutex {
 		m.locks[key] = lock
 	}
 	m.mu.Unlock()
-	lock.Lock()
+	if !lock.TryLock() {
+		if m.contended != nil {
+			m.contended <- key
+		}
+		lock.Lock()
+	}
 	return lock
 }
 
@@ -146,11 +153,15 @@ func (m *Manager) Observe(ctx context.Context, key ResourceKey) (Observation, er
 	}
 	lock := m.resources.lock(key)
 	defer lock.Unlock()
-	// Re-read after admission and ResourceKey serialization so an observation
-	// cannot dispatch against a record removed while waiting.
-	record = m.store.Snapshot().Resources[key]
+	// Re-read the record and its complete ancestry from one fresh snapshot after
+	// admission and ResourceKey serialization.
+	snapshot = m.store.Snapshot()
+	record = snapshot.Resources[key]
 	if record == nil || record.Phase == PhaseRemoved {
 		return Observation{}, fmt.Errorf("resource %s not found", key.String())
+	}
+	if err := checkParentAdmissionFromSnapshot(snapshot, *record); err != nil {
+		return Observation{}, err
 	}
 	adapter, err := m.adapter(key.Kind)
 	if err != nil {
@@ -194,12 +205,13 @@ func (m *Manager) ensure(ctx context.Context, record ResourceRecord, lockedRoot 
 		lock := m.resources.lock(record.Key)
 		defer lock.Unlock()
 	}
-	// Admission is checked again after waiting for the ResourceKey lock. This
-	// also protects direct child operations whose owner has no Connection gate.
-	if err := m.checkParentAdmission(record); err != nil {
+	// Admission is checked again after waiting for the ResourceKey lock. The
+	// record and every ancestor come from one fresh Store snapshot.
+	snapshot := m.store.Snapshot()
+	if err := checkParentAdmissionFromSnapshot(snapshot, record); err != nil {
 		return Observation{}, err
 	}
-	current := m.store.Snapshot().Resources[record.Key]
+	current := snapshot.Resources[record.Key]
 	currentExists := current != nil
 	var currentRevision uint64
 	if current != nil {
@@ -255,12 +267,25 @@ func (m *Manager) ensure(ctx context.Context, record ResourceRecord, lockedRoot 
 }
 
 func (m *Manager) checkParentAdmission(record ResourceRecord) error {
-	if record.Owner == nil {
-		return nil
-	}
-	parent := m.store.Snapshot().Resources[*record.Owner]
-	if parent != nil && (parent.Phase == PhaseDeleting || parent.Phase == PhaseCleanupPending || parent.Phase == PhaseRemoved) {
-		return ErrParentDeleting
+	return checkParentAdmissionFromSnapshot(m.store.Snapshot(), record)
+}
+
+func checkParentAdmissionFromSnapshot(snapshot State, record ResourceRecord) error {
+	visited := map[ResourceKey]struct{}{record.Key: {}}
+	for record.Owner != nil {
+		owner := *record.Owner
+		if _, ok := visited[owner]; ok {
+			return ErrParentDeleting
+		}
+		visited[owner] = struct{}{}
+		parent := snapshot.Resources[owner]
+		if parent == nil {
+			return nil
+		}
+		if parent.Phase == PhaseDeleting || parent.Phase == PhaseCleanupPending || parent.Phase == PhaseRemoved {
+			return ErrParentDeleting
+		}
+		record = *parent
 	}
 	return nil
 }
@@ -372,8 +397,6 @@ func (m *Manager) Delete(ctx context.Context, key ResourceKey) error {
 		defer gate.operations.RUnlock()
 	}
 
-	rootLock := m.resources.lock(key)
-	defer rootLock.Unlock()
 	joined := false
 	if gate != nil && key.Kind == KindConnection {
 		defer func() {
@@ -387,11 +410,15 @@ func (m *Manager) Delete(ctx context.Context, key ResourceKey) error {
 		if current == nil || current.Phase == PhaseRemoved {
 			return nil
 		}
-		// Close admission and publish Deleting before joining admitted readers.
-		// New children fail immediately; already-started operations finish first.
+		// Close admission and publish Deleting before waiting on either the root
+		// ResourceKey or admitted readers. New children fail immediately.
 		if _, err := m.transition(key, PhaseDeleting, nil, nil); err != nil {
 			return err
 		}
+	}
+	rootLock := m.resources.lock(key)
+	defer rootLock.Unlock()
+	if gate != nil && key.Kind == KindConnection {
 		gate.operations.Lock()
 		joined = true
 	}

@@ -137,10 +137,13 @@ handles remain registered.
 
 The lifecycle Manager has no global operation lock. Ordinary child Ensure/Observe operations hold
 their Connection's read admission and then one ResourceKey lock; EnsureGraph also holds its graph
-root lock, allowing different Connections and independent session graphs to run concurrently.
+root lock, allowing different Connections and independent session graphs to run concurrently. After
+admission and key acquisition, the complete persisted Owner chain is checked from one fresh Store
+snapshot; any Deleting, CleanupPending, or Removed ancestor rejects the child with
+`ErrParentDeleting`, even when a fresh Manager has no in-memory gate history.
 Disconnect, quit, and Connection replacement close new child admission before joining started
-readers, then hold exclusive admission and the graph root through cleanup. A Connection in
-Deleting, CleanupPending, or Removed rejects new children with `ErrParentDeleting`. Store updates
+readers. Connection deletion also publishes Deleting before waiting on the root ResourceKey, then
+holds exclusive admission and the graph root through cleanup. Store updates
 are never held across Adapter/RPC/Kubernetes calls. Creating and adapter-result writebacks compare
 the expected Revision and return `ErrResourceConflict` rather than overwriting newer state. Recover
 re-reads every record immediately before dispatch, and ObserveOnly observation failures retain the

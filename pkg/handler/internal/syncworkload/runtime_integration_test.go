@@ -18,7 +18,9 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	clusterworkload "github.com/wencaiwulue/kubevpn/v2/pkg/cluster/workload"
@@ -150,7 +152,8 @@ func TestRuntime_CloneReadyCancelCleanup(t *testing.T) {
 			if created.GetLabels()["source-only"] != "controller-label" {
 				t.Fatal("source controller labels should remain on the cloned controller")
 			}
-			wantLabels := GeneratedPodLabels("app", created.GetName())
+			generatedLabels := GeneratedPodLabels("app", created.GetName())
+			wantLabels := maps.Clone(generatedLabels)
 			wantLabels["kubevpn.io/connection-id"] = cfg.ConnectionID
 			wantLabels["kubevpn.io/sync-session-id"] = cfg.SyncSessionID
 			wantLabels["kubevpn.io/owner-id"] = cfg.OwnerID
@@ -161,6 +164,33 @@ func TestRuntime_CloneReadyCancelCleanup(t *testing.T) {
 			}
 			if !maps.Equal(spec.Labels, wantLabels) {
 				t.Fatalf("pod labels=%v, want generated sync and ownership labels", spec.Labels)
+			}
+			selector, found, err := unstructured.NestedStringMap(created.Object, "spec", "selector", "matchLabels")
+			if err != nil || !found {
+				t.Fatalf("clone selector: found=%v err=%v", found, err)
+			}
+			if !maps.Equal(selector, generatedLabels) {
+				t.Fatalf("controller selector=%v, want only generated sync labels %v", selector, generatedLabels)
+			}
+			wantSelector := labels.SelectorFromSet(generatedLabels).String()
+			var podListSelectors []string
+			for _, action := range client.Actions() {
+				if action.GetResource().Resource != "pods" {
+					continue
+				}
+				listAction, ok := action.(k8stesting.ListAction)
+				if !ok {
+					continue
+				}
+				podListSelectors = append(podListSelectors, listAction.GetListRestrictions().Labels.String())
+			}
+			if len(podListSelectors) < 2 {
+				t.Fatalf("pod List selectors=%v, want readiness and IP-tracking observations", podListSelectors)
+			}
+			for _, selector := range podListSelectors {
+				if selector != wantSelector {
+					t.Errorf("pod List selector=%q, want generated-only selector %q", selector, wantSelector)
+				}
 			}
 			if created.GetUID() != "" || created.GetName() == original.Name || len(spec.Spec.Containers) != 2 {
 				t.Fatalf("invalid clone: %v", created)

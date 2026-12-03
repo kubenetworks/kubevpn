@@ -125,17 +125,18 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 		originName := u.GetName()
 		u.SetName(fmt.Sprintf("%s-sync-%s", u.GetName(), newUUID.String()[:5]))
 		d.targetWorkloadNames[workload] = fmt.Sprintf("%s/%s", controller.Mapping.Resource.GroupResource().Resource, u.GetName())
-		labelsMap := GeneratedPodLabels(originName, u.GetName())
+		selectorLabels := GeneratedPodLabels(originName, u.GetName())
+		metadataLabels := maps.Clone(selectorLabels)
 		if d.ConnectionID != "" {
-			labelsMap["kubevpn.io/connection-id"] = d.ConnectionID
+			metadataLabels["kubevpn.io/connection-id"] = d.ConnectionID
 		}
 		if d.SyncSessionID != "" {
-			labelsMap["kubevpn.io/sync-session-id"] = d.SyncSessionID
+			metadataLabels["kubevpn.io/sync-session-id"] = d.SyncSessionID
 		}
 		if d.OwnerID != "" {
-			labelsMap["kubevpn.io/owner-id"] = d.OwnerID
+			metadataLabels["kubevpn.io/owner-id"] = d.OwnerID
 		}
-		u.SetLabels(labels.Merge(u.GetLabels(), labelsMap))
+		u.SetLabels(labels.Merge(u.GetLabels(), metadataLabels))
 		u.SetDeletionGracePeriodSeconds(ptr.To[int64](60))
 		var path []string
 		var spec *v1.PodTemplateSpec
@@ -147,7 +148,7 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 			return err
 		}
 
-		err = unstructured.SetNestedStringMap(u.Object, labelsMap, "spec", "selector", "matchLabels")
+		err = unstructured.SetNestedStringMap(u.Object, selectorLabels, "spec", "selector", "matchLabels")
 		if err != nil {
 			return err
 		}
@@ -162,7 +163,7 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 				u:      u,
 				image:  image,
 				path:   path,
-				labels: labelsMap,
+				labels: metadataLabels,
 			}); err != nil {
 				return err
 			}
@@ -174,12 +175,12 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 		}
 		plog.G(ctx).Debugf("Created sync resource %s/%s in target cluster", u.GetObjectKind().GroupVersionKind().GroupKind().String(), u.GetName())
 		plog.G(ctx).Debugf("Waiting for sync resource %s/%s to be ready", u.GetObjectKind().GroupVersionKind().GroupKind().String(), u.GetName())
-		err = clusterworkload.WaitPodReady(ctx, d.clientset.CoreV1(), d.WorkloadNamespace, fields.SelectorFromSet(labelsMap).String(), "")
+		err = clusterworkload.WaitPodReady(ctx, d.clientset.CoreV1(), d.WorkloadNamespace, fields.SelectorFromSet(selectorLabels).String(), "")
 		if err != nil {
 			return err
 		}
 		if d.LocalDir != "" {
-			err = d.syncDir(ctx, fields.SelectorFromSet(labelsMap).String())
+			err = d.syncDir(ctx, fields.SelectorFromSet(selectorLabels).String())
 			if err != nil {
 				return err
 			}
