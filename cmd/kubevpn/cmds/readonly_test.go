@@ -30,6 +30,23 @@ func TestStatusCommandHasNoDaemonStartupPreRun(t *testing.T) {
 	}
 }
 
+func TestLogsAndRouteSearchHaveNoStartupPreRun(t *testing.T) {
+	if CmdLogs(nil).PreRunE != nil {
+		t.Fatal("logs has startup pre-run")
+	}
+	if CmdRouteSearch(nil).PreRunE != nil {
+		t.Fatal("route search has startup pre-run")
+	}
+}
+
+func TestRouteSearchRejectsInvalidIPLocally(t *testing.T) {
+	cmd := CmdRouteSearch(nil)
+	err := cmd.RunE(cmd, []string{"not-an-ip"})
+	if err == nil || !strings.Contains(err.Error(), "invalid ip: not-an-ip") {
+		t.Fatalf("route search error=%v, want local IP validation", err)
+	}
+}
+
 func useOfflineReadOnlyQuery(t *testing.T, primaryPath, legacyPath string) {
 	t.Helper()
 	oldClient, oldSnapshot := readOnlyDaemonClient, readOnlySnapshot

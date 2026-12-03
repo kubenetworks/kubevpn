@@ -147,10 +147,13 @@ ID from the namespace UID (needs the cluster client up), so its earliest connect
 carry no tag at all.
 
 `kubevpn logs --connection-id <id>` / `--tun <name>` filter on these tags with **lenient** semantics
-(daemon side, `makeLogFilter`): a line is kept when it has no such tag (shared/early/setup logs, or
+(shared `pkg/daemon/logfile.Stream`): a line is kept when it has no such tag (shared/early/setup logs, or
 the user daemon which has no tun) **or** its tag matches; only a line tagged with a *different* value
 is dropped. Tags match as whole tokens, so `connID=abc` doesn't match `connID=abcdef`. `--lines N`
-still seeks the last N raw lines before filtering.
+still seeks the last N raw lines before filtering. The CLI and the Logs RPC call the same reader; the
+CLI reads the local files directly without starting or acquiring a daemon, while the RPC adapts each
+emitted string to `LogResponse`. If only one log is unreadable, the reader emits a warning containing
+its path and continues with the other; if both are unreadable, it returns their joined errors.
 
 ### Default anomaly summaries
 
@@ -246,6 +249,7 @@ holds at Debug (Rule 1) — a small number of one-time setup lines that are not 
 | `StreamHook` | `pkg/log/logger.go` | Logrus hook: sends message-only text to a writer at its configured Level |
 | `newServerStreamLogger` | `pkg/daemon/action/writer.go` | Build per-RPC logger: file and StreamHook both at streamLevel (req.Level) |
 | `initStreamLogger` | `pkg/daemon/action/writer.go` | `newServerStreamLogger` + `WithLogger(resp.Context())` |
+| `logfile.Stream` | `pkg/daemon/logfile/reader.go` | Shared local user/root log tail, lenient filters, follow, and partial-failure handling for CLI and Logs RPC |
 | `LogFieldConnID` | `pkg/daemon/action/writer.go` | ctx field key `"connID"` → `[connID=xxxx]` prefix for per-connection isolation |
 | `serverFormat` | `pkg/log/logger.go` | `2006-01-02 15:04:05.000 file.go:42 level: message` |
 | `format` (client) | `pkg/log/logger.go` | `message\n` |
