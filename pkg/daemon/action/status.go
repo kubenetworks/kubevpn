@@ -230,7 +230,7 @@ func buildProxyAndSyncStatus(ctx context.Context, connect handler.Connection) ([
 		}
 	}
 	var syncList []*rpc.Sync
-	if sync := snapshot.Sync; sync != nil {
+	for _, sync := range snapshot.Syncs {
 		for _, workload := range sync.Workloads {
 			var connectionID, cluster, kubeconfig, namespace string
 			if connect != nil {

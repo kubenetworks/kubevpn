@@ -94,7 +94,7 @@ Fields used:
 | `SessionBase.K8sClient` (clientset, factory) | Publish node-agent state and query ConfigMaps |
 | `OwnerID` | Written into Envoy Rule to identify ownership |
 | `Image/ImagePullSecretName` | CreateOutboundPod creates the traffic manager pod |
-| `Sync` | File sync options and declarative clone routes |
+| `SyncSessions` | Independent file sync options and declarative clone routes keyed by session ID |
 | `RequestRaw` | Needed for persistence |
 
 `ConnectOptions` satisfies `Connection` and `ProxyController`, not `DataPlane`.
@@ -132,7 +132,7 @@ Fields used:
 | `SessionBase.configMapStore` | ConfigMap informer for CIDR caching |
 
 `DataSession.Cleanup()` is ALWAYS the data-plane path — no nil-check needed.
-`DataSession` is NEVER persisted — `OffloadToConfig` maps only concrete `*ConnectOptions` to a disk-only `connectionRecord`. Its `syncRecord` explicitly copies public sync configuration, never the runtime `SyncOptions` or private Kubernetes clients. Existing JSON names and omission rules are retained; replay still uses RequestRaw with the persisted OwnerID override.
+`DataSession` is NEVER persisted — `OffloadToConfig` maps only concrete `*ConnectOptions` to a disk-only `connectionRecord`. Its `syncRecord` values explicitly copy public sync configuration, never runtime `SyncOptions` or private Kubernetes clients. Legacy `Sync` remains available to migration, while sorted `SyncSessions` records preserve every session ID. Existing JSON names and omission rules are retained; replay still uses RequestRaw with the persisted OwnerID override and does not independently restart sync sessions.
 
 `DataSession` satisfies `Connection` and `DataPlane`, not `ProxyController`.
 Proxy, sync and SOCKS methods are absent. Its status snapshot reads its own

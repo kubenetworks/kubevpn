@@ -207,6 +207,7 @@ current-context: prod-context
 type statusSnapshotConnection struct {
 	*handler.ConnectOptions
 	envoy string
+	syncs []handler.SyncStatus
 }
 
 func (c statusSnapshotConnection) GetClusterName() string { return "cluster" }
@@ -215,7 +216,7 @@ func (c statusSnapshotConnection) GetOriginKubeconfigPath() string {
 }
 
 func (c statusSnapshotConnection) StatusSnapshot(context.Context) (handler.SessionStatus, error) {
-	return handler.SessionStatus{Envoy: c.envoy}, nil
+	return handler.SessionStatus{Envoy: c.envoy, Syncs: c.syncs}, nil
 }
 
 func TestBuildProxyAndSyncStatus_UsesDesiredVirtuals(t *testing.T) {
@@ -259,5 +260,44 @@ func TestBuildProxyAndSyncStatus_SyncRouteIsNotCurrentDevice(t *testing.T) {
 	}
 	if len(proxies) != 1 || len(proxies[0].RuleList) != 1 || proxies[0].RuleList[0].CurrentDevice {
 		t.Fatalf("sync clone route must not be reported as the current device: %+v", proxies)
+	}
+}
+
+func TestBuildProxyAndSyncStatus_EmitsEverySyncSession(t *testing.T) {
+	conn := statusSnapshotConnection{
+		ConnectOptions: &handler.ConnectOptions{
+			ConnectionID: "connection", WorkloadNamespace: "work", OriginKubeconfigPath: "/config",
+		},
+		syncs: []handler.SyncStatus{
+			{
+				Workloads: []string{"deployments/a"}, Headers: map[string]string{"user": "alice"},
+				TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"}, SyncthingGUIAddr: "127.0.0.1:8384",
+			},
+			{
+				Workloads: []string{"deployments/b", "deployments/c"}, Headers: map[string]string{"user": "bob"},
+				TargetWorkloadNames: map[string]string{"deployments/b": "deployments/b-sync", "deployments/c": "deployments/c-sync"}, SyncthingGUIAddr: "127.0.0.1:8385",
+			},
+		},
+	}
+	_, syncs, err := buildProxyAndSyncStatus(context.Background(), conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syncs) != 3 {
+		t.Fatalf("sync entries=%d, want 3: %+v", len(syncs), syncs)
+	}
+	wantWorkloads := []string{"deployments/a", "deployments/b", "deployments/c"}
+	wantClones := []string{"deployments/a-sync", "deployments/b-sync", "deployments/c-sync"}
+	wantGUI := []string{"127.0.0.1:8384", "127.0.0.1:8385", "127.0.0.1:8385"}
+	for i, sync := range syncs {
+		if sync.Workload != wantWorkloads[i] || sync.RuleList[0].DstWorkload != wantClones[i] || sync.SyncthingGUIAddr != wantGUI[i] {
+			t.Fatalf("sync[%d]=%+v", i, sync)
+		}
+		if sync.ConnectionID != "connection" || sync.Namespace != "work" || sync.Cluster != "cluster" || sync.Kubeconfig != "" {
+			t.Fatalf("sync[%d] identity=%+v", i, sync)
+		}
+	}
+	if syncs[0].RuleList[0].Headers["user"] != "alice" || syncs[1].RuleList[0].Headers["user"] != "bob" {
+		t.Fatal("sync sessions shared header state")
 	}
 }

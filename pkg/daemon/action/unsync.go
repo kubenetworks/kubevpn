@@ -21,9 +21,10 @@ func (svr *Server) Unsync(resp rpc.Daemon_UnsyncServer) error {
 		return config.ErrConnectionNotFound
 	}
 	if pc, ok := conn.(handler.ProxyController); ok {
-		if sync := pc.GetSync(); sync != nil {
+		sessionID := conn.GetConnectionID()
+		if sync := pc.GetSyncSessions()[sessionID]; sync != nil {
 			err = sync.Cleanup(ctx, req.Workloads...)
-			pc.SetSync(nil)
+			pc.RemoveSyncSession(sessionID)
 		}
 	}
 	return err

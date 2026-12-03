@@ -16,7 +16,7 @@ func TestCleanupConnection_NilConn(t *testing.T) {
 }
 
 // TestCleanupConnection_NoSync verifies that Cleanup is called on
-// a ConnectOptions whose Sync field is nil.
+// a ConnectOptions with no sync sessions.
 func TestCleanupConnection_NoSync(t *testing.T) {
 	var cleanupRan atomic.Bool
 	conn := &handler.ConnectOptions{}
@@ -44,9 +44,8 @@ func TestCleanupConnection_WithSync(t *testing.T) {
 		return nil
 	})
 
-	conn := &handler.ConnectOptions{
-		Sync: syncOpts,
-	}
+	conn := &handler.ConnectOptions{}
+	conn.SetSyncSession("test", syncOpts)
 	conn.AddRollbackFunc(func() error {
 		connCleanupRan.Store(true)
 		return nil

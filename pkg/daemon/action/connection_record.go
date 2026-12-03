@@ -21,8 +21,9 @@ type connectionRecord struct {
 	OwnerID              string `json:"OwnerID,omitempty"`
 	ConnectionID         string
 	Sync                 *syncRecord
-	SocksListenAddr      string `json:"SocksListenAddr,omitempty"`
-	SocksEgress          bool   `json:"SocksEgress,omitempty"`
+	SyncSessions         []*syncRecord `json:"SyncSessions,omitempty"`
+	SocksListenAddr      string        `json:"SocksListenAddr,omitempty"`
+	SocksEgress          bool          `json:"SocksEgress,omitempty"`
 }
 
 type routeRecord struct {
@@ -31,9 +32,10 @@ type routeRecord struct {
 	ExtraNodeIP bool
 }
 
-// syncRecord deliberately contains only the formerly exported configuration,
+// syncRecord deliberately contains only serializable sync identity and configuration,
 // never SyncOptions, its Kubernetes clients, lifecycle or runtime implementation.
 type syncRecord struct {
+	SessionID            string `json:"SessionID,omitempty"`
 	WorkloadNamespace    string
 	ManagerNamespace     string
 	Headers              map[string]string
@@ -58,13 +60,18 @@ func recordConnection(c *handler.ConnectOptions) *connectionRecord {
 		OriginKubeconfigPath: c.OriginKubeconfigPath, Image: c.Image, ImagePullSecretName: c.ImagePullSecretName,
 		OwnerID: c.OwnerID, ConnectionID: c.ConnectionID, SocksListenAddr: c.GetSocksListenAddr(), SocksEgress: c.GetSocksEgress(),
 	}
-	if s := c.GetSync(); s != nil {
-		record.Sync = &syncRecord{
-			WorkloadNamespace: s.WorkloadNamespace, ManagerNamespace: c.ManagerNamespace,
+	sessions := c.GetSyncSessions()
+	for _, id := range slices.Sorted(maps.Keys(sessions)) {
+		s := sessions[id]
+		if s == nil {
+			continue
+		}
+		record.SyncSessions = append(record.SyncSessions, &syncRecord{
+			SessionID: id, WorkloadNamespace: s.WorkloadNamespace, ManagerNamespace: c.ManagerNamespace,
 			Headers: maps.Clone(s.Headers), Workloads: slices.Clone(s.Workloads), ExtraRouteInfo: recordRoute(s.ExtraRouteInfo),
 			TargetContainer: s.TargetContainer, TargetImage: s.TargetImage, TargetWorkloadNames: maps.Clone(s.TargetWorkloadNames),
 			OriginKubeconfigPath: s.OriginKubeconfigPath, LocalDir: s.LocalDir, RemoteDir: s.RemoteDir,
-		}
+		})
 	}
 	return record
 }

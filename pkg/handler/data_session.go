@@ -217,6 +217,11 @@ func (ds *DataSession) GetOriginKubeconfigPath() string {
 // GetClusterName provides identity without exposing the Kubernetes factory.
 func (ds *DataSession) GetClusterName() string { return util.GetKubeconfigCluster(ds.factory) }
 
+// GetSyncSessions returns an empty collection because sync is control-plane state.
+func (ds *DataSession) GetSyncSessions() map[string]*SyncOptions {
+	return map[string]*SyncOptions{}
+}
+
 func (ds *DataSession) StatusSnapshot(ctx context.Context) (SessionStatus, error) {
 	cm, err := ds.getConfigMapStore().GetConfigMap(ctx)
 	var status SessionStatus

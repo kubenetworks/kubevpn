@@ -824,8 +824,8 @@ var (
 // The embed handles: InitClient, DoConnect, Cleanup, Context, AddRollbackFunc,
 // GetConnectionID, GetLocalTunIP, CreateRemoteInboundPod, LeaveAllProxyResources,
 // LeaveResource, ProxyResources, GetFactory, GetClientset, GetManagerNamespace,
-// GetOriginKubeconfigPath, GetSync, SetSync, GetRunningPodList, GetLastHeartbeat,
-// GetTrafficManagerConfigMap.
+// GetOriginKubeconfigPath, GetSyncSessions, SetSyncSession, RemoveSyncSession,
+// GetRunningPodList, GetLastHeartbeat, GetTrafficManagerConfigMap.
 
 // TestC1_Connection_InterfaceAcceptsConcrete verifies that *ConnectOptions still
 // satisfies the Connection interface after the 5 new methods are added.
@@ -1008,15 +1008,20 @@ func (m *mockConnection) GetOriginKubeconfigPath() string {
 	}
 	return ""
 }
-func (m *mockConnection) GetSync() *handler.SyncOptions {
+func (m *mockConnection) GetSyncSessions() map[string]*handler.SyncOptions {
 	if m.ConnectOptions != nil {
-		return m.ConnectOptions.GetSync()
+		return m.ConnectOptions.GetSyncSessions()
 	}
-	return nil
+	return map[string]*handler.SyncOptions{}
 }
-func (m *mockConnection) SetSync(s *handler.SyncOptions) {
+func (m *mockConnection) SetSyncSession(id string, s *handler.SyncOptions) {
 	if m.ConnectOptions != nil {
-		m.ConnectOptions.SetSync(s)
+		m.ConnectOptions.SetSyncSession(id, s)
+	}
+}
+func (m *mockConnection) RemoveSyncSession(id string) {
+	if m.ConnectOptions != nil {
+		m.ConnectOptions.RemoveSyncSession(id)
 	}
 }
 func (m *mockConnection) GetRunningPodList(ctx context.Context) ([]v1.Pod, error) { return nil, nil }

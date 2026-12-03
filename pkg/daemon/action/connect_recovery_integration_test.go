@@ -81,7 +81,7 @@ users:
 	old.ManagerNamespace = "default"
 	old.OwnerID = "original-owner"
 	old.RequestRaw = raw
-	old.SetSync(&handler.SyncOptions{Workloads: []string{"deployment/web"}})
+	old.SetSyncSession("test", &handler.SyncOptions{Workloads: []string{"deployment/web"}})
 	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "daemon.log")}
 	t.Cleanup(func() { _ = logFile.Close() })
 	svr := &Server{LogFile: logFile, GetClient: func(bool) (rpc.DaemonClient, error) { return cli, nil }, registry: connectionRegistry{list: []handler.Connection{old, &handler.ConnectOptions{ConnectionID: "other"}}}}
@@ -165,7 +165,7 @@ func TestConnectRecovery_UserRetainsControlAndOriginalEndpoint(t *testing.T) {
 		t.Run(initial, func(t *testing.T) {
 			peer := &recoveryPeer{state: initial}
 			svr, old, req := recoveryUserFixture(t, recoveryGRPCClient(t, peer))
-			originalSync := old.GetSync()
+			originalSync := old.GetSyncSessions()["test"]
 			other := svr.registry.list[1]
 			lifecycle := NewSessionLifecycle(logrus.New())
 			defer lifecycle.Teardown()
@@ -175,7 +175,7 @@ func TestConnectRecovery_UserRetainsControlAndOriginalEndpoint(t *testing.T) {
 				if err := svr.redirectConnectToSudoDaemon(proto.Clone(req).(*rpc.ConnectRequest), stream, logrus.New()); err != nil {
 					t.Fatal(err)
 				}
-				if len(svr.registry.list) != 2 || svr.registry.list[0] != old || svr.registry.list[1] != other || old.GetSync() != originalSync || lifecycle.Ctx.Err() != nil {
+				if len(svr.registry.list) != 2 || svr.registry.list[0] != old || svr.registry.list[1] != other || old.GetSyncSessions()["test"] != originalSync || lifecycle.Ctx.Err() != nil {
 					t.Fatal("recovery replaced/cleaned control metadata, SSH lifecycle, or sibling")
 				}
 			}
@@ -271,7 +271,7 @@ func TestConnectRecovery_StatusErrorIsNotSuccess(t *testing.T) {
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected root Status failure, got %v", err)
 	}
-	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSync() == nil {
+	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSyncSessions()["test"] == nil {
 		t.Fatal("transient failure discarded metadata")
 	}
 	peer.mu.Lock()
@@ -288,7 +288,7 @@ func TestConnectRecovery_RebuildFailureCanRetry(t *testing.T) {
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("rebuild error hidden: %v", err)
 	}
-	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSync() == nil {
+	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSyncSessions()["test"] == nil {
 		t.Fatal("failed recovery discarded control state")
 	}
 	peer.mu.Lock()
@@ -453,7 +453,7 @@ func TestConnectRecovery_RootSerializedReplacement(t *testing.T) {
 	if len(built) != 3 || replacement == old || retained != replacement || sibling != other || count != 2 {
 		t.Fatal("replacement duplicated, erased by delayed retirement, or removed sibling")
 	}
-	if user.registry.list[0] != control || control.GetSync() == nil {
+	if user.registry.list[0] != control || control.GetSyncSessions()["test"] == nil {
 		t.Fatal("control metadata lost")
 	}
 	if err := connect(rootReq); err != nil {
@@ -486,7 +486,7 @@ func TestConnectRecovery_StatusTimeoutPreservesControl(t *testing.T) {
 	if err == nil || time.Since(start) > time.Second {
 		t.Fatalf("unbounded or successful stalled Status: %v", err)
 	}
-	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSync() == nil {
+	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSyncSessions()["test"] == nil {
 		t.Fatal("timeout discarded control state")
 	}
 }

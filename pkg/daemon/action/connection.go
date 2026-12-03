@@ -47,8 +47,10 @@ func cleanupConnection(ctx context.Context, conn handler.Connection) {
 		return
 	}
 	if pc, ok := conn.(handler.ProxyController); ok {
-		if sync := pc.GetSync(); sync != nil {
-			_ = sync.Cleanup(ctx)
+		for _, sync := range pc.GetSyncSessions() {
+			if sync != nil {
+				_ = sync.Cleanup(ctx)
+			}
 		}
 	}
 	conn.Cleanup(ctx)

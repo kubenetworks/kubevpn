@@ -11,8 +11,8 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/dns"
 )
 
-// Connection contains shared identity, lifecycle and value-only status reads.
-// Kubernetes clients, initialization, proxy and sync resources belong to their
+// Connection contains shared identity, lifecycle, detached sync-session lookup and value-only status reads.
+// Kubernetes clients, initialization, and proxy/sync mutation belong to their
 // concrete sessions or role interfaces, not the daemon's membership registry.
 type Connection interface {
 	Cleanup(context.Context)
@@ -24,13 +24,14 @@ type Connection interface {
 	GetOriginKubeconfigPath() string
 	GetClusterName() string
 	GetExtraCIDR() []string
+	GetSyncSessions() map[string]*SyncOptions
 	StatusSnapshot(context.Context) (SessionStatus, error)
 }
 
 // SessionStatus is a read-only copy for status rendering, not a live cache/client.
 type SessionStatus struct {
 	Envoy string
-	Sync  *SyncStatus
+	Syncs []SyncStatus
 }
 
 type SyncStatus struct {
@@ -70,8 +71,8 @@ type ProxyController interface {
 	RefreshConfigMapCache(context.Context) error
 	GetSocksListenAddr() string
 	GetSocksEgress() bool
-	GetSync() *SyncOptions
-	SetSync(*SyncOptions)
+	SetSyncSession(string, *SyncOptions)
+	RemoveSyncSession(string)
 }
 
 var (

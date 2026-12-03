@@ -25,24 +25,25 @@ cannot remove a same-ID replacement. Setup, cleanup, status rendering and peer R
 run outside the registry lock; `connectMu` still spans connect decision through
 publication.
 
-`handler.Connection` exposes shared identity/lifecycle and value status only.
-`GetClusterName` replaces factory access by status consumers; `StatusSnapshot`
-returns cached Envoy text and copied sync presentation fields, never a Kubernetes
-client, informer or `SyncOptions`. `DataPlane` owns initialization, rollback
-registration and networking operations; `ProxyController` owns proxy/sync operations
-and the pod/cache-refresh capabilities those operations consume. Concrete control
-and sync types retain CLI-facing Kubernetes initialization/accessors. Control
-`Context()` still returns nil when no runtime context exists. No root proxy/sync
-stubs are needed.
+`handler.Connection` exposes shared identity/lifecycle, value status and detached
+sync-session collection reads. `GetClusterName` replaces factory access by status
+consumers; `StatusSnapshot` returns cached Envoy text and deterministically ordered,
+deep-copied sync presentation fields, never a Kubernetes client, informer or
+`SyncOptions`. `DataPlane` owns initialization, rollback registration and networking
+operations; `ProxyController` owns proxy/sync operations and the pod/cache-refresh
+capabilities those operations consume. Concrete control and sync types retain
+CLI-facing Kubernetes initialization/accessors. Control `Context()` still returns nil
+when no runtime context exists. No root proxy/sync stubs are needed.
 
 Persistence serializes `connectionRecord` and dedicated `syncRecord`/`routeRecord`
 values, not runtime session types. Explicit mapping retains the existing JSON
 names, null/omitempty behavior, original request bytes, OwnerID, SOCKS, route and
-sync configuration. Only concrete control sessions are persisted. Replay still
-replays `RequestRaw` through Connect and overrides its OwnerID with the stored
-nonempty owner; it does not independently restart sync workloads. No schema
-migration was introduced. SessionLifecycle remains logging-context teardown;
-handler rollback and ConfigMapStore remain session-owned.
+sync configuration. Legacy `Sync` remains available to migration, and sorted
+`SyncSessions` records preserve every active session ID and detached configuration.
+Only concrete control sessions are persisted. Replay still replays `RequestRaw`
+through Connect and overrides its OwnerID with the stored nonempty owner; it does
+not independently restart sync workloads. SessionLifecycle remains logging-context
+teardown; handler rollback and ConfigMapStore remain session-owned.
 
 ## Session Types — C2-A Split
 
@@ -68,9 +69,9 @@ ConnectOptions (= ControlSession)     DataSession
 ├── ConnectionID         string       ├── ConnectionID         string
 ├── RequestRaw           []byte       ├── Lock  *sync.Mutex
 ├── SshHosts             []net.IP     ├── ReservedTunIPs func() []net.IP
-├── syncMu + Sync                     ├── ctx    context.Context    (set at start of DoConnect)
-├── syncMu + Sync                     ├── cancel context.CancelFunc
-└── ProxyController role             ├── nm     *network.Runtime
+├── syncMu + SyncSessions             ├── ctx    context.Context    (set at start of DoConnect)
+└── ProxyController role             ├── cancel context.CancelFunc
+                                      ├── nm     *network.Runtime
                                       └── DataPlane role
 ```
 

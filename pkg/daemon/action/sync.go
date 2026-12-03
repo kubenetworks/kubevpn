@@ -148,7 +148,7 @@ func (svr *Server) Sync(resp rpc.Daemon_SyncServer) (err error) {
 		if err = pc.RefreshConfigMapCache(resp.Context()); err != nil {
 			plog.G(resp.Context()).Debugf("Failed to refresh ConfigMap cache after sync: %v", err)
 		}
-		pc.SetSync(options)
+		pc.SetSyncSession(connectionID, options)
 	}
 	return nil
 }

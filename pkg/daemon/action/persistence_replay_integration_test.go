@@ -203,11 +203,11 @@ func TestPersistence_LegacyFieldSetAndDetachedRecords(t *testing.T) {
 	if !reflect.DeepEqual(want, got) {
 		t.Fatalf("legacy field set/value loss: %s", encoded)
 	}
-	// Explicit runtime -> disk mapping must preserve the same field set including Sync.
+	// Explicit runtime -> disk mapping moves legacy Sync into an identified session collection.
 	c := &handler.ConnectOptions{RequestRaw: record.RequestRaw, ManagerNamespace: "manager", WorkloadNamespace: "work",
 		ExtraRouteInfo:       handler.ExtraRouteInfo{ExtraCIDR: []string{"10.1.0.0/16"}, ExtraDomain: []string{"example.test"}, ExtraNodeIP: true},
 		OriginKubeconfigPath: "/old/config", Image: "image:v1", ImagePullSecretName: "pull", OwnerID: "disk-owner", ConnectionID: "old-id", SocksListenAddr: "127.0.0.1:1080", SocksEgress: true}
-	c.SetSync(&handler.SyncOptions{WorkloadNamespace: "work", Headers: map[string]string{"version": "test"}, Workloads: []string{"deploy/web"},
+	c.SetSyncSession("test", &handler.SyncOptions{WorkloadNamespace: "work", Headers: map[string]string{"version": "test"}, Workloads: []string{"deploy/web"},
 		ExtraRouteInfo: handler.ExtraRouteInfo{ExtraCIDR: []string{"10.2.0.0/16"}, ExtraDomain: []string{"sync.test"}, ExtraNodeIP: true}, TargetContainer: "web", TargetImage: "sync:v1", TargetWorkloadNames: map[string]string{"deploy/web": "deploy/web-sync"}, OriginKubeconfigPath: "/sync/config", LocalDir: "/local", RemoteDir: "/remote"})
 	detached := recordConnection(c)
 	encoded, err = json.Marshal(detached)
@@ -215,14 +215,20 @@ func TestPersistence_LegacyFieldSetAndDetachedRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = json.Unmarshal(encoded, &got)
+	wantRecord := want.(map[string]any)
+	legacySync := wantRecord["Sync"].(map[string]any)
+	legacySync["SessionID"] = "test"
+	wantRecord["Sync"] = nil
+	wantRecord["SyncSessions"] = []any{legacySync}
 	if !reflect.DeepEqual(want, got) {
-		t.Fatalf("runtime mapping lost legacy fields: %s", encoded)
+		t.Fatalf("runtime mapping lost sync fields: %s", encoded)
 	}
 	c.RequestRaw[0] = 0
 	c.ExtraRouteInfo.ExtraCIDR[0] = "changed"
-	c.GetSync().Headers["version"] = "changed"
-	c.GetSync().Workloads[0] = "changed"
-	if detached.RequestRaw[0] == 0 || detached.ExtraRouteInfo.ExtraCIDR[0] != "10.1.0.0/16" || detached.Sync.Headers["version"] != "test" || detached.Sync.Workloads[0] != "deploy/web" {
+	sync := c.GetSyncSessions()["test"]
+	sync.Headers["version"] = "changed"
+	sync.Workloads[0] = "changed"
+	if detached.RequestRaw[0] == 0 || detached.ExtraRouteInfo.ExtraCIDR[0] != "10.1.0.0/16" || detached.SyncSessions[0].Headers["version"] != "test" || detached.SyncSessions[0].Workloads[0] != "deploy/web" {
 		t.Fatal("disk record aliases runtime configuration")
 	}
 	zero, _ := json.Marshal(&connectionRecord{})
@@ -235,5 +241,48 @@ func TestPersistence_LegacyFieldSetAndDetachedRecords(t *testing.T) {
 	}
 	if _, ok := keys["Sync"]; !ok {
 		t.Fatal("legacy Sync:null omitted")
+	}
+}
+
+func TestRecordConnectionRetainsSortedSyncSessions(t *testing.T) {
+	c := &handler.ConnectOptions{ManagerNamespace: "manager"}
+	a := &handler.SyncOptions{
+		WorkloadNamespace: "work", Headers: map[string]string{"user": "alice"}, Workloads: []string{"deployments/a"},
+		ExtraRouteInfo: handler.ExtraRouteInfo{ExtraCIDR: []string{"10.2.0.0/16"}}, TargetContainer: "a", TargetImage: "sync:a",
+		TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"}, OriginKubeconfigPath: "/a/config", LocalDir: "/a/local", RemoteDir: "/a/remote",
+	}
+	b := &handler.SyncOptions{Workloads: []string{"deployments/b"}, TargetWorkloadNames: map[string]string{"deployments/b": "deployments/b-sync"}}
+	c.SetSyncSession("session-b", b)
+	c.SetSyncSession("session-a", a)
+
+	record := recordConnection(c)
+	if record.Sync != nil {
+		t.Fatal("new sessions must not overwrite the legacy sync migration field")
+	}
+	if len(record.SyncSessions) != 2 || record.SyncSessions[0].SessionID != "session-a" || record.SyncSessions[1].SessionID != "session-b" {
+		t.Fatalf("session records are not sorted by ID: %+v", record.SyncSessions)
+	}
+	a.Headers["user"] = "changed"
+	a.Workloads[0] = "changed"
+	a.ExtraRouteInfo.ExtraCIDR[0] = "changed"
+	a.TargetWorkloadNames["deployments/a"] = "changed"
+	got := record.SyncSessions[0]
+	if got.Headers["user"] != "alice" || got.Workloads[0] != "deployments/a" || got.ExtraRouteInfo.ExtraCIDR[0] != "10.2.0.0/16" || got.TargetWorkloadNames["deployments/a"] != "deployments/a-sync" {
+		t.Fatalf("session record aliases runtime configuration: %+v", got)
+	}
+	if got.ManagerNamespace != "manager" || got.TargetContainer != "a" || got.TargetImage != "sync:a" || got.OriginKubeconfigPath != "/a/config" || got.LocalDir != "/a/local" || got.RemoteDir != "/a/remote" {
+		t.Fatalf("session record lost configuration: %+v", got)
+	}
+
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded connectionRecord
+	if err = json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.SyncSessions) != 2 || decoded.SyncSessions[0].SessionID != "session-a" || decoded.SyncSessions[1].SessionID != "session-b" {
+		t.Fatalf("session IDs did not survive persistence: %s", encoded)
 	}
 }

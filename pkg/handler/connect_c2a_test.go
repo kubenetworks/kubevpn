@@ -28,19 +28,19 @@ func TestSessionStatus_CacheAndSyncSnapshot(t *testing.T) {
 	client := fake.NewSimpleClientset(&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "manager"}, Data: map[string]string{config.KeyEnvoy: envoy}})
 	control := &ConnectOptions{ManagerNamespace: "manager", SessionBase: SessionBase{K8sClient: K8sClient{clientset: client}}}
 	defer control.Cleanup(context.Background())
-	control.SetSync(&SyncOptions{Workloads: []string{"deploy/web"}, Headers: map[string]string{"user": "alice"}, TargetWorkloadNames: map[string]string{"deploy/web": "deploy/web-sync"}})
+	control.SetSyncSession("test", &SyncOptions{Workloads: []string{"deploy/web"}, Headers: map[string]string{"user": "alice"}, TargetWorkloadNames: map[string]string{"deploy/web": "deploy/web-sync"}})
 	if err := control.EnsureConfigMapSynced(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := control.StatusSnapshot(context.Background())
-	if err != nil || snapshot.Envoy != envoy || snapshot.Sync == nil {
+	if err != nil || snapshot.Envoy != envoy || len(snapshot.Syncs) != 1 {
 		t.Fatalf("status: %+v, %v", snapshot, err)
 	}
-	snapshot.Sync.Workloads[0] = "changed"
-	snapshot.Sync.Headers["user"] = "bob"
-	snapshot.Sync.TargetWorkloadNames["deploy/web"] = "changed"
+	snapshot.Syncs[0].Workloads[0] = "changed"
+	snapshot.Syncs[0].Headers["user"] = "bob"
+	snapshot.Syncs[0].TargetWorkloadNames["deploy/web"] = "changed"
 	again, err := control.StatusSnapshot(context.Background())
-	if err != nil || again.Sync.Workloads[0] != "deploy/web" || again.Sync.Headers["user"] != "alice" || again.Sync.TargetWorkloadNames["deploy/web"] != "deploy/web-sync" {
+	if err != nil || again.Syncs[0].Workloads[0] != "deploy/web" || again.Syncs[0].Headers["user"] != "alice" || again.Syncs[0].TargetWorkloadNames["deploy/web"] != "deploy/web-sync" {
 		t.Fatal("status snapshot exposes mutable sync state")
 	}
 	data := &DataSession{ManagerNamespace: "manager", SessionBase: SessionBase{K8sClient: K8sClient{clientset: client}}}
@@ -49,7 +49,7 @@ func TestSessionStatus_CacheAndSyncSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	root, err := data.StatusSnapshot(context.Background())
-	if err != nil || root.Envoy != envoy || root.Sync != nil {
+	if err != nil || root.Envoy != envoy || len(root.Syncs) != 0 {
 		t.Fatalf("root status: %+v, %v", root, err)
 	}
 }
@@ -148,8 +148,8 @@ func TestC2A_ControlSession_SatisfiesProxyController(t *testing.T) {
 	if ctx := c.Context(); ctx != nil {
 		t.Errorf("expected nil Context() on ControlSession, got %v", ctx)
 	}
-	if s := c.GetSync(); s != nil {
-		t.Errorf("expected nil GetSync on ControlSession, got %v", s)
+	if sessions := c.GetSyncSessions(); len(sessions) != 0 {
+		t.Errorf("expected no sync sessions on ControlSession, got %v", sessions)
 	}
 	if addr := c.GetSocksListenAddr(); addr != "" {
 		t.Errorf("expected empty SocksListenAddr on ControlSession, got %s", addr)
@@ -166,10 +166,11 @@ func TestC2A_ControlSession_SatisfiesProxyController(t *testing.T) {
 
 // TestC2A_DataSession_SatisfiesDataPlane verifies the Interface Segregation contract
 // for the root-daemon session: *DataSession satisfies Connection AND the data-plane
-// role interface DataPlane, and the shared GetSync accessor returns nil (file sync is
-// a control-plane responsibility). It deliberately does NOT satisfy ProxyController —
-// the proxy methods (CreateRemoteInboundPod, LeaveAllProxyResources, LeaveResource,
-// ProxyResources, SetSync) are absent from DataSession.
+// role interface DataPlane, and the shared GetSyncSessions accessor returns an empty
+// collection (file sync is a control-plane responsibility). It deliberately does NOT
+// satisfy ProxyController — the proxy methods (CreateRemoteInboundPod,
+// LeaveAllProxyResources, LeaveResource, ProxyResources, SetSyncSession,
+// RemoveSyncSession) are absent from DataSession.
 func TestC2A_DataSession_SatisfiesDataPlane(t *testing.T) {
 	ds := &DataSession{}
 
