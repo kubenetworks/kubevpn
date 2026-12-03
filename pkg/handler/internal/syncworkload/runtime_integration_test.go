@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -221,5 +222,80 @@ func TestRuntime_CloneReadyCancelCleanup(t *testing.T) {
 				t.Fatalf("original workload must not be rolled or watched during sync cleanup: %v", events)
 			}
 		})
+	}
+}
+
+func TestRuntimeCleanupSelectedSessionStopsOnlyItsWorkers(t *testing.T) {
+	var mu sync.Mutex
+	var deleted []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIVersions{Versions: []string{"v1"}})
+	})
+	mux.HandleFunc("/api/v1", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIResourceList{GroupVersion: "v1"})
+	})
+	mux.HandleFunc("/apis", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIGroupList{Groups: []metav1.APIGroup{{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}}}})
+	})
+	mux.HandleFunc("/apis/apps/v1", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment"}}})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/test/deployments/", func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/apis/apps/v1/namespaces/test/deployments/")
+		clone := appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test"}}
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			mu.Lock()
+			deleted = append(deleted, name)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(metav1.Status{Status: metav1.StatusSuccess})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(clone)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	factory := util.InitFactoryByBytes([]byte("apiVersion: v1\nkind: Config\nclusters:\n- name: test\n  cluster:\n    server: "+server.URL+"\ncontexts:\n- name: test\n  context:\n    cluster: test\n    namespace: test\ncurrent-context: test\n"), "test")
+	runtimeA := New(context.Background(), Config{WorkloadNamespace: "test", Workloads: []string{"deployments/a"}}, fake.NewSimpleClientset(), factory, nil, map[string]string{"deployments/a": "deployments/a-sync"})
+	runtimeB := New(context.Background(), Config{WorkloadNamespace: "test", Workloads: []string{"deployments/b"}}, fake.NewSimpleClientset(), factory, nil, map[string]string{"deployments/b": "deployments/b-sync"})
+	clientA := &testLocalClient{stopping: make(chan struct{}), done: make(chan struct{})}
+	clientB := &testLocalClient{stopping: make(chan struct{}), done: make(chan struct{})}
+	runtimeA.clients = []localClient{clientA}
+	runtimeB.clients = []localClient{clientB}
+	defer clientA.release()
+	defer clientB.release()
+
+	cleanupDone := make(chan error, 1)
+	go func() { cleanupDone <- runtimeA.Cleanup(context.Background()) }()
+	select {
+	case <-clientA.stopping:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runtime A did not stop its worker")
+	}
+	mu.Lock()
+	gotDeleted := slices.Clone(deleted)
+	mu.Unlock()
+	if !slices.Equal(gotDeleted, []string{"a-sync"}) {
+		t.Fatalf("worker stopped before its clone was deleted: %v", gotDeleted)
+	}
+	select {
+	case <-clientB.stopping:
+		t.Fatal("cleaning runtime A stopped runtime B's worker")
+	default:
+	}
+	if got := runtimeB.TargetWorkloadNames()["deployments/b"]; got != "deployments/b-sync" {
+		t.Fatalf("runtime A cleared B's clone mapping: %q", got)
+	}
+	clientA.release()
+	if err := <-cleanupDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := runtimeA.TargetWorkloadNames()["deployments/a"]; got != "deployments/a-sync" {
+		t.Fatalf("cleanup erased its ownership mapping instead of preserving a retry snapshot: %q", got)
 	}
 }

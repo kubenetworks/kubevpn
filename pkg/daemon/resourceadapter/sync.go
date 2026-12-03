@@ -89,7 +89,18 @@ func (a SyncRouteAdapter) Ensure(ctx context.Context, record *lifecycle.Resource
 	if a.Hooks.EnsureRoute == nil {
 		return lifecycle.Observation{}, errors.New("sync route ensure hook is required")
 	}
-	return lifecycle.Observation{Health: lifecycle.HealthHealthy}, a.Hooks.EnsureRoute(ctx, record)
+	var payload lifecyclestore.SyncPayload
+	if err := json.Unmarshal(record.DomainRef.Payload, &payload); err != nil {
+		return lifecycle.Observation{}, err
+	}
+	ref := record.ObjectRef
+	if ref.IsZero() {
+		ref = lifecycle.ObjectRef{Namespace: payload.WorkloadNamespace, Name: payload.Source, Path: payload.Source}
+	}
+	// A route may have been published before a process crash. Always retain its
+	// stable reference so Manager records CleanupPending instead of dropping the
+	// only deletion handle when EnsureRoute returns an error.
+	return lifecycle.Observation{ObjectRef: ref, Health: lifecycle.HealthHealthy}, a.Hooks.EnsureRoute(ctx, record)
 }
 
 func (a SyncRouteAdapter) Delete(ctx context.Context, record *lifecycle.ResourceRecord) error {

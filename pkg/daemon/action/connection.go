@@ -2,11 +2,17 @@ package action
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"maps"
 	"net"
+	"slices"
+	"strings"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
 // siblingTunIPs reads session IPs outside the registry lock.
@@ -47,10 +53,25 @@ func cleanupConnection(ctx context.Context, conn handler.Connection) {
 		return
 	}
 	if pc, ok := conn.(handler.ProxyController); ok {
-		for _, sync := range pc.GetSyncSessions() {
-			if sync != nil {
-				_ = sync.Cleanup(ctx)
+		// Temporary Phase B bridge: Phase C replaces this all-session loop with
+		// connection-graph deletion. Until then, preserve every failed session and
+		// remove metadata only after its own route/clone/worker cleanup succeeds.
+		sessions := pc.GetSyncSessions()
+		var errs []error
+		for _, id := range slices.Sorted(maps.Keys(sessions)) {
+			sync := sessions[id]
+			if sync == nil {
+				pc.RemoveSyncSession(id)
+				continue
 			}
+			if err := sync.Cleanup(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("cleanup sync %s (%s): %w", id, strings.Join(sync.Workloads, ","), err))
+				continue
+			}
+			pc.RemoveSyncSession(id)
+		}
+		if err := errors.Join(errs...); err != nil {
+			plog.G(ctx).Errorf("Failed to clean up sync sessions: %v", err)
 		}
 	}
 	conn.Cleanup(ctx)

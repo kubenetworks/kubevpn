@@ -129,7 +129,13 @@ If route removal fails, the clone is preserved for retry and no stale route is d
 4. Register that source's `SyncOptions` only after the whole graph succeeds. Continue processing later sources and join errors. If A succeeds and B fails, A remains active; B retains `CleanupPending` and any real clone `ObjectRef` for selective retry/cleanup.
 5. `Unsync` resolves source or clone selectors to session IDs, calls `Delete` only for those graphs, and removes runtime/session metadata only after successful deletion. Unselected sessions and their workers are untouched. Missing route/clone/worker deletion hooks are explicit errors that leave `CleanupPending` and metadata intact; domain NotFound results are converted to success.
 
-The public `SyncRequest` and CLI flags are unchanged. `InjectRequest.SyncRoutes` is an internal manager API and cannot be mixed with ordinary `Workloads` in one request. Runtime/Kubernetes restart observation and Syncthing worker recovery remain a separate recovery phase; this RPC wiring does not start recovery during daemon replay.
+The public `SyncRequest` and CLI flags are unchanged. `InjectRequest.SyncRoutes` is an internal manager API and cannot be mixed with ordinary `Workloads` in one request.
+
+After connection replay, daemon recovery loads and validates the complete Schema v2 lifecycle store before reconstructing each non-Removed `SyncSession`. It restores the canonical source→clone mapping, explicit in-memory Kubernetes Factory/clientset, route controller, `ObjectRef`, and session context needed for status and deletion. Active clone and route records are observed without `Ensure`; no Syncthing worker is started, so recovered sessions remain `Active/Unhealthy` rather than being deleted or falsely reported healthy. Observation failure preserves the Active graph and its deletion reference.
+
+A non-Active session graph is retried from its session root, preserving route→clone→worker cleanup order. Successful recovery removes only that session's runtime metadata; failures retain `CleanupPending` and its `SyncOptions`. Route Ensure retains a stable nonzero `ObjectRef` even when publication fails after its side effect, preventing a restart from losing route deletion ownership. A store/migration/runtime reconstruction failure skips sync recovery, config offload, and root orphan reconciliation. Syncthing worker recovery remains intentionally deferred.
+
+Disconnect temporarily uses an all-session `SyncOptions.Cleanup` bridge until Phase C replaces it with connection-graph deletion. The bridge aggregates per-session errors and removes only successfully cleaned sessions. Each independent Runtime stops only its own workers after clone deletion; it does not clear another session's target mappings or rollback functions.
 
 ## 8. Related Files
 

@@ -1,0 +1,524 @@
+package action
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"gopkg.in/natefinch/lumberjack.v2"
+	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/resourceadapter"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
+)
+
+// syncRecoveryEnv drives the real Sync/Unsync RPCs and lifecycle Manager while
+// its HTTP API retains actual clone objects for the real Runtime delete path.
+type syncRecoveryEnv struct {
+	t          *testing.T
+	store      *actionSyncStore
+	manager    *lifecycle.Manager
+	svr        *Server
+	control    *handler.ConnectOptions
+	kubeconfig []byte
+	cluster    *httptest.Server
+
+	mu               sync.Mutex
+	clones           map[string]*appsv1.Deployment
+	routes           map[string]bool
+	events           []string
+	ensureCloneCalls map[string]int
+	ensureRouteCalls map[string]int
+	deleteRouteCalls map[string]int
+	failEnsureClone  map[string]bool
+	failEnsureRoute  map[string]bool
+	failDeleteRoute  map[string]bool
+	failDeleteClone  map[string]bool
+}
+
+func newSyncRecoveryEnv(t *testing.T) *syncRecoveryEnv {
+	t.Helper()
+	saveRestoreDB(t)
+	env := &syncRecoveryEnv{
+		t: t, store: &actionSyncStore{state: lifecycle.NewState()},
+		clones: map[string]*appsv1.Deployment{}, routes: map[string]bool{},
+		ensureCloneCalls: map[string]int{}, ensureRouteCalls: map[string]int{}, deleteRouteCalls: map[string]int{},
+		failEnsureClone: map[string]bool{}, failEnsureRoute: map[string]bool{}, failDeleteRoute: map[string]bool{}, failDeleteClone: map[string]bool{},
+	}
+	env.cluster = httptest.NewServer(http.HandlerFunc(env.serveKubernetes))
+	t.Cleanup(env.cluster.Close)
+	env.kubeconfig = []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster:
+    server: ` + env.cluster.URL + `
+contexts:
+- name: context
+  context:
+    cluster: cluster
+    namespace: work
+current-context: context
+`)
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: actionSyncConnectionID}
+	managerKey := lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager}
+	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: actionSyncConnectionID}
+	if err := env.store.Update(func(state *lifecycle.State) error {
+		state.Resources[managerKey] = &lifecycle.ResourceRecord{Key: managerKey, Scope: lifecycle.ScopeCluster, Phase: lifecycle.PhaseActive}
+		state.Resources[connectionKey] = &lifecycle.ResourceRecord{Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, Phase: lifecycle.PhaseActive}
+		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hooks := resourceadapter.SyncHooks{
+		EnsureClone: env.ensureClone,
+		EnsureRoute: env.ensureRoute,
+		DeleteRoute: env.deleteRoute,
+		DeleteClone: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
+			return env.svr.deleteSyncClone(ctx, record)
+		},
+		StopWorkers: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
+			payload := actionSyncPayload(t, record)
+			env.record("stop:" + payload.Source)
+			return env.svr.stopSyncWorkers(ctx, record)
+		},
+		Observe: env.observe,
+	}
+	env.manager = lifecycle.NewManager(env.store, map[lifecycle.Kind]lifecycle.Adapter{
+		lifecycle.KindSyncSession: resourceadapter.SyncAdapter{Hooks: hooks},
+		lifecycle.KindSyncClone:   resourceadapter.SyncCloneAdapter{Hooks: hooks},
+		lifecycle.KindSyncRoute:   resourceadapter.SyncRouteAdapter{Hooks: hooks},
+	})
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: actionSyncConnectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: string(env.kubeconfig)})
+	env.control = &handler.ConnectOptions{ConnectionID: actionSyncConnectionID, ManagerNamespace: "manager", WorkloadNamespace: "work", OwnerID: "owner", RequestRaw: raw}
+	env.svr = env.newServer(env.control)
+	return env
+}
+
+func (e *syncRecoveryEnv) newServer(control *handler.ConnectOptions) *Server {
+	logFile := &lumberjack.Logger{Filename: filepath.Join(e.t.TempDir(), "sync-recovery.log")}
+	e.t.Cleanup(func() { _ = logFile.Close() })
+	return &Server{
+		LogFile: logFile, registry: connectionRegistry{list: []handler.Connection{control}, currentID: actionSyncConnectionID},
+		resources: e.manager, resourceStore: e.store,
+		GetClient: func(bool) (rpc.DaemonClient, error) { return &actionSyncPeer{}, nil },
+		resolveSyncSource: func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+			return source, "uid-" + source, nil
+		},
+	}
+}
+
+func (e *syncRecoveryEnv) sync(workloads ...string) error {
+	return e.svr.Sync(&actionSyncServer{ctx: context.Background(), req: &rpc.SyncRequest{
+		Namespace: "work", Workloads: workloads, KubeconfigBytes: string(e.kubeconfig), LocalDir: "/local", RemoteDir: "/remote",
+	}})
+}
+
+func (e *syncRecoveryEnv) unsync(workloads ...string) error {
+	return e.svr.Unsync(&actionUnsyncServer{ctx: context.Background(), req: &rpc.UnsyncRequest{Workloads: workloads}})
+}
+
+func (e *syncRecoveryEnv) restartWithoutSyncthing() {
+	e.t.Helper()
+	if err := e.svr.OffloadToConfig(); err != nil {
+		e.t.Fatal(err)
+	}
+	next := &Server{LogFile: &lumberjack.Logger{Filename: filepath.Join(e.t.TempDir(), "sync-restart.log")}, resources: e.manager, resourceStore: e.store}
+	e.t.Cleanup(func() { _ = next.LogFile.Close() })
+	peer := &metadataRestorePeer{svr: next}
+	client := recoveryGRPCClient(e.t, peer)
+	next.GetClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+	next.resolveSyncSource = e.svr.resolveSyncSource
+	e.svr = next
+	next.RestoreAndReconcile(context.Background())
+	connection, _ := next.registry.find(actionSyncConnectionID)
+	e.control, _ = connection.(*handler.ConnectOptions)
+}
+
+func (e *syncRecoveryEnv) sessionCount() int {
+	if e.control == nil {
+		return 0
+	}
+	return len(e.control.GetSyncSessions())
+}
+
+func (e *syncRecoveryEnv) sessionRecords() []*lifecycle.ResourceRecord {
+	snapshot := e.manager.Snapshot()
+	var records []*lifecycle.ResourceRecord
+	for _, key := range snapshot.SortedKeys() {
+		if key.Kind == lifecycle.KindSyncSession && snapshot.Resources[key].Phase != lifecycle.PhaseRemoved {
+			records = append(records, snapshot.Resources[key])
+		}
+	}
+	return records
+}
+
+func (e *syncRecoveryEnv) ensureClone(_ context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
+	payload := actionSyncPayload(e.t, record)
+	name := strings.TrimPrefix(payload.Source, "deployments/") + "-sync"
+	target := "deployments/" + name
+	e.mu.Lock()
+	e.ensureCloneCalls[payload.Source]++
+	e.clones[target] = &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{
+		Namespace: payload.WorkloadNamespace, Name: name, UID: types.UID("clone-" + payload.SourceUID), Labels: map[string]string{
+			config.ManageBy: config.ConfigMapPodTrafficManager, "owner-ref": name, "origin-workload": strings.TrimPrefix(payload.Source, "deployments/"),
+		},
+	}}
+	e.mu.Unlock()
+	e.record("ensure-clone:" + payload.Source)
+	e.record("worker:" + payload.Source)
+	observation := lifecycle.Observation{ObjectRef: lifecycle.ObjectRef{Namespace: payload.WorkloadNamespace, Name: name, UID: "clone-" + payload.SourceUID, Path: target}, Health: lifecycle.HealthHealthy}
+	if e.failEnsureClone[payload.Source] {
+		return observation, errors.New("injected crash after clone creation")
+	}
+	return observation, nil
+}
+
+func (e *syncRecoveryEnv) ensureRoute(_ context.Context, record *lifecycle.ResourceRecord) error {
+	payload := actionSyncPayload(e.t, record)
+	e.mu.Lock()
+	e.ensureRouteCalls[payload.Source]++
+	e.routes[payload.Source] = true
+	e.mu.Unlock()
+	e.record("ensure-route:" + payload.Source)
+	if e.failEnsureRoute[payload.Source] {
+		return errors.New("injected crash after route publication")
+	}
+	return nil
+}
+
+func (e *syncRecoveryEnv) deleteRoute(_ context.Context, record *lifecycle.ResourceRecord) error {
+	payload := actionSyncPayload(e.t, record)
+	e.mu.Lock()
+	e.deleteRouteCalls[payload.Source]++
+	delete(e.routes, payload.Source)
+	e.mu.Unlock()
+	e.record("delete-route:" + payload.Source)
+	if e.failDeleteRoute[payload.Source] {
+		return errors.New("injected crash after route deletion")
+	}
+	return nil
+}
+
+func (e *syncRecoveryEnv) observe(_ context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
+	payload := actionSyncPayload(e.t, record)
+	e.record("observe:" + string(record.Key.Kind) + ":" + payload.Source)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if record.Key.Kind == lifecycle.KindSyncClone {
+		if e.clones[record.ObjectRef.Path] == nil {
+			return lifecycle.Observation{ObjectRef: record.ObjectRef}, apierrors.NewNotFound(appsv1.Resource("deployments"), record.ObjectRef.Name)
+		}
+	}
+	if record.Key.Kind == lifecycle.KindSyncRoute && !e.routes[payload.Source] {
+		return lifecycle.Observation{ObjectRef: record.ObjectRef}, apierrors.NewNotFound(appsv1.Resource("deployments"), payload.Source)
+	}
+	return lifecycle.Observation{ObjectRef: record.ObjectRef, Health: lifecycle.HealthHealthy}, nil
+}
+
+func (e *syncRecoveryEnv) serveKubernetes(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case "/api":
+		writeActionSyncJSON(w, metav1.APIVersions{Versions: []string{"v1"}})
+		return
+	case "/api/v1":
+		writeActionSyncJSON(w, metav1.APIResourceList{GroupVersion: "v1"})
+		return
+	case "/apis":
+		writeActionSyncJSON(w, metav1.APIGroupList{Groups: []metav1.APIGroup{{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}}}})
+		return
+	case "/apis/apps/v1":
+		writeActionSyncJSON(w, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment"}}})
+		return
+	}
+	const prefix = "/apis/apps/v1/namespaces/work/deployments/"
+	if !strings.HasPrefix(r.URL.Path, prefix) {
+		http.NotFound(w, r)
+		return
+	}
+	target := "deployments/" + strings.TrimPrefix(r.URL.Path, prefix)
+	e.mu.Lock()
+	clone := e.clones[target]
+	var source string
+	if clone != nil {
+		source = "deployments/" + clone.Labels["origin-workload"]
+	}
+	failDelete := e.failDeleteClone[source]
+	e.mu.Unlock()
+	switch r.Method {
+	case http.MethodGet:
+		if clone == nil {
+			http.Error(w, "clone not found", http.StatusNotFound)
+			return
+		}
+		writeActionSyncJSON(w, clone)
+	case http.MethodDelete:
+		if clone == nil {
+			http.Error(w, "clone not found", http.StatusNotFound)
+			return
+		}
+		e.record("delete-clone:" + source)
+		e.mu.Lock()
+		delete(e.clones, target)
+		e.mu.Unlock()
+		if failDelete {
+			http.Error(w, "injected crash after clone deletion", http.StatusInternalServerError)
+			return
+		}
+		writeActionSyncJSON(w, metav1.Status{Status: metav1.StatusSuccess})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (e *syncRecoveryEnv) record(event string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = append(e.events, event)
+}
+
+func (e *syncRecoveryEnv) eventCount(event string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	count := 0
+	for _, candidate := range e.events {
+		if candidate == event {
+			count++
+		}
+	}
+	return count
+}
+
+func (e *syncRecoveryEnv) cloneExists(source string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.clones["deployments/"+strings.TrimPrefix(source, "deployments/")+"-sync"] != nil
+}
+
+func (e *syncRecoveryEnv) routeExists(source string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.routes[source]
+}
+
+func (e *syncRecoveryEnv) eventsSnapshot() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.events)
+}
+
+type recoveryRouteController struct {
+	env *syncRecoveryEnv
+}
+
+func (r *recoveryRouteController) GetOwnerID() string { return "owner" }
+func (r *recoveryRouteController) LeaveResource(_ context.Context, resources []handler.Resources, _ string) error {
+	for _, resource := range resources {
+		r.env.mu.Lock()
+		delete(r.env.routes, resource.Workload)
+		r.env.mu.Unlock()
+		r.env.record("delete-route:" + resource.Workload)
+	}
+	return nil
+}
+
+func TestSyncRecoveryRetainsCloneDeletionOwnership(t *testing.T) {
+	env := newSyncRecoveryEnv(t)
+	if err := env.sync("deployments/a", "deployments/b"); err != nil {
+		t.Fatal(err)
+	}
+	workersBefore := env.eventCount("worker:deployments/a") + env.eventCount("worker:deployments/b")
+	env.restartWithoutSyncthing()
+	if got := env.sessionCount(); got != 2 {
+		t.Fatalf("restored sessions=%d", got)
+	}
+	if got := len(env.sessionRecords()); got != 2 {
+		t.Fatalf("restored session records=%d", got)
+	}
+	for _, state := range env.sessionRecords() {
+		if state.Health != lifecycle.HealthUnhealthy || state.Phase != lifecycle.PhaseActive {
+			t.Fatalf("state=%+v", state)
+		}
+	}
+	for _, source := range []string{"deployments/a", "deployments/b"} {
+		if env.eventCount("observe:SyncClone:"+source) != 1 || env.eventCount("observe:SyncRoute:"+source) != 1 {
+			t.Fatalf("restart did not observe clone and route for %s: %v", source, env.eventsSnapshot())
+		}
+		if got := env.ensureCloneCalls[source]; got != 1 {
+			t.Fatalf("restart recreated %s clone %d times", source, got)
+		}
+	}
+	if got := env.eventCount("worker:deployments/a") + env.eventCount("worker:deployments/b"); got != workersBefore {
+		t.Fatalf("restart started Syncthing workers: before=%d after=%d", workersBefore, got)
+	}
+	for id, options := range env.control.GetSyncSessions() {
+		if options.GetFactory() == nil || options.GetClientset() == nil || env.svr.getSyncRuntime(id) == nil {
+			t.Fatalf("session %s lost deletion runtime ownership", id)
+		}
+		if options.GetSyncthingGUIAddr() != "" {
+			t.Fatalf("session %s unexpectedly restored a Syncthing worker", id)
+		}
+	}
+
+	if err := env.unsync("deployments/a"); err != nil {
+		t.Fatal(err)
+	}
+	if env.sessionCount() != 1 || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/b")] == nil {
+		t.Fatal("partial recovery cleanup removed the wrong session")
+	}
+	if env.cloneExists("deployments/a") || env.routeExists("deployments/a") {
+		t.Fatal("unsync A did not remove its real clone and route")
+	}
+	if !env.cloneExists("deployments/b") || !env.routeExists("deployments/b") {
+		t.Fatal("unsync A affected B")
+	}
+
+	optionsB := env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/b")]
+	optionsB.SetRouteController(&recoveryRouteController{env: env})
+	cleanupConnection(context.Background(), env.control)
+	if env.sessionCount() != 0 || env.cloneExists("deployments/b") || env.routeExists("deployments/b") {
+		t.Fatal("temporary disconnect bridge did not clean remaining session B")
+	}
+}
+
+func TestSyncRecoveryCrashMatrix(t *testing.T) {
+	t.Run("EnsureClone retains no duplicate and preserves B", func(t *testing.T) {
+		env := newSyncRecoveryEnv(t)
+		if err := env.sync("deployments/b"); err != nil {
+			t.Fatal(err)
+		}
+		env.failEnsureClone["deployments/a"] = true
+		if err := env.sync("deployments/a"); err == nil {
+			t.Fatal("expected clone crash")
+		}
+		env.restartWithoutSyncthing()
+		if got := env.ensureCloneCalls["deployments/a"]; got != 1 {
+			t.Fatalf("recovery created duplicate clones: %d", got)
+		}
+		if env.cloneExists("deployments/a") || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] != nil {
+			t.Fatal("partial clone was not cleaned after restart")
+		}
+		if env.sessionCount() != 1 || !env.cloneExists("deployments/b") || !env.routeExists("deployments/b") {
+			t.Fatal("A crash recovery affected B")
+		}
+	})
+
+	t.Run("EnsureRoute retains route ownership and permits a fresh retry", func(t *testing.T) {
+		env := newSyncRecoveryEnv(t)
+		if err := env.sync("deployments/b"); err != nil {
+			t.Fatal(err)
+		}
+		env.failEnsureRoute["deployments/a"] = true
+		if err := env.sync("deployments/a"); err == nil {
+			t.Fatal("expected route crash")
+		}
+		env.restartWithoutSyncthing()
+		if env.routeExists("deployments/a") || env.cloneExists("deployments/a") {
+			t.Fatal("restart lost partial route/clone cleanup ownership")
+		}
+		env.failEnsureRoute["deployments/a"] = false
+		env.svr.GetClient = func(bool) (rpc.DaemonClient, error) { return &actionSyncPeer{}, nil }
+		if err := env.sync("deployments/a"); err != nil {
+			t.Fatalf("retry route after restart: %v", err)
+		}
+		if got := env.ensureRouteCalls["deployments/a"]; got != 2 {
+			t.Fatalf("route ensure calls=%d, want failure plus retry", got)
+		}
+		if !env.cloneExists("deployments/b") || !env.routeExists("deployments/b") {
+			t.Fatal("A route retry affected B")
+		}
+	})
+
+	t.Run("DeleteRoute crash retries before clone deletion", func(t *testing.T) {
+		env := newSyncRecoveryEnv(t)
+		if err := env.sync("deployments/a", "deployments/b"); err != nil {
+			t.Fatal(err)
+		}
+		env.failDeleteRoute["deployments/a"] = true
+		if err := env.unsync("deployments/a"); err == nil {
+			t.Fatal("expected route deletion crash")
+		}
+		env.failDeleteRoute["deployments/a"] = false
+		before := len(env.eventsSnapshot())
+		env.restartWithoutSyncthing()
+		if got := env.deleteRouteCalls["deployments/a"]; got != 2 {
+			t.Fatalf("route delete calls=%d, want crash plus retry", got)
+		}
+		assertActionEventOrder(t, env.eventsSnapshot()[before:], "delete-route:deployments/a", "delete-clone:deployments/a", "stop:deployments/a")
+		if env.cloneExists("deployments/a") || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] != nil {
+			t.Fatal("route crash retry did not converge")
+		}
+		if !env.cloneExists("deployments/b") || !env.routeExists("deployments/b") {
+			t.Fatal("A deletion retry affected B")
+		}
+	})
+
+	t.Run("DeleteClone crash converges on NotFound", func(t *testing.T) {
+		env := newSyncRecoveryEnv(t)
+		if err := env.sync("deployments/a", "deployments/b"); err != nil {
+			t.Fatal(err)
+		}
+		env.failDeleteClone["deployments/a"] = true
+		if err := env.unsync("deployments/a"); err == nil {
+			t.Fatal("expected clone deletion crash")
+		}
+		env.restartWithoutSyncthing()
+		if env.cloneExists("deployments/a") || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] != nil {
+			t.Fatal("deleted clone did not converge through NotFound")
+		}
+		if env.sessionCount() != 1 || !env.cloneExists("deployments/b") || !env.routeExists("deployments/b") {
+			t.Fatal("A NotFound recovery affected B")
+		}
+	})
+}
+
+func TestSyncRecoveryIncompleteStoreSkipsDestructiveReconcile(t *testing.T) {
+	saveRestoreDB(t)
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: "abc123def456", Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: actionSyncKubeconfig})
+	encoded, err := json.Marshal(&Config{SchemaVersion: currentConfigSchemaVersion, SecondaryConnect: []*connectionRecord{{ConnectionID: "abc123def456", RequestRaw: raw}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeDBFile(t, encoded)
+	storePath := config.GetLifecycleStorePath()
+	if err = writeFileAtomically(storePath, []byte("resources: ["), config.FileModePrivateFile); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := &recoveryPeer{state: StatusUnhealthy, connectState: StatusUnhealthy}
+	client := recoveryGRPCClient(t, peer)
+	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "incomplete-store.log")}
+	defer logFile.Close()
+	svr := &Server{LogFile: logFile, GetClient: func(bool) (rpc.DaemonClient, error) { return client, nil }}
+	svr.RestoreAndReconcile(context.Background())
+	peer.mu.Lock()
+	disconnects := peer.disconnectCalls
+	peer.mu.Unlock()
+	if disconnects != 0 {
+		t.Fatalf("incomplete store triggered %d destructive root disconnects", disconnects)
+	}
+	after, err := os.ReadFile(storePath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("incomplete store was rewritten: %q err=%v", after, err)
+	}
+}

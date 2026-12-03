@@ -215,7 +215,7 @@ func (p *metadataRestorePeer) Status(context.Context, *rpc.StatusRequest) (*rpc.
 
 func TestPersistence_SyncSessionsSurviveReplayAndOffload(t *testing.T) {
 	saveRestoreDB(t)
-	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: "conn", Namespace: "work", ManagerNamespace: "manager"})
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: "conn", Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: actionSyncKubeconfig})
 	sessionA := &syncRecord{
 		SessionID: "session-a", WorkloadNamespace: "work", ManagerNamespace: "manager",
 		Headers: map[string]string{"user": "alice"}, Workloads: []string{"deployments/z"},
@@ -267,8 +267,8 @@ func TestPersistence_SyncSessionsSurviveReplayAndOffload(t *testing.T) {
 			!reflect.DeepEqual(got.ExtraRouteInfo.ExtraCIDR, record.ExtraRouteInfo.ExtraCIDR) || !reflect.DeepEqual(got.ExtraRouteInfo.ExtraDomain, record.ExtraRouteInfo.ExtraDomain) || got.ExtraRouteInfo.ExtraNodeIP != record.ExtraRouteInfo.ExtraNodeIP {
 			t.Fatalf("restored session %s=%+v", record.SessionID, got)
 		}
-		if got.GetFactory() != nil || got.GetClientset() != nil || got.GetSyncthingGUIAddr() != "" {
-			t.Fatalf("metadata-only restore started runtime/Kubernetes state for %s", record.SessionID)
+		if got.GetFactory() == nil || got.GetClientset() == nil || got.GetSyncthingGUIAddr() != "" || svr.getSyncRuntime(record.SessionID) == nil {
+			t.Fatalf("restore did not rebuild deletion ownership without Syncthing for %s", record.SessionID)
 		}
 	}
 
@@ -303,7 +303,7 @@ func restoreSyncRecordForTest(t *testing.T, record *connectionRecord) (*Server, 
 	t.Helper()
 	saveRestoreDB(t)
 	if len(record.RequestRaw) == 0 {
-		record.RequestRaw = mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: record.ConnectionID, Namespace: "work", ManagerNamespace: "manager"})
+		record.RequestRaw = mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: record.ConnectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: actionSyncKubeconfig})
 	}
 	conf := &Config{SchemaVersion: currentConfigSchemaVersion, SecondaryConnect: []*connectionRecord{record}}
 	before, err := json.Marshal(conf)
@@ -368,8 +368,8 @@ func assertHistoricalMetadata(t *testing.T, control *handler.ConnectOptions, his
 			!reflect.DeepEqual(got.ExtraRouteInfo.ExtraCIDR, historical.ExtraRouteInfo.ExtraCIDR) || !reflect.DeepEqual(got.ExtraRouteInfo.ExtraDomain, historical.ExtraRouteInfo.ExtraDomain) || got.ExtraRouteInfo.ExtraNodeIP != historical.ExtraRouteInfo.ExtraNodeIP {
 			t.Fatalf("historical metadata %s=%+v", source, got)
 		}
-		if got.GetFactory() != nil || got.GetClientset() != nil || got.GetSyncthingGUIAddr() != "" {
-			t.Fatalf("historical restore started runtime/Kubernetes state for %s", source)
+		if got.GetFactory() == nil || got.GetClientset() == nil || got.GetSyncthingGUIAddr() != "" {
+			t.Fatalf("historical restore did not rebuild deletion ownership without Syncthing for %s", source)
 		}
 	}
 }
@@ -426,8 +426,8 @@ func TestPersistence_MixedHistoricalAndIdentifiedSyncSurvivesReplay(t *testing.T
 	if len(sessions) != 2 || sessions["session-new"] == nil || !reflect.DeepEqual(sessions["session-new"].Workloads, identified.Workloads) || !reflect.DeepEqual(sessions["session-new"].Headers, identified.Headers) {
 		t.Fatalf("mixed replay sessions=%v", sessions)
 	}
-	if sessions["session-new"].GetFactory() != nil || sessions["session-new"].GetClientset() != nil || sessions["session-new"].GetSyncthingGUIAddr() != "" {
-		t.Fatal("mixed replay started runtime state")
+	if sessions["session-new"].GetFactory() == nil || sessions["session-new"].GetClientset() == nil || sessions["session-new"].GetSyncthingGUIAddr() != "" {
+		t.Fatal("mixed replay did not rebuild deletion ownership without Syncthing")
 	}
 	persisted := decodePersistedConfig(t, after)
 	if len(persisted.SecondaryConnect) != 1 || len(persisted.SecondaryConnect[0].SyncSessions) != 2 {
