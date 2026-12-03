@@ -99,7 +99,7 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&aliasName, "alias", "", "Alias name, query connect status by alias config name")
-	cmd.Flags().StringVarP(&localFile, "kubevpnconfig", "f", util.If(os.Getenv("KUBEVPNCONFIG") != "", os.Getenv("KUBEVPNCONFIG"), config.GetConfigFile()), "Path to the kubevpnconfig file to use for CLI requests.")
+	cmd.Flags().StringVarP(&localFile, "kubevpnconfig", "f", os.Getenv("KUBEVPNCONFIG"), "Path to the kubevpnconfig file to use for CLI requests.")
 	cmd.Flags().StringVarP(&remoteAddr, "remote", "r", "", "Remote config file, eg: https://raw.githubusercontent.com/kubenetworks/kubevpn/master/pkg/config/config.yaml")
 	cmd.Flags().StringVarP(&format, "output", "o", FormatTable, fmt.Sprintf("Output format. One of: (%s, %s, %s, %s)", FormatJson, FormatYaml, FormatTable, FormatTableWide))
 	return cmd
@@ -403,9 +403,7 @@ func GetConnectionIDByConfig(cmd *cobra.Command, config Config) (string, error) 
 	handler.AddExtraRoute(flags, &handler.ExtraRouteInfo{})
 	configFlags := genericclioptions.NewConfigFlags(true)
 	configFlags.AddFlags(flags)
-	var kubeconfigJson string
-	AddKubeconfigJsonFlag(flags, &kubeconfigJson)
-	matchVersionFlags := cmdutil.NewMatchVersionFlags(&warp{ConfigFlags: configFlags, KubeconfigJson: kubeconfigJson})
+	matchVersionFlags := cmdutil.NewMatchVersionFlags(&warp{ConfigFlags: configFlags})
 	matchVersionFlags.AddFlags(flags)
 	f := cmdutil.NewFactory(matchVersionFlags)
 
@@ -446,57 +444,4 @@ func GetConnectionIDByConfig(cmd *cobra.Command, config Config) (string, error) 
 		return "", err
 	}
 	return id, nil
-}
-
-func ParseArgs(cmd *cobra.Command, conf *Config) error {
-	var str string
-	for i := 0; i < len(conf.Flags); i++ {
-		kubeconfigJson, err := parseKubeconfigJson(cmd, []string{conf.Flags[i]})
-		if err != nil {
-			return err
-		}
-		if kubeconfigJson != "" {
-			str = kubeconfigJson
-			conf.Flags = append(conf.Flags[:i], conf.Flags[i+1:]...)
-			i--
-		}
-	}
-
-	if str == "" {
-		return nil
-	}
-
-	file, err := util.ConvertToTempKubeconfigFile([]byte(str), filepath.Join(config.GetTempPath(), conf.Name))
-	if err != nil {
-		return err
-	}
-	conf.Flags = append(conf.Flags, fmt.Sprintf("%s=%s", "--kubeconfig", file))
-	return nil
-}
-
-func parseKubeconfigJson(cmd *cobra.Command, args []string) (string, error) {
-	flags := flag.NewFlagSet("", flag.ContinueOnError)
-	var sshConf = &pkgssh.SshConfig{}
-	pkgssh.AddSshFlags(flags, sshConf)
-	handler.AddExtraRoute(flags, &handler.ExtraRouteInfo{})
-	configFlags := genericclioptions.NewConfigFlags(true)
-	configFlags.AddFlags(flags)
-	var kubeconfigJson string
-	AddKubeconfigJsonFlag(flags, &kubeconfigJson)
-	matchVersionFlags := cmdutil.NewMatchVersionFlags(&warp{ConfigFlags: configFlags})
-	matchVersionFlags.AddFlags(flags)
-
-	for _, command := range cmd.Parent().Commands() {
-		command.Flags().VisitAll(func(f *flag.Flag) {
-			if flags.Lookup(f.Name) == nil && flags.ShorthandLookup(f.Shorthand) == nil {
-				flags.AddFlag(f)
-			}
-		})
-	}
-
-	err := flags.ParseAll(args, func(flag *flag.Flag, value string) error {
-		_ = flags.Set(flag.Name, value)
-		return nil
-	})
-	return kubeconfigJson, err
 }

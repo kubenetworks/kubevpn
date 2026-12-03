@@ -6,9 +6,10 @@
 run it by short name — like an SSH `~/.ssh/config` alias. It also supports a **dependency chain**
 (`Needs`): if cluster A is only reachable through cluster B, `alias A` first runs B, then A.
 
-A companion feature, the `--kubeconfig-json` flag, lets a full kubeconfig be passed *inline* as
-JSON (no file on disk); kubevpn materializes it to a temp file transparently. This is especially
-useful inside alias configs so a self-contained alias needs no separate kubeconfig path.
+Alias YAML also supports `--kubeconfig-json`, which embeds a complete kubeconfig in the alias.
+This syntax is **alias-only**: ordinary commands expose the standard `--kubeconfig` path flag, not
+an inline flag. Before re-executing an alias, kubevpn validates the inline value and materializes
+it to a private temporary file for the child process.
 
 Entry point: `CmdAlias` (`cmd/kubevpn/cmds/alias.go`). The CLI itself is frozen; this doc describes
 the existing behavior.
@@ -78,7 +79,9 @@ GetConfigs(configs, name)
 
 For each resolved `Config` in order:
 
-1. `ParseArgs(cmd, &conf)` — rewrites `Flags` to handle any inline `--kubeconfig-json` (§5).
+1. `materializeAliasKubeconfig(conf)` — uses the shared alias parser to validate and remove any
+   inline `--kubeconfig-json`, materializes it when present, and appends the resulting standard
+   `--kubeconfig=<path>` argument (§5).
 2. Build `exec.Command(self, conf.Flags...)` where `self = os.Executable()` — i.e. **kubevpn
    re-execs itself** as a child with the alias's flags, wiring through stdio.
 3. Print `Name` / `Description` / `Command`, then `c.Run()`.
@@ -89,27 +92,30 @@ So `alias` is a thin orchestrator: it does not embed connect logic, it just shel
 
 ## 5. Inline Kubeconfig (`--kubeconfig-json`)
 
-Two code paths materialize an inline JSON kubeconfig to a temp file via
-`util.ConvertToTempKubeconfigFile`:
+`parseAliasKubeconfig` is the shared, alias-only parser. It accepts both
+`--kubeconfig-json=<value>` and two consecutive elements (`--kubeconfig-json`, `<value>`), validates
+the value with `clientcmd.Load`, and returns the remaining flags without mutating the source
+`Config`. Duplicate or empty inline values, malformed kubeconfigs, and any combination of inline
+and path-based kubeconfig flags are rejected. Errors identify the alias without echoing its inline
+credentials. Alias names used in materialized paths must be non-empty base names without path
+separators or traversal elements.
 
-- **Normal commands** (`cmd/kubevpn/cmds/root.go`): the `--kubeconfig-json` persistent flag is
-  parsed in the root `PersistentPreRun`; its JSON is written to a temp file and the standard
-  `--kubeconfig` is pointed at it.
-- **Alias** (`ParseArgs` in `status.go`): scans `conf.Flags` for a `--kubeconfig-json=…`, removes
-  it from the slice, writes the JSON to `~/.kubevpn/temp/<AliasName>` (`config.GetTempPath()` +
-  alias name), and appends `--kubeconfig=<that file>`. Naming the temp file by alias keeps each
-  alias's materialized kubeconfig stable and distinct.
+`materializeAliasKubeconfig` writes validated bytes through `util.ConvertToTempKubeconfigFile` to
+`~/.kubevpn/temp/<AliasName>` (`config.GetTempPath()` + alias name), with mode `0600`, and appends
+`--kubeconfig=<that file>`. Naming the temp file by alias keeps each alias's materialized kubeconfig
+stable and distinct. The printed `Command` contains only this materialized path, never the original
+inline value.
 
-This is what makes an `all-in-one` alias possible — the kubeconfig travels inside the alias config
-itself rather than referencing an external path.
+There is no root-command inline flag or conversion path. This keeps the feature scoped to
+self-contained alias YAML while ordinary commands continue to use `--kubeconfig`.
 
 ## 6. Related Files
 
 | File | Purpose |
 |---|---|
 | `cmd/kubevpn/cmds/alias.go` | `CmdAlias`, `ParseAndGet`, `ParseConfig`, `GetConfigs`, `Config` type |
-| `cmd/kubevpn/cmds/status.go` | `ParseArgs`, `parseKubeconfigJson` (inline kubeconfig in alias flags) |
-| `cmd/kubevpn/cmds/root.go` | `--kubeconfig-json` persistent flag + temp-file conversion |
+| `cmd/kubevpn/cmds/alias_kubeconfig.go` | Shared alias inline parser and child-process materialization |
+| `cmd/kubevpn/cmds/root.go` | Standard root kubeconfig flags; no inline conversion |
 | `pkg/util/kubeconfig.go` | `ConvertToTempKubeconfigFile` |
 | `pkg/util/file.go` | `DownloadFileStream` (remote config) |
 | `pkg/config` | `GetConfigFile`, `GetTempPath` |
