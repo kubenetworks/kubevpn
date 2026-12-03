@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +15,9 @@ import (
 
 	"google.golang.org/grpc"
 	"gopkg.in/natefinch/lumberjack.v2"
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
@@ -20,6 +25,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util/exitcode"
 )
 
@@ -131,6 +137,7 @@ type actionSyncEnv struct {
 	manager        *lifecycle.Manager
 	uids           map[string]string
 	failures       map[string]bool
+	routeFailures  map[string]bool
 	deleteFailures map[string]bool
 
 	mu     sync.Mutex
@@ -154,12 +161,13 @@ func newActionSyncEnv(t *testing.T) *actionSyncEnv {
 	control := &handler.ConnectOptions{ConnectionID: actionSyncConnectionID, ManagerNamespace: "manager", WorkloadNamespace: "work"}
 	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "daemon.log")}
 	t.Cleanup(func() { _ = logFile.Close() })
-	env := &actionSyncEnv{control: control, uids: map[string]string{}, failures: map[string]bool{}, deleteFailures: map[string]bool{}}
+	env := &actionSyncEnv{control: control, uids: map[string]string{}, failures: map[string]bool{}, routeFailures: map[string]bool{}, deleteFailures: map[string]bool{}}
 	hooks := resourceadapter.SyncHooks{
 		EnsureClone: func(_ context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
 			payload := actionSyncPayload(t, record)
 			target := "deployments/" + strings.TrimPrefix(payload.Source, "deployments/") + "-sync-" + strings.TrimPrefix(payload.Source, "deployments/")
 			env.record("clone:" + payload.Source)
+			env.record("worker:" + payload.Source)
 			observation := lifecycle.Observation{ObjectRef: lifecycle.ObjectRef{Namespace: payload.WorkloadNamespace, Name: strings.TrimPrefix(target, "deployments/"), UID: "clone-" + payload.SourceUID, Path: target}, Health: lifecycle.HealthHealthy}
 			if env.failures[payload.Source] {
 				return observation, errors.New("injected clone failure")
@@ -167,7 +175,11 @@ func newActionSyncEnv(t *testing.T) *actionSyncEnv {
 			return observation, nil
 		},
 		EnsureRoute: func(_ context.Context, record *lifecycle.ResourceRecord) error {
-			env.record("route:" + actionSyncPayload(t, record).Source)
+			source := actionSyncPayload(t, record).Source
+			env.record("route:" + source)
+			if env.routeFailures[source] {
+				return errors.New("injected route publication failure")
+			}
 			return nil
 		},
 		DeleteRoute: func(_ context.Context, record *lifecycle.ResourceRecord) error {
@@ -187,7 +199,16 @@ func newActionSyncEnv(t *testing.T) *actionSyncEnv {
 			return nil
 		},
 		Observe: func(_ context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
-			return lifecycle.Observation{ObjectRef: record.ObjectRef, Health: record.Health}, nil
+			health := record.Health
+			if record.Key.Kind == lifecycle.KindSyncClone && !record.ObjectRef.IsZero() {
+				payload := actionSyncPayload(t, record)
+				if env.failures[payload.Source] {
+					health = lifecycle.HealthUnknown
+				} else {
+					health = lifecycle.HealthHealthy
+				}
+			}
+			return lifecycle.Observation{ObjectRef: record.ObjectRef, Health: health}, nil
 		},
 	}
 	manager := lifecycle.NewManager(store, map[lifecycle.Kind]lifecycle.Adapter{
@@ -199,7 +220,7 @@ func newActionSyncEnv(t *testing.T) *actionSyncEnv {
 	env.svr = &Server{
 		LogFile: logFile, GetClient: func(bool) (rpc.DaemonClient, error) { return &actionSyncPeer{}, nil },
 		registry: connectionRegistry{list: []handler.Connection{control}, currentID: actionSyncConnectionID}, resources: manager, resourceStore: store,
-		resolveSyncSource: func(_ context.Context, _ *handler.ConnectOptions, source string) (string, string, error) {
+		resolveSyncSource: func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
 			canonical := source
 			if strings.HasPrefix(source, "deployment/") {
 				canonical = "deployments/" + strings.TrimPrefix(source, "deployment/")
@@ -237,8 +258,12 @@ func (e *actionSyncEnv) Events() []string {
 }
 
 func (e *actionSyncEnv) sync(workloads ...string) error {
+	return e.syncInNamespace("work", workloads...)
+}
+
+func (e *actionSyncEnv) syncInNamespace(namespace string, workloads ...string) error {
 	return e.svr.Sync(&actionSyncServer{ctx: context.Background(), req: &rpc.SyncRequest{
-		Namespace: "work", Workloads: workloads, KubeconfigBytes: actionSyncKubeconfig,
+		Namespace: namespace, Workloads: workloads, KubeconfigBytes: actionSyncKubeconfig,
 		Headers: map[string]string{"x-user": "alice"}, LocalDir: "/local", RemoteDir: "/remote",
 	}})
 }
@@ -336,6 +361,237 @@ func TestSyncRPCPartialFailureKeepsEarlierSession(t *testing.T) {
 	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] == nil {
 		t.Fatal("B failure removed A runtime metadata")
 	}
+}
+
+func TestSyncRPCRouteFailureRetryReusesCloneAndRuntime(t *testing.T) {
+	env := newActionSyncEnv(t)
+	env.routeFailures["deployments/a"] = true
+	if err := env.sync("deployments/a"); err == nil || !strings.Contains(err.Error(), "injected route publication failure") {
+		t.Fatalf("route publication failure=%v", err)
+	}
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "deployments/a")
+	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
+	before := env.manager.Snapshot().Resources[cloneKey].ObjectRef
+	runtime := env.svr.getSyncRuntime(sessionID)
+	if runtime == nil || before.IsZero() {
+		t.Fatalf("partial runtime=%p clone=%+v", runtime, before)
+	}
+	env.routeFailures["deployments/a"] = false
+	if err := env.sync("deployments/a"); err != nil {
+		t.Fatalf("retry route publication: %v", err)
+	}
+	if got := env.svr.getSyncRuntime(sessionID); got != runtime {
+		t.Fatalf("retry replaced runtime %p with %p", runtime, got)
+	}
+	if got := env.manager.Snapshot().Resources[cloneKey].ObjectRef; got != before {
+		t.Fatalf("retry changed clone reference from %+v to %+v", before, got)
+	}
+	if got := env.eventCount("clone:deployments/a"); got != 1 {
+		t.Fatalf("retry created %d clones", got)
+	}
+	if got := env.eventCount("worker:deployments/a"); got != 1 {
+		t.Fatalf("retry created %d worker sets", got)
+	}
+}
+
+func TestSyncRPCPartialCloneRetryAdoptsExistingReference(t *testing.T) {
+	env := newActionSyncEnv(t)
+	env.failures["deployments/a"] = true
+	if err := env.sync("deployments/a"); err == nil || !strings.Contains(err.Error(), "injected clone failure") {
+		t.Fatalf("clone readiness failure=%v", err)
+	}
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "deployments/a")
+	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
+	before := env.manager.Snapshot().Resources[cloneKey].ObjectRef
+	runtime := env.svr.getSyncRuntime(sessionID)
+	if runtime == nil || before.IsZero() {
+		t.Fatalf("partial runtime=%p clone=%+v", runtime, before)
+	}
+	env.failures["deployments/a"] = false
+	if err := env.sync("deployments/a"); err != nil {
+		t.Fatalf("retry partial clone: %v", err)
+	}
+	if got := env.svr.getSyncRuntime(sessionID); got != runtime {
+		t.Fatalf("retry replaced runtime %p with %p", runtime, got)
+	}
+	if got := env.manager.Snapshot().Resources[cloneKey].ObjectRef; got != before {
+		t.Fatalf("retry changed clone reference from %+v to %+v", before, got)
+	}
+	if got := env.eventCount("clone:deployments/a"); got != 1 {
+		t.Fatalf("readiness retry created %d clones", got)
+	}
+	if got := env.eventCount("worker:deployments/a"); got != 1 {
+		t.Fatalf("readiness retry created %d worker sets", got)
+	}
+}
+
+func TestEnsureSyncCloneObservesTransientUIDAndReadinessBeforeAdoption(t *testing.T) {
+	var cloneUID string
+	postCalls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIVersions{Versions: []string{"v1"}})
+	})
+	mux.HandleFunc("/api/v1", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIResourceList{GroupVersion: "v1"})
+	})
+	mux.HandleFunc("/apis", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIGroupList{Groups: []metav1.APIGroup{{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}}}})
+	})
+	mux.HandleFunc("/apis/apps/v1", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment"}}})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/work/deployments/a-sync-a", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			postCalls++
+			http.Error(w, "unexpected mutation", http.StatusMethodNotAllowed)
+			return
+		}
+		writeActionSyncJSON(w, &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{
+			Namespace: "work", Name: "a-sync-a", UID: types.UID(cloneUID), Labels: map[string]string{"owner-ref": "a-sync-a"},
+		}})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	kubeconfig := `apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster:
+    server: ` + server.URL + `
+contexts:
+- name: context
+  context:
+    cluster: cluster
+    namespace: work
+current-context: context
+`
+	options := &handler.SyncOptions{WorkloadNamespace: "work", Workloads: []string{"deployments/a"}, TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync-a"}}
+	if err := options.InitClient(util.InitFactoryByBytes([]byte(kubeconfig), "work")); err != nil {
+		t.Fatal(err)
+	}
+	waitCalls := 0
+	runtime := &syncRuntime{options: options, waitReady: func(context.Context, string) error {
+		waitCalls++
+		if waitCalls == 1 {
+			return errors.New("readiness temporarily unavailable")
+		}
+		return nil
+	}}
+	svr := &Server{}
+	svr.setSyncRuntime("session-a", runtime)
+	payload := lifecyclestore.SyncPayload{SessionID: "session-a", Source: "deployments/a", WorkloadNamespace: "work"}
+	raw, _ := json.Marshal(payload)
+	ref := lifecycle.ObjectRef{Namespace: "work", Name: "a-sync-a", Path: "deployments/a-sync-a"}
+	record := &lifecycle.ResourceRecord{Key: lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: "session-a"}, ObjectRef: ref, DomainRef: lifecycle.DomainRef{Payload: raw}}
+
+	cloneUID = ""
+	observation, err := svr.ensureSyncClone(context.Background(), record)
+	if err == nil || !strings.Contains(err.Error(), "sync clone UID is empty") {
+		t.Fatalf("empty UID observation=%+v err=%v", observation, err)
+	}
+	if observation.ObjectRef != ref || waitCalls != 0 {
+		t.Fatalf("empty UID did not retain reference or avoid readiness wait: %+v calls=%d", observation, waitCalls)
+	}
+	cloneUID = "clone-uid"
+	observation, err = svr.ensureSyncClone(context.Background(), record)
+	if err == nil || !strings.Contains(err.Error(), "readiness temporarily unavailable") {
+		t.Fatalf("readiness observation=%+v err=%v", observation, err)
+	}
+	if observation.ObjectRef.UID != "clone-uid" || observation.ObjectRef.Path != ref.Path {
+		t.Fatalf("transient readiness failure lost observed reference: %+v", observation)
+	}
+	observation, err = svr.ensureSyncClone(context.Background(), record)
+	if err != nil {
+		t.Fatalf("ready adoption retry: %v", err)
+	}
+	if observation.Health != lifecycle.HealthHealthy || observation.ObjectRef.UID != "clone-uid" || !runtime.cloneReady {
+		t.Fatalf("adoption observation=%+v runtime=%+v", observation, runtime)
+	}
+	if postCalls != 0 || waitCalls != 2 {
+		t.Fatalf("adoption created/mutated clone or skipped retries: mutations=%d waits=%d", postCalls, waitCalls)
+	}
+}
+
+func (e *actionSyncEnv) eventCount(expected string) int {
+	count := 0
+	for _, event := range e.Events() {
+		if event == expected {
+			count++
+		}
+	}
+	return count
+}
+
+func TestSyncRPCResolvesSourceInRequestNamespace(t *testing.T) {
+	env := newActionSyncEnv(t)
+	env.control.WorkloadNamespace = "retained-namespace"
+	resolve := env.svr.resolveSyncSource
+	var resolvedNamespace string
+	env.svr.resolveSyncSource = func(ctx context.Context, control *handler.ConnectOptions, namespace, source string) (string, string, error) {
+		resolvedNamespace = namespace
+		return resolve(ctx, control, namespace, source)
+	}
+	if err := env.syncInNamespace("request-namespace", "deployments/a"); err != nil {
+		t.Fatal(err)
+	}
+	if resolvedNamespace != "request-namespace" {
+		t.Fatalf("resolved namespace=%q, want request namespace", resolvedNamespace)
+	}
+	options := env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")]
+	if options == nil || options.WorkloadNamespace != "request-namespace" {
+		t.Fatalf("sync options retained the wrong namespace: %+v", options)
+	}
+}
+
+func TestResolveSyncSourceUsesExplicitNamespaceFactory(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIVersions{Versions: []string{"v1"}})
+	})
+	mux.HandleFunc("/api/v1", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIResourceList{GroupVersion: "v1"})
+	})
+	mux.HandleFunc("/apis", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIGroupList{Groups: []metav1.APIGroup{{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}}}})
+	})
+	mux.HandleFunc("/apis/apps/v1", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment"}}})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/request-namespace/deployments/a", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{Namespace: "request-namespace", Name: "a", UID: "source-uid"}})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	kubeconfig := `apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster:
+    server: ` + server.URL + `
+contexts:
+- name: context
+  context:
+    cluster: cluster
+    namespace: retained-namespace
+current-context: context
+`
+	control := &handler.ConnectOptions{WorkloadNamespace: "retained-namespace"}
+	if err := control.InitClient(util.InitFactoryByBytes([]byte(kubeconfig), "retained-namespace")); err != nil {
+		t.Fatal(err)
+	}
+	canonical, uid, err := resolveSyncSource(context.Background(), control, "request-namespace", "deployments/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canonical != "deployments.apps/a" || uid != "source-uid" {
+		t.Fatalf("resolved source=%s uid=%s", canonical, uid)
+	}
+}
+
+func writeActionSyncJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(value)
 }
 
 func TestUnsyncRPCAcceptsOriginalSourceAlias(t *testing.T) {

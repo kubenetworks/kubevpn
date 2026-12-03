@@ -38,7 +38,7 @@ type Server struct {
 	resourcesMu       sync.Mutex
 	resources         *lifecycle.Manager
 	resourceStore     lifecycle.Store
-	resolveSyncSource func(context.Context, *handler.ConnectOptions, string) (string, string, error)
+	resolveSyncSource func(context.Context, *handler.ConnectOptions, string, string) (string, string, error)
 	syncRuntimeMu     sync.Mutex
 	syncRuntimes      map[string]*syncRuntime
 

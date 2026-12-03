@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
 
 	clusterworkload "github.com/wencaiwulue/kubevpn/v2/pkg/cluster/workload"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
@@ -33,6 +34,7 @@ type syncRuntime struct {
 	parent     *SessionLifecycle
 	image      string
 	cloneReady bool
+	waitReady  func(context.Context, string) error
 }
 
 func (svr *Server) lifecycleResources() (*lifecycle.Manager, error) {
@@ -51,10 +53,7 @@ func (svr *Server) lifecycleResources() (*lifecycle.Manager, error) {
 		DeleteRoute: svr.deleteSyncRoute,
 		DeleteClone: svr.deleteSyncClone,
 		StopWorkers: svr.stopSyncWorkers,
-		Observe: func(_ context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
-			// Runtime/Kubernetes recovery is deliberately left to the recovery task.
-			return lifecycle.Observation{ObjectRef: record.ObjectRef, Health: record.Health, Revision: record.Revision}, nil
-		},
+		Observe:     svr.observeSyncResource,
 	}
 	svr.resourceStore = store
 	svr.resources = lifecycle.NewManager(store, map[lifecycle.Kind]lifecycle.Adapter{
@@ -111,7 +110,7 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 	if resolve == nil {
 		resolve = resolveSyncSource
 	}
-	canonical, uid, err := resolve(parent.Ctx, control, workload)
+	canonical, uid, err := resolve(parent.Ctx, control, req.Namespace, workload)
 	if err != nil {
 		return fmt.Errorf("resolve sync source %s: %w", workload, err)
 	}
@@ -122,7 +121,13 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 	sessionID := lifecycle.StableID(connectionID, canonical)
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 	operationID := uuid.NewString()
-	existing := resources.Snapshot().Resources[sessionKey]
+	snapshot := resources.Snapshot()
+	existing := snapshot.Resources[sessionKey]
+	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
+	existingClone := snapshot.Resources[cloneKey]
+	if existingClone != nil && existingClone.Phase == lifecycle.PhaseRemoved {
+		existingClone = nil
+	}
 	if existing != nil && existing.Phase != lifecycle.PhaseRemoved {
 		var previous lifecyclestore.SyncPayload
 		if err = json.Unmarshal(existing.DomainRef.Payload, &previous); err != nil {
@@ -145,22 +150,32 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 		}
 	}
 
-	options := newSyncOptions(req, canonical)
-	sessionCtx, cancel := context.WithCancel(parent.Ctx)
-	sourceSession := &SessionLifecycle{Ctx: sessionCtx, Cancel: cancel}
-	options.SetContext(sourceSession.Ctx)
-	options.SetRouteController(controller)
-	options.AddRollbackFunc(func() error {
-		sourceSession.Teardown()
-		return nil
-	})
-	if err = options.InitClient(util.InitFactoryByBytes(kubeconfigBytes, req.Namespace)); err != nil {
-		sourceSession.Teardown()
-		return fmt.Errorf("init sync client for %s: %w", canonical, err)
+	runtime := svr.getSyncRuntime(sessionID)
+	if existing != nil && existing.Phase != lifecycle.PhaseRemoved && runtime != nil {
+		// A retry of the same pending session keeps its clone, workers and parent.
+		// Never replace them with an empty runtime that would generate another clone.
+		adoptSyncClone(runtime, canonical, existingClone)
+	} else {
+		options := newSyncOptions(req, canonical)
+		sessionCtx, cancel := context.WithCancel(parent.Ctx)
+		sourceSession := &SessionLifecycle{Ctx: sessionCtx, Cancel: cancel}
+		options.SetContext(sourceSession.Ctx)
+		options.SetRouteController(controller)
+		options.AddRollbackFunc(func() error {
+			sourceSession.Teardown()
+			return nil
+		})
+		if err = options.InitClient(util.InitFactoryByBytes(kubeconfigBytes, req.Namespace)); err != nil {
+			sourceSession.Teardown()
+			return fmt.Errorf("init sync client for %s: %w", canonical, err)
+		}
+		runtime = &syncRuntime{options: options, controller: controller, session: sourceSession, parent: parent, image: req.Image}
+		adoptSyncClone(runtime, canonical, existingClone)
+		svr.setSyncRuntime(sessionID, runtime)
+		created[sessionID] = struct{}{}
 	}
-	runtime := &syncRuntime{options: options, controller: controller, session: sourceSession, parent: parent, image: req.Image}
-	svr.setSyncRuntime(sessionID, runtime)
-	created[sessionID] = struct{}{}
+	options := runtime.options
+	options.SetRouteController(controller)
 
 	extraRoute := handler.ParseExtraRouteFromRPC(req.ExtraRoute)
 	payload := lifecyclestore.SyncPayload{
@@ -174,24 +189,32 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		svr.removeSyncRuntime(sessionID)
-		sourceSession.Teardown()
+		runtime.session.Teardown()
 		return fmt.Errorf("encode sync %s: %w", canonical, err)
 	}
 	domain := lifecycle.DomainRef{Type: "sync", Version: 1, Payload: raw}
 	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
 	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID}
 	managerKey := lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: control.GetManagerNamespace() + "/" + config.ConfigMapPodTrafficManager}
-	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
 	routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}
 	records := []lifecycle.ResourceRecord{
 		{Key: sessionKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseCreating, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: domain, OperationID: operationID},
 		{Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: &sessionKey, Phase: lifecycle.PhaseCreating, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: domain, OperationID: operationID},
 		{Key: routeKey, Scope: lifecycle.ScopeCluster, Owner: &sessionKey, Requires: []lifecycle.ResourceKey{dataPlaneKey, managerKey, cloneKey}, Phase: lifecycle.PhaseCreating, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: domain, OperationID: operationID},
 	}
+	if existing != nil {
+		records[0].ObjectRef = existing.ObjectRef
+	}
+	if existingClone != nil {
+		records[1].ObjectRef = existingClone.ObjectRef
+	}
+	if existingRoute := snapshot.Resources[routeKey]; existingRoute != nil && existingRoute.Phase != lifecycle.PhaseRemoved {
+		records[2].ObjectRef = existingRoute.ObjectRef
+	}
 	if err = resources.EnsureGraph(parent.Ctx, records); err != nil {
 		if resources.Snapshot().Resources[sessionKey] == nil {
 			svr.removeSyncRuntime(sessionID)
-			sourceSession.Teardown()
+			runtime.session.Teardown()
 		}
 		return fmt.Errorf("sync %s: %w", canonical, err)
 	}
@@ -199,7 +222,10 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 	if clone == nil || clone.ObjectRef.Path == "" {
 		return fmt.Errorf("sync clone for workload %s not found", canonical)
 	}
-	options.TargetWorkloadNames = map[string]string{canonical: clone.ObjectRef.Path}
+	if options.TargetWorkloadNames == nil {
+		options.TargetWorkloadNames = map[string]string{}
+	}
+	options.TargetWorkloadNames[canonical] = clone.ObjectRef.Path
 	if control.GetSyncSessions()[sessionID] == nil {
 		controller.SetSyncSession(sessionID, options)
 	}
@@ -215,8 +241,35 @@ func newSyncOptions(req *rpc.SyncRequest, canonical string) *handler.SyncOptions
 	}
 }
 
-func resolveSyncSource(ctx context.Context, control *handler.ConnectOptions, workload string) (string, string, error) {
-	_, controller, err := clusterworkload.GetTopOwnerObject(ctx, control.GetFactory(), control.GetWorkloadNamespace(), workload)
+func adoptSyncClone(runtime *syncRuntime, source string, clone *lifecycle.ResourceRecord) {
+	if runtime == nil || clone == nil || clone.ObjectRef.IsZero() {
+		return
+	}
+	target := clone.ObjectRef.Path
+	if target == "" && clone.ObjectRef.Name != "" {
+		kind := source
+		if slash := strings.Index(kind, "/"); slash >= 0 {
+			kind = kind[:slash]
+		}
+		target = kind + "/" + clone.ObjectRef.Name
+	}
+	if target == "" {
+		return
+	}
+	if runtime.options.TargetWorkloadNames == nil {
+		runtime.options.TargetWorkloadNames = map[string]string{}
+	}
+	runtime.options.TargetWorkloadNames[source] = target
+	runtime.cloneReady = runtime.cloneReady || clone.Phase == lifecycle.PhaseActive
+}
+
+func resolveSyncSource(ctx context.Context, control *handler.ConnectOptions, namespace, workload string) (string, string, error) {
+	kubeconfig, _, err := util.ConvertToKubeConfigBytes(control.GetFactory())
+	if err != nil {
+		return "", "", fmt.Errorf("serialize retained kubeconfig: %w", err)
+	}
+	factory := util.InitFactoryByBytes(kubeconfig, namespace)
+	_, controller, err := clusterworkload.GetTopOwnerObject(ctx, factory, namespace, workload)
 	if err != nil {
 		return "", "", err
 	}
@@ -329,31 +382,81 @@ func (svr *Server) ensureSyncClone(ctx context.Context, record *lifecycle.Resour
 	if runtime == nil {
 		return lifecycle.Observation{}, fmt.Errorf("sync runtime %s not found", payload.SessionID)
 	}
+	adoptSyncClone(runtime, payload.Source, record)
 	target := runtime.options.TargetWorkloadNames[payload.Source]
 	if target != "" {
-		observation := syncCloneReference(payload.WorkloadNamespace, target)
-		observation.Health = lifecycle.HealthHealthy
-		if runtime.cloneReady {
-			return observation, nil
-		}
-		return observation, errors.New("previous sync clone creation is incomplete")
+		return observeExistingSyncClone(ctx, runtime, record, payload.WorkloadNamespace, target)
 	}
 	err = runtime.options.DoSync(ctx, runtime.image)
 	target = runtime.options.TargetWorkloadNames[payload.Source]
 	if target == "" {
 		return lifecycle.Observation{}, err
 	}
-	observation := syncCloneReference(payload.WorkloadNamespace, target)
+	if err != nil {
+		observation := syncCloneReference(payload.WorkloadNamespace, target)
+		return observation, err
+	}
+	return observeExistingSyncClone(ctx, runtime, record, payload.WorkloadNamespace, target)
+}
+
+func (svr *Server) observeSyncResource(ctx context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
+	fallback := lifecycle.Observation{ObjectRef: record.ObjectRef, Health: record.Health, Revision: record.Revision}
+	if record.Key.Kind != lifecycle.KindSyncClone || record.ObjectRef.IsZero() {
+		return fallback, nil
+	}
+	payload, err := syncPayload(record)
+	if err != nil {
+		return fallback, err
+	}
+	runtime := svr.getSyncRuntime(payload.SessionID)
+	if runtime == nil {
+		return fallback, nil
+	}
+	adoptSyncClone(runtime, payload.Source, record)
+	target := runtime.options.TargetWorkloadNames[payload.Source]
+	if target == "" {
+		return fallback, nil
+	}
+	return observeExistingSyncClone(ctx, runtime, record, payload.WorkloadNamespace, target)
+}
+
+func observeExistingSyncClone(ctx context.Context, runtime *syncRuntime, record *lifecycle.ResourceRecord, namespace, target string) (lifecycle.Observation, error) {
+	observation := syncCloneReference(namespace, target)
+	if !record.ObjectRef.IsZero() {
+		observation.ObjectRef = record.ObjectRef
+	}
+	info, err := clusterworkload.GetUnstructuredObject(runtime.options.GetFactory(), namespace, target)
 	if err != nil {
 		return observation, err
 	}
-	info, err := clusterworkload.GetUnstructuredObject(runtime.options.GetFactory(), payload.WorkloadNamespace, target)
-	if err != nil {
-		return observation, err
+	object, ok := info.Object.(*unstructured.Unstructured)
+	if !ok {
+		return observation, fmt.Errorf("observe sync clone %s: unexpected object type %T", target, info.Object)
 	}
-	if object, ok := info.Object.(*unstructured.Unstructured); ok {
-		observation.ObjectRef.Name = info.Name
-		observation.ObjectRef.UID = string(object.GetUID())
+	uid := string(object.GetUID())
+	if uid == "" {
+		return observation, errors.New("sync clone UID is empty")
+	}
+	if expected := record.ObjectRef.UID; expected != "" && expected != uid {
+		return observation, fmt.Errorf("sync clone %s changed UID: %w", target, lifecycle.ErrResourceConflict)
+	}
+	observation.ObjectRef.Name = info.Name
+	observation.ObjectRef.UID = uid
+	if len(object.GetLabels()) == 0 {
+		return observation, errors.New("sync clone labels are empty")
+	}
+	waitReady := runtime.waitReady
+	if waitReady == nil {
+		waitReady = func(ctx context.Context, selector string) error {
+			clientset := runtime.options.GetClientset()
+			if clientset == nil {
+				return errors.New("sync clone kubernetes client is not initialized")
+			}
+			return clusterworkload.WaitPodReady(ctx, clientset.CoreV1(), namespace, selector, "")
+		}
+	}
+	if err = waitReady(ctx, fields.SelectorFromSet(object.GetLabels()).String()); err != nil {
+		return observation, err
 	}
 	observation.Health = lifecycle.HealthHealthy
 	runtime.cloneReady = true

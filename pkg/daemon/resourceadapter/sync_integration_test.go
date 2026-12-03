@@ -354,6 +354,82 @@ func TestSyncPartialFailureKeepsEarlierSession(t *testing.T) {
 	}
 }
 
+func TestSyncDeletionHooksAreMandatory(t *testing.T) {
+	tests := []struct {
+		name      string
+		disable   func(*SyncHooks)
+		wantError string
+	}{
+		{name: "delete route", disable: func(hooks *SyncHooks) { hooks.DeleteRoute = nil }, wantError: "sync route delete hook is required"},
+		{name: "delete clone", disable: func(hooks *SyncHooks) { hooks.DeleteClone = nil }, wantError: "sync clone delete hook is required"},
+		{name: "stop workers", disable: func(hooks *SyncHooks) { hooks.StopWorkers = nil }, wantError: "sync worker stop hook is required"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newSyncLifecycleTestEnv(t)
+			if err := env.sync("deployments/a"); err != nil {
+				t.Fatal(err)
+			}
+			hooks := env.hooks
+			tt.disable(&hooks)
+			env.manager = lifecycle.NewManager(env.store, map[lifecycle.Kind]lifecycle.Adapter{
+				lifecycle.KindSyncSession: SyncAdapter{Hooks: hooks},
+				lifecycle.KindSyncClone:   SyncCloneAdapter{Hooks: hooks},
+				lifecycle.KindSyncRoute:   SyncRouteAdapter{Hooks: hooks},
+			})
+			err := env.unsync("deployments/a")
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("missing deletion hook error=%v, want %q", err, tt.wantError)
+			}
+			if got := env.sessionCount(); got != 1 {
+				t.Fatalf("missing deletion hook discarded runtime metadata: %d", got)
+			}
+			key := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: lifecycle.StableID(syncTestConnectionID, "deployments/a")}
+			if got := env.manager.Snapshot().Resources[key].Phase; got != lifecycle.PhaseCleanupPending {
+				t.Fatalf("missing deletion hook phase=%s, want CleanupPending", got)
+			}
+		})
+	}
+}
+
+func TestSyncDeletionNotFoundConverges(t *testing.T) {
+	env := newSyncLifecycleTestEnv(t)
+	if err := env.sync("deployments/a"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := env.client.CoreV1().ConfigMaps(syncTestNamespace).Delete(ctx, config.ConfigMapPodTrafficManager, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.client.CoreV1().ConfigMaps(syncTestNamespace).Delete(ctx, "a-sync-a", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.unsync("deployments/a"); err != nil {
+		t.Fatalf("NotFound must be successful cleanup: %v", err)
+	}
+	if got := env.sessionCount(); got != 0 {
+		t.Fatalf("NotFound cleanup retained metadata: %d", got)
+	}
+	key := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: lifecycle.StableID(syncTestConnectionID, "deployments/a")}
+	if got := env.manager.Snapshot().Resources[key].Phase; got != lifecycle.PhaseRemoved {
+		t.Fatalf("NotFound cleanup phase=%s", got)
+	}
+}
+
+func TestSyncObserveFallsBackToRecordedState(t *testing.T) {
+	record := &lifecycle.ResourceRecord{
+		ObjectRef: lifecycle.ObjectRef{Namespace: "ns", Name: "clone", UID: "uid"},
+		Health:    lifecycle.HealthUnhealthy, Revision: 7,
+	}
+	observation, err := (SyncAdapter{}).Observe(context.Background(), record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observation.ObjectRef != record.ObjectRef || observation.Health != record.Health || observation.Revision != record.Revision {
+		t.Fatalf("observation=%+v, want recorded state", observation)
+	}
+}
+
 func assertEventOrder(t *testing.T, events []string, expected ...string) {
 	t.Helper()
 	position := 0

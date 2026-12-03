@@ -40,7 +40,7 @@ func (a SyncAdapter) Ensure(_ context.Context, record *lifecycle.ResourceRecord)
 
 func (a SyncAdapter) Delete(ctx context.Context, record *lifecycle.ResourceRecord) error {
 	if a.Hooks.StopWorkers == nil {
-		return nil
+		return errors.New("sync worker stop hook is required")
 	}
 	return a.Hooks.StopWorkers(ctx, record)
 }
@@ -56,12 +56,24 @@ func (a SyncCloneAdapter) Ensure(ctx context.Context, record *lifecycle.Resource
 	if a.Hooks.EnsureClone == nil {
 		return lifecycle.Observation{}, errors.New("sync clone ensure hook is required")
 	}
+	if !record.ObjectRef.IsZero() {
+		observation, err := observeSync(ctx, record, a.Hooks.Observe)
+		if observation.ObjectRef.IsZero() {
+			observation.ObjectRef = record.ObjectRef
+		}
+		if err != nil {
+			return observation, err
+		}
+		if observation.Health == lifecycle.HealthHealthy {
+			return observation, nil
+		}
+	}
 	return a.Hooks.EnsureClone(ctx, record)
 }
 
 func (a SyncCloneAdapter) Delete(ctx context.Context, record *lifecycle.ResourceRecord) error {
 	if a.Hooks.DeleteClone == nil {
-		return nil
+		return errors.New("sync clone delete hook is required")
 	}
 	return a.Hooks.DeleteClone(ctx, record)
 }
@@ -82,7 +94,7 @@ func (a SyncRouteAdapter) Ensure(ctx context.Context, record *lifecycle.Resource
 
 func (a SyncRouteAdapter) Delete(ctx context.Context, record *lifecycle.ResourceRecord) error {
 	if a.Hooks.DeleteRoute == nil {
-		return nil
+		return errors.New("sync route delete hook is required")
 	}
 	return a.Hooks.DeleteRoute(ctx, record)
 }
