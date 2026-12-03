@@ -18,7 +18,6 @@ import (
 	clusterworkload "github.com/wencaiwulue/kubevpn/v2/pkg/cluster/workload"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/resourceadapter"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
@@ -39,29 +38,30 @@ type syncRuntime struct {
 }
 
 func (svr *Server) lifecycleResources() (*lifecycle.Manager, error) {
+	if svr.IsSudo {
+		return nil, errors.New("root daemon does not have a user lifecycle store")
+	}
 	svr.resourcesMu.Lock()
 	defer svr.resourcesMu.Unlock()
 	if svr.resources != nil {
 		return svr.resources, nil
 	}
-	store, err := lifecyclestore.OpenWithMigration(config.GetLifecycleStorePath(), config.GetDBPath())
-	if err != nil {
-		return nil, err
-	}
-	hooks := resourceadapter.SyncHooks{
-		EnsureClone: svr.ensureSyncClone,
-		EnsureRoute: svr.ensureSyncRoute,
-		DeleteRoute: svr.deleteSyncRoute,
-		DeleteClone: svr.deleteSyncClone,
-		StopWorkers: svr.stopSyncWorkers,
-		Observe:     svr.observeSyncResource,
+	store := svr.resourceStore
+	if store == nil {
+		open := svr.openResourceStore
+		if open == nil {
+			open = func() (lifecycle.Store, error) {
+				return lifecyclestore.OpenWithMigration(config.GetLifecycleStorePath(), config.GetDBPath())
+			}
+		}
+		var err error
+		store, err = open()
+		if err != nil {
+			return nil, err
+		}
 	}
 	svr.resourceStore = store
-	svr.resources = lifecycle.NewManager(store, map[lifecycle.Kind]lifecycle.Adapter{
-		lifecycle.KindSyncSession: resourceadapter.SyncAdapter{Hooks: hooks},
-		lifecycle.KindSyncClone:   resourceadapter.SyncCloneAdapter{Hooks: hooks},
-		lifecycle.KindSyncRoute:   resourceadapter.SyncRouteAdapter{Hooks: hooks},
-	})
+	svr.resources = lifecycle.NewManager(store, svr.lifecycleAdapters())
 	return svr.resources, nil
 }
 

@@ -186,13 +186,14 @@ User Daemon: Connect RPC
   │     ├── resolveKubeconfigBytes (SSH jump host → in-memory bytes, no temp file)
   │     ├── InitClient (InitFactoryByBytes)
   │     ├── detectAndSetManagerNamespace
-  │     ├── forwardConnectToSudo(..., resolvedBytes)
-  │     │     ├── CreateOutboundPod (create traffic manager pod)
-  │     │     ├── UpgradeDeploy (upgrade traffic manager)
-  │     │     ├── Set req.KubeconfigBytes = resolvedBytes (no os.ReadFile round-trip)
-  │     │     ├── Set req.OwnerID, forward req to Root Daemon ──┐
-  │     │     ├── Wait for Root Daemon to complete               │
-  │     │     └── Store in svr.connections                       │
+  │     ├── lifecycle.Manager.Ensure(Connection) → ConnectionAdapter.Ensure
+  │     │     └── publishControlSession → forwardConnectToSudo(..., resolvedBytes)
+  │     │           ├── CreateOutboundPod (create traffic manager pod)
+  │     │           ├── UpgradeDeploy (upgrade traffic manager)
+  │     │           ├── Set req.KubeconfigBytes = resolvedBytes (no os.ReadFile round-trip)
+  │     │           ├── Set req.OwnerID, forward req to Root Daemon ──┐
+  │     │           ├── Wait for Root Daemon to complete               │
+  │     │           └── Publish registry + Connection/DataPlane graph refs │
   │                                                              ▼
   │                                    Root Daemon: Connect RPC
   │                                      ├── Idempotency guard: if a DataSession already
@@ -268,20 +269,33 @@ CLI: kubevpn disconnect
   │
   ▼
 User Daemon: Disconnect RPC
-  ├── Forward to Root Daemon ──────────────┐
-  │                                        ▼
-  │                            Root Daemon: Disconnect RPC
-  │                              └── cleanupDataPlane()
-  │                                    ├── rollback functions
-  │                                    ├── CancelDNS
-  │                                    └── cancel context → TUN/routes stop
-  │
-  └── cleanupControlPlane()
-        ├── Delete temporary Pod/Job (CNI pod, Helm job)
-        ├── LeaveAllProxyResources (clean up Envoy Rules, matched by OwnerID)
-        ├── rollback functions
-        └── Note: TUN IP is NOT explicitly released — DHCP lease expiry handles reclaim
+  ├── Resolve target ConnectionID(s), including Store CleanupPending retries
+  ├── lifecycle.Manager.Delete(Connection)
+  │     ├── ProxyAttachment / SyncRoute while DataPlane is still available
+  │     ├── SyncClone / SyncSession workers
+  │     ├── ManagedSOCKS / Route
+  │     ├── RootDataPlane.Delete ──────────┐
+  │     │                                  ▼
+  │     │                    Root Daemon: Disconnect RPC
+  │     │                      └── DataSession.Cleanup / cleanupDataPlane
+  │     │                            ├── rollback functions
+  │     │                            ├── CancelDNS
+  │     │                            └── cancel context → TUN/routes stop
+  │     └── ConnectionAdapter.Delete → ConnectOptions.Cleanup
+  │           ├── Delete temporary Pod/Job (CNI pod, Helm job)
+  │           ├── LeaveAllProxyResources (idempotent final convergence)
+  │           └── rollback functions
+  └── Only a fully Removed graph drops registry and sync-runtime references
 ```
+
+The shared TrafficManager is a `Requires` dependency, not an owned child, so ordinary
+disconnect never deletes it. A failed child remains `CleanupPending`; any failed dependent
+that still requires DataPlane blocks its root disconnect. Once SyncRoute is removed, an
+independent SyncClone failure does not prevent DataPlane removal. Connection and sync runtime
+metadata remain available for a later disconnect retry. Root cleanup errors are returned to
+the user adapter, and a failed root DataSession remains registered for that retry.
+
+Note: TUN IP is NOT explicitly released — DHCP lease expiry handles reclaim.
 
 ## 4. Rules for Modifying Session Types
 

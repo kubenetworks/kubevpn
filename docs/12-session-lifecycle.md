@@ -135,6 +135,13 @@ Cleanup dispatches by type identity — no flag or nil-check needed:
 - **`DataSession.Cleanup()`** is always the data-plane path (root daemon). It calls
   `cleanupDataPlane` directly.
 
+User-daemon disconnect does not call either Cleanup directly. `lifecycle.Manager.Delete(Connection)`
+orders child teardown before `RootDataPlane.Delete`; `ConnectionAdapter.Delete` invokes the real
+`ConnectOptions.Cleanup` only when all owned children have converged. The root RPC still invokes
+`DataSession.Cleanup` directly and never opens the user Store. Failed cleanup retains its runtime
+session and Store record for retry; successful graph deletion drops registry references without a
+second Cleanup call.
+
 Both delegate common mechanics (mutex gate, ConfigMapStore stop, 10 s timeout) to
 `SessionBase.cleanup`. Cleanup uses a `cleanupMu sync.Mutex` + `cleanedUp bool` (not `sync.Once`)
 so that failed cleanups can be retried on the next call. The rollback registry lives in the

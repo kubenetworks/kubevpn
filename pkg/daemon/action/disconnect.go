@@ -2,13 +2,16 @@ package action
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/cluster/manager"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/grpcutil"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/dns"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
@@ -38,85 +41,116 @@ func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
 		ctx = plog.WithField(ctx, LogFieldConnID, id)
 	}
 
-	// Order matters. Server-side leave-all removes proxy sidecars/rules by asking the
-	// traffic manager over the VPN (see LeaveAllProxyResources), so it must run while the
-	// data plane is still up — i.e. BEFORE the sudo daemon drops the TUN below. The sudo
-	// daemon is disconnected first (only the user daemon holds the ssh jump); the user
-	// daemon's own connection cleanup (cleanupConnection) runs last and re-attempts leave
-	// as a harmless idempotent no-op.
-	if !svr.IsSudo {
-		svr.leaveProxiesBeforeTeardown(ctx, req)
-
-		cli, err := svr.GetClient(true)
-		if err != nil {
-			return fmt.Errorf("sudo daemon not start: %w", err)
+	if svr.IsSudo {
+		// The root daemon owns DataSession directly. It must never open or write the
+		// user daemon's lifecycle Store. Failed sessions remain available for retry.
+		var cleanupErrs []error
+		switch {
+		case req.GetAll():
+			connects, _ := svr.registry.snapshot()
+			for _, connect := range connects.Sort() {
+				if cleanupErr := cleanupRootConnection(ctx, svr, connect); cleanupErr != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("disconnect %s: %w", connect.GetConnectionID(), cleanupErr))
+				}
+			}
+		case req.GetConnectionID() != "":
+			if cleanupErr := disconnect(ctx, svr, req.GetConnectionID()); cleanupErr != nil {
+				cleanupErrs = append(cleanupErrs, cleanupErr)
+			}
+		case req.KubeconfigBytes != nil && req.Namespace != nil:
+			connectionID, resolveErr := resolveConnectionIDByKubeconfig(resp.Context(), req.GetSshJump(), req.GetKubeconfigBytes(), req.GetNamespace())
+			if resolveErr != nil {
+				return resolveErr
+			}
+			if cleanupErr := disconnect(ctx, svr, connectionID); cleanupErr != nil {
+				cleanupErrs = append(cleanupErrs, cleanupErr)
+			}
 		}
-		connResp, err := cli.Disconnect(resp.Context())
-		if err != nil {
-			return err
-		}
-		err = connResp.Send(req)
-		if err != nil {
-			return err
-		}
-		err = grpcutil.CopyGRPCStream[rpc.DisconnectResponse](connResp, resp)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Emit the progress step only from the user daemon (the orchestrator). The
-	// sudo daemon's stream is copied verbatim above, so guarding on !IsSudo keeps
-	// the CLI from rendering the step twice. On an early error return the step is
-	// left unfinished, so the renderer marks it failed (✗).
-	if !svr.IsSudo {
-		plog.StepStart(ctx, "Disconnecting")
-	}
-
-	switch {
-	case req.GetAll():
-		connects := svr.registry.takeAll()
-		for _, connect := range connects.Sort() {
-			cleanupConnection(ctx, connect)
-		}
-	case req.GetConnectionID() != "":
-		removed := svr.registry.removeByID(req.GetConnectionID())
-		for _, connect := range removed.Sort() {
-			cleanupConnection(ctx, connect)
-		}
-	case req.KubeconfigBytes != nil && req.Namespace != nil:
-		err = disconnectByKubeconfig(
-			resp.Context(),
-			svr,
-			req.GetKubeconfigBytes(),
-			req.GetNamespace(),
-			req.GetSshJump(),
-		)
-		if err != nil {
-			return err
-		}
-	}
-
-	if !svr.IsSudo {
-		plog.StepDone(ctx, "Disconnected from the cluster")
-	}
-
-	remaining, _ := svr.registry.snapshot()
-	if len(remaining) == 0 {
-		if svr.IsSudo {
+		remaining, _ := svr.registry.snapshot()
+		if len(remaining) == 0 {
 			_ = dns.CleanupHosts()
 		}
+		return errors.Join(cleanupErrs...)
 	}
-	return nil
-}
 
-func disconnectByKubeconfig(ctx context.Context, svr *Server, kubeconfigBytes string, ns string, jump *rpc.SshJump) error {
-	connectionID, err := resolveConnectionIDByKubeconfig(ctx, jump, kubeconfigBytes, ns)
+	resources, err := svr.lifecycleResources()
 	if err != nil {
 		return err
 	}
-	disconnect(ctx, svr, connectionID)
+	targets, err := svr.disconnectTargets(resp.Context(), req)
+	if err != nil {
+		return err
+	}
+
+	// Emit progress only from the user daemon. RootDataPlane.Delete is the sole
+	// root teardown path; its RPC output is consumed by the adapter rather than
+	// forwarding a second orchestration stream here.
+	plog.StepStart(ctx, "Disconnecting")
+	var errs []error
+	for _, id := range targets {
+		key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: id}
+		if err = resources.Delete(ctx, key); err != nil {
+			errs = append(errs, fmt.Errorf("disconnect %s: %w", id, err))
+			continue
+		}
+		svr.finishConnectionGraphRemoval(id)
+	}
+	if err = errors.Join(errs...); err != nil {
+		return err
+	}
+
+	plog.StepDone(ctx, "Disconnected from the cluster")
 	return nil
+}
+
+// disconnectTargets resolves all request modes to stable connection IDs. Store
+// entries are included so CleanupPending graphs remain retryable even when their
+// runtime registry entry is unavailable.
+func (svr *Server) disconnectTargets(ctx context.Context, req *rpc.DisconnectRequest) ([]string, error) {
+	if !req.GetAll() {
+		if id := req.GetConnectionID(); id != "" {
+			return []string{id}, nil
+		}
+		if req.KubeconfigBytes != nil && req.Namespace != nil {
+			id, err := resolveConnectionIDByKubeconfig(ctx, req.GetSshJump(), req.GetKubeconfigBytes(), req.GetNamespace())
+			if err != nil {
+				return nil, err
+			}
+			return []string{id}, nil
+		}
+		return nil, nil
+	}
+
+	ids := map[string]struct{}{}
+	connections, _ := svr.registry.snapshot()
+	for _, connection := range connections {
+		ids[connection.GetConnectionID()] = struct{}{}
+	}
+	if svr.resources != nil {
+		for key, record := range svr.resources.Snapshot().Resources {
+			if key.Kind == lifecycle.KindConnection && record.Phase != lifecycle.PhaseRemoved {
+				ids[key.ID] = struct{}{}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(ids)), nil
+}
+
+// finishConnectionGraphRemoval drops runtime references only after the complete
+// graph is Removed. In particular, it never calls Cleanup a second time.
+func (svr *Server) finishConnectionGraphRemoval(connectionID string) {
+	connection, _ := svr.registry.find(connectionID)
+	if controller, ok := connection.(handler.ProxyController); ok {
+		snapshot := svr.resources.Snapshot()
+		for sessionID := range controller.GetSyncSessions() {
+			record := snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}]
+			if record == nil || record.Phase == lifecycle.PhaseRemoved {
+				controller.RemoveSyncSession(sessionID)
+				svr.removeSyncRuntime(sessionID)
+			}
+		}
+	}
+	svr.registry.removeByID(connectionID)
 }
 
 // resolveConnectionIDByKubeconfig derives the stored connection ID for a kubeconfig +
@@ -143,48 +177,28 @@ func resolveConnectionIDByKubeconfig(ctx context.Context, jump *rpc.SshJump, kub
 	return util.GetConnectionID(ctx, connect.GetClientset().CoreV1().Namespaces(), managerNamespace)
 }
 
-// leaveProxiesBeforeTeardown resolves the connections targeted by a Disconnect request
-// and asks the traffic manager to remove their proxy sidecars/rules while the VPN data
-// plane is still up. Server-side leave reaches the manager over the VPN, so it MUST run
-// before the sudo daemon drops the TUN. User daemon only (DataSession's leave is a no-op);
-// best-effort — errors are logged and teardown proceeds (the manager's lease reaper
-// reclaims any rule left behind).
-func (svr *Server) leaveProxiesBeforeTeardown(ctx context.Context, req *rpc.DisconnectRequest) {
-	var targets handler.Connects
-	switch {
-	case req.GetAll():
-		targets, _ = svr.registry.snapshot()
-	case req.GetConnectionID() != "":
-		if c, i := svr.registry.find(req.GetConnectionID()); i != -1 {
-			targets = targets.Append(c)
+// disconnect is the root daemon's direct DataSession cleanup path. User-daemon
+// teardown goes through Manager.Delete and RootDataPlane.Delete instead.
+func disconnect(ctx context.Context, svr *Server, connectionID string) error {
+	connections, _ := svr.registry.snapshot()
+	var errs []error
+	for _, conn := range connections.Sort() {
+		if conn.GetConnectionID() != connectionID {
+			continue
 		}
-	case req.KubeconfigBytes != nil && req.Namespace != nil:
-		id, err := resolveConnectionIDByKubeconfig(ctx, req.GetSshJump(), req.GetKubeconfigBytes(), req.GetNamespace())
-		if err != nil {
-			plog.G(ctx).Warnf("Resolve connection before leaving proxies failed: %v", err)
-			return
-		}
-		if c, i := svr.registry.find(id); i != -1 {
-			targets = targets.Append(c)
+		plog.G(ctx).Debugf("Disconnecting connection %q", connectionID)
+		if err := cleanupRootConnection(ctx, svr, conn); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	for _, conn := range targets {
-		// LeaveAllProxyResources is control-plane-only (ProxyController). In the
-		// root daemon connections are *DataSession (not ProxyController), so the
-		// assertion fails and we skip — correct, the root daemon holds no proxy
-		// resources. Mirrors the old data-plane no-op stub.
-		if pc, ok := conn.(handler.ProxyController); ok {
-			if err := pc.LeaveAllProxyResources(ctx); err != nil {
-				plog.G(ctx).Warnf("Leave proxy resources before VPN teardown failed (lease reaper will reclaim): %v", err)
-			}
-		}
-	}
+	return errors.Join(errs...)
 }
 
-func disconnect(ctx context.Context, svr *Server, connectionID string) {
-	removed := svr.registry.removeByID(connectionID)
-	for _, conn := range removed {
-		plog.G(ctx).Debugf("Disconnecting connection %q", connectionID)
-		cleanupConnection(ctx, conn)
+func cleanupRootConnection(ctx context.Context, svr *Server, connection handler.Connection) error {
+	if err := cleanupConnection(ctx, connection); err != nil {
+		return err
 	}
+	svr.registry.removeInstance(connection)
+	svr.registry.resetCurrent(connection.GetConnectionID())
+	return nil
 }
