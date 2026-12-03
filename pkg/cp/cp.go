@@ -424,7 +424,7 @@ func (o *CopyOptions) execute(ctx context.Context, options *exec.ExecOptions) er
 	}
 
 	options.Config = o.ClientConfig
-	options.PodClient = o.Clientset.CoreV1()
+	options.PodClient = util.WithPodGetContext(ctx, o.Clientset.CoreV1())
 	if options.Executor == nil {
 		if o.executor != nil {
 			options.Executor = o.executor

@@ -92,7 +92,7 @@ func shellOnce(ctx context.Context, clientset kubernetes.Interface, config *rest
 		},
 		Command:   cmd,
 		Executor:  &DefaultRemoteExecutor{Ctx: ctx},
-		PodClient: clientset.CoreV1(),
+		PodClient: WithPodGetContext(ctx, clientset.CoreV1()),
 		Config:    config,
 	}
 	if err := options.Run(); err != nil {
