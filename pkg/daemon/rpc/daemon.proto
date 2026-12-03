@@ -245,6 +245,10 @@ message Status {
   string SocksListenAddr = 13;
   // Whether the managed SOCKS5 proxy runs in host-direct egress mode (socks5h) vs cluster port-forward mode.
   bool SocksEgress = 14;
+  string LifecyclePhase = 15;
+  string Health = 16;
+  string LastError = 17;
+  map<string,string> ResourceRefs = 18;
 }
 
 message Proxy {

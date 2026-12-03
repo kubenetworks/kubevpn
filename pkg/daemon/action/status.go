@@ -13,6 +13,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/controlplane"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 	netutil "github.com/wencaiwulue/kubevpn/v2/pkg/util/netutil"
@@ -41,7 +42,7 @@ func (svr *Server) Status(ctx context.Context, req *rpc.StatusRequest) (*rpc.Sta
 			wg.Add(1)
 			go func(options handler.Connection) {
 				defer wg.Done()
-				result := buildConnectionStatus(options, ips)
+				result := svr.buildConnectionStatus(ctx, options, ips)
 				var err error
 				result.ProxyList, result.SyncList, err = buildProxyAndSyncStatus(ctx, options)
 				if err != nil {
@@ -66,12 +67,12 @@ func (svr *Server) Status(ctx context.Context, req *rpc.StatusRequest) (*rpc.Sta
 	for i, options := range snapshot {
 		go func(i int, options handler.Connection) {
 			defer wg.Done()
-			result := buildConnectionStatus(options, ips)
+			result := svr.buildConnectionStatus(ctx, options, ips)
 			var err error
 			result.ProxyList, result.SyncList, err = buildProxyAndSyncStatus(ctx, options)
 			if err != nil {
 				plog.G(ctx).Errorf("Error generating status: %v", err)
-				if result.Status != StatusFailed {
+				if result.Status != StatusFailed && (result.LifecyclePhase == "" || result.LifecyclePhase == string(lifecycle.PhaseActive)) {
 					result.Status = StatusUnhealthy
 				}
 			}
@@ -163,7 +164,42 @@ func resolveStatus(connect handler.Connection, ips map[string]tunIP, tunUp bool)
 	return deriveConnectionStatus(tunUp, time.Time{})
 }
 
-func buildConnectionStatus(connect handler.Connection, ips map[string]tunIP) *rpc.Status {
+// buildConnectionStatus merges a fresh, non-persisted observation into the
+// stored connection record used to render this response.
+func (svr *Server) buildConnectionStatus(ctx context.Context, connect handler.Connection, ips map[string]tunIP) *rpc.Status {
+	var record *lifecycle.ResourceRecord
+	if svr.resourceStore != nil {
+		key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connect.GetConnectionID()}
+		record = svr.resourceStore.Snapshot().Resources[key]
+		if record != nil && svr.resources != nil {
+			observation, err := svr.resources.Observe(ctx, key)
+			if err != nil {
+				plog.G(ctx).Debugf("Observe connection %s for status: %v", key.ID, err)
+			} else {
+				if observation.Health != "" {
+					record.Health = observation.Health
+				}
+				if !observation.ObjectRef.IsZero() {
+					record.ObjectRef = observation.ObjectRef
+				}
+				if observation.Revision != 0 {
+					record.Revision = observation.Revision
+				}
+				result := buildConnectionStatus(connect, ips, record)
+				for name, value := range observation.Attributes {
+					if result.ResourceRefs == nil {
+						result.ResourceRefs = map[string]string{}
+					}
+					result.ResourceRefs[name] = value
+				}
+				return result
+			}
+		}
+	}
+	return buildConnectionStatus(connect, ips, record)
+}
+
+func buildConnectionStatus(connect handler.Connection, ips map[string]tunIP, record *lifecycle.ResourceRecord) *rpc.Status {
 	v4, v6 := resolveTunIP(connect, ips)
 	tunName := ""
 	var tunIPs []net.IP
@@ -193,7 +229,57 @@ func buildConnectionStatus(connect handler.Connection, ips map[string]tunIP) *rp
 		info.SocksListenAddr = pc.GetSocksListenAddr()
 		info.SocksEgress = pc.GetSocksEgress()
 	}
+	applyConnectionResourceStatus(&info, record)
 	return &info
+}
+
+func applyConnectionResourceStatus(info *rpc.Status, record *lifecycle.ResourceRecord) {
+	if info == nil || record == nil {
+		return
+	}
+	info.LifecyclePhase = string(record.Phase)
+	info.Health = string(record.Health)
+	info.LastError = record.LastError
+	info.ResourceRefs = resourceReferenceFields(record)
+	switch record.Phase {
+	case lifecycle.PhaseCreating:
+		info.Status = "creating"
+	case lifecycle.PhaseDeleting:
+		info.Status = "deleting"
+	case lifecycle.PhaseCleanupPending:
+		info.Status = "cleanup-pending"
+	case lifecycle.PhaseRemoved:
+		info.Status = StatusFailed
+	}
+}
+
+func resourceReferenceFields(record *lifecycle.ResourceRecord) map[string]string {
+	if record == nil {
+		return nil
+	}
+	refs := make(map[string]string)
+	if record.Key.Kind != "" {
+		refs["Kind"] = string(record.Key.Kind)
+	}
+	if record.Key.ID != "" {
+		refs["ID"] = record.Key.ID
+	}
+	if record.ObjectRef.Namespace != "" {
+		refs["Namespace"] = record.ObjectRef.Namespace
+	}
+	if record.ObjectRef.Name != "" {
+		refs["Name"] = record.ObjectRef.Name
+	}
+	if record.ObjectRef.UID != "" {
+		refs["UID"] = record.ObjectRef.UID
+	}
+	if record.ObjectRef.Path != "" {
+		refs["Path"] = record.ObjectRef.Path
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	return refs
 }
 
 func buildProxyAndSyncStatus(ctx context.Context, connect handler.Connection) ([]*rpc.Proxy, []*rpc.Sync, error) {

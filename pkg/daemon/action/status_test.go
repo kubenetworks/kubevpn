@@ -137,7 +137,7 @@ current-context: test-context
 
 	conn := handler.NewConnectOptionsForTest(factory, tmpKubeconfig, "default")
 
-	status := buildConnectionStatus(conn, nil)
+	status := buildConnectionStatus(conn, nil, nil)
 	if status == nil {
 		t.Fatal("buildConnectionStatus returned nil")
 	}
@@ -192,7 +192,7 @@ current-context: prod-context
 
 	conn := handler.NewConnectOptionsForTest(factory, tmpKubeconfig, "kube-system")
 
-	status := buildConnectionStatus(conn, nil)
+	status := buildConnectionStatus(conn, nil, nil)
 	if status.Cluster != "prod-cluster" {
 		t.Errorf("expected cluster 'prod-cluster', got %q", status.Cluster)
 	}

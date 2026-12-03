@@ -3,7 +3,6 @@ package cmds
 import (
 	"bytes"
 	"fmt"
-	"os"
 
 	"github.com/spf13/cobra"
 	"k8s.io/cli-runtime/pkg/printers"
@@ -38,17 +37,8 @@ func cmdConnectionList(f cmdutil.Factory) *cobra.Command {
 		# list connections by alias conn
 		kubevpn conn ls
 		`)),
-		PreRunE: func(cmd *cobra.Command, args []string) (err error) {
-			// startup daemon process and sudo process
-			return daemon.StartupDaemon(cmd.Context())
-		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			req := &rpc.ConnectionListRequest{}
-			cli, err := daemon.GetClient(false)
-			if err != nil {
-				return err
-			}
-			resp, err := cli.ConnectionList(cmd.Context(), req)
+			resp, err := queryReadOnlyConnectionList(cmd)
 			if err != nil {
 				return err
 			}
@@ -56,11 +46,27 @@ func cmdConnectionList(f cmdutil.Factory) *cobra.Command {
 			w := printers.GetNewTabWriter(sb)
 			genConnectMsg(w, resp.CurrentConnectionID, resp.List)
 			_ = w.Flush()
-			_, _ = fmt.Fprint(os.Stdout, sb.String())
+			_, _ = fmt.Fprint(cmd.OutOrStdout(), sb.String())
 			return nil
 		},
 	}
 	return cmd
+}
+
+func queryReadOnlyConnectionList(cmd *cobra.Command) (*rpc.ConnectionListResponse, error) {
+	cli, err := readOnlyDaemonClient(false)
+	if err == nil {
+		resp, rpcErr := cli.ConnectionList(cmd.Context(), &rpc.ConnectionListRequest{})
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	}
+	offline, err := readOnlyStatusResponse(nil)
+	if err != nil {
+		return nil, err
+	}
+	return &rpc.ConnectionListResponse{List: offline.List, CurrentConnectionID: offline.CurrentConnectionID}, nil
 }
 
 func cmdConnectionUse(f cmdutil.Factory) *cobra.Command {

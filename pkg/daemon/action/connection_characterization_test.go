@@ -895,7 +895,7 @@ current-context: c1-test-context
 	// Call buildConnectionStatus directly with ips=nil (sudo daemon mode — no map lookup).
 	// GetLocalTunIP returns ("", "") for a no-network conn, so tunName will be "".
 	// resolveStatus with ips=nil calls GetLastHeartbeat on conn → returns zero → StatusUnhealthy.
-	status := buildConnectionStatus(conn, nil)
+	status := buildConnectionStatus(conn, nil, nil)
 
 	if status.Namespace != wantNS {
 		t.Errorf("Status.Namespace: expected %q, got %q", wantNS, status.Namespace)

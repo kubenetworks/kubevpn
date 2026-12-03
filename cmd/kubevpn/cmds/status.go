@@ -3,6 +3,7 @@ package cmds
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,9 +21,10 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
-	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	pkgssh "github.com/wencaiwulue/kubevpn/v2/pkg/ssh"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
@@ -66,10 +68,6 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 		# wide output adds the managed SOCKS5 proxy column (address + egress/cluster mode)
 		kubevpn status -o wide
 		`)),
-		PreRunE: func(cmd *cobra.Command, args []string) (err error) {
-			cmd.SetContext(plog.WithLogger(cmd.Context(), plog.NewClientLogger()))
-			return daemon.StartupDaemon(cmd.Context())
-		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var connectionIDs []string
 			if aliasName != "" {
@@ -86,11 +84,7 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 				}
 			}
 
-			cli, err := daemon.GetClient(false)
-			if err != nil {
-				return err
-			}
-			resp, err := cli.Status(cmd.Context(), &rpc.StatusRequest{ConnectionIDs: connectionIDs})
+			resp, err := queryReadOnlyStatus(cmd, connectionIDs)
 			if err != nil {
 				return err
 			}
@@ -98,7 +92,7 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, _ = fmt.Fprint(os.Stdout, output)
+			_, _ = fmt.Fprint(cmd.OutOrStdout(), output)
 			return nil
 		},
 	}
@@ -107,6 +101,112 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 	cmd.Flags().StringVarP(&remoteAddr, "remote", "r", "", "Remote config file, eg: https://raw.githubusercontent.com/kubenetworks/kubevpn/master/pkg/config/config.yaml")
 	cmd.Flags().StringVarP(&format, "output", "o", FormatTable, fmt.Sprintf("Output format. One of: (%s, %s, %s, %s)", FormatJson, FormatYaml, FormatTable, FormatTableWide))
 	return cmd
+}
+
+var readOnlyDaemonClient = daemon.GetClient
+
+var readOnlySnapshot = func() (lifecycle.State, error) {
+	provider := lifecyclestore.ReadOnlySnapshotProvider{
+		PrimaryPath: config.GetLifecycleStorePath(),
+		LegacyPath:  config.GetDBPath(),
+	}
+	return provider.Snapshot()
+}
+
+func queryReadOnlyStatus(cmd *cobra.Command, connectionIDs []string) (*rpc.StatusResponse, error) {
+	cli, err := readOnlyDaemonClient(false)
+	if err == nil {
+		resp, rpcErr := cli.Status(cmd.Context(), &rpc.StatusRequest{ConnectionIDs: connectionIDs})
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	}
+	return readOnlyStatusResponse(connectionIDs)
+}
+
+func readOnlyStatusResponse(connectionIDs []string) (*rpc.StatusResponse, error) {
+	state, err := readOnlySnapshot()
+	if errors.Is(err, os.ErrNotExist) {
+		return &rpc.StatusResponse{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	selected := make(map[string]struct{}, len(connectionIDs))
+	for _, id := range connectionIDs {
+		selected[id] = struct{}{}
+	}
+	response := &rpc.StatusResponse{CurrentConnectionID: state.CurrentConnectionID}
+	for _, key := range state.SortedKeys() {
+		if key.Kind != lifecycle.KindConnection {
+			continue
+		}
+		if len(selected) != 0 {
+			if _, ok := selected[key.ID]; !ok {
+				continue
+			}
+		}
+		record := state.Resources[key]
+		if record == nil {
+			continue
+		}
+		status, err := offlineConnectionStatus(record)
+		if err != nil {
+			return nil, err
+		}
+		response.List = append(response.List, status)
+	}
+	return response, nil
+}
+
+func offlineConnectionStatus(record *lifecycle.ResourceRecord) (*rpc.Status, error) {
+	var payload lifecyclestore.ConnectionPayload
+	if len(record.DomainRef.Payload) != 0 {
+		if err := json.Unmarshal(record.DomainRef.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("decode connection %s: %w", record.Key.String(), err)
+		}
+	}
+	connectionID := payload.ConnectionID
+	if connectionID == "" {
+		connectionID = record.Key.ID
+	}
+	return &rpc.Status{
+		ConnectionID:   connectionID,
+		Kubeconfig:     payload.OriginKubeconfigPath,
+		Namespace:      payload.WorkloadNamespace,
+		Status:         "daemon-not-running",
+		LifecyclePhase: string(record.Phase),
+		Health:         string(lifecycle.HealthUnknown),
+		LastError:      record.LastError,
+		ResourceRefs:   offlineResourceRefs(record),
+	}, nil
+}
+
+func offlineResourceRefs(record *lifecycle.ResourceRecord) map[string]string {
+	refs := make(map[string]string)
+	if record.Key.Kind != "" {
+		refs["Kind"] = string(record.Key.Kind)
+	}
+	if record.Key.ID != "" {
+		refs["ID"] = record.Key.ID
+	}
+	if record.ObjectRef.Namespace != "" {
+		refs["Namespace"] = record.ObjectRef.Namespace
+	}
+	if record.ObjectRef.Name != "" {
+		refs["Name"] = record.ObjectRef.Name
+	}
+	if record.ObjectRef.UID != "" {
+		refs["UID"] = record.ObjectRef.UID
+	}
+	if record.ObjectRef.Path != "" {
+		refs["Path"] = record.ObjectRef.Path
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	return refs
 }
 
 func genOutput(status *rpc.StatusResponse, format string) (string, error) {

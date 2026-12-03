@@ -1,0 +1,283 @@
+package cmds
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
+)
+
+func TestStatusCommandHasNoDaemonStartupPreRun(t *testing.T) {
+	if cmd := CmdStatus(nil); cmd.PreRunE != nil {
+		t.Fatal("status still starts daemons in PreRunE")
+	}
+	if cmd := cmdConnectionList(nil); cmd.PreRunE != nil {
+		t.Fatal("connection list still starts daemons in PreRunE")
+	}
+}
+
+func useOfflineReadOnlyQuery(t *testing.T, primaryPath, legacyPath string) {
+	t.Helper()
+	oldClient, oldSnapshot := readOnlyDaemonClient, readOnlySnapshot
+	provider := lifecyclestore.ReadOnlySnapshotProvider{PrimaryPath: primaryPath, LegacyPath: legacyPath}
+	readOnlyDaemonClient = func(bool) (rpc.DaemonClient, error) {
+		return nil, config.ErrDaemonNotRunning
+	}
+	readOnlySnapshot = provider.Snapshot
+	t.Cleanup(func() {
+		readOnlyDaemonClient, readOnlySnapshot = oldClient, oldSnapshot
+	})
+}
+
+func runReadOnlyStatus(t *testing.T, format string) (string, error) {
+	t.Helper()
+	cmd := CmdStatus(nil)
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	if err := cmd.Flags().Set("output", format); err != nil {
+		t.Fatal(err)
+	}
+	err := cmd.RunE(cmd, nil)
+	return output.String(), err
+}
+
+func runReadOnlyConnectionList(t *testing.T) (string, error) {
+	t.Helper()
+	cmd := cmdConnectionList(nil)
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	err := cmd.RunE(cmd, nil)
+	return output.String(), err
+}
+
+func TestOfflineStatusReadsLegacyWithoutMigration(t *testing.T) {
+	dir := t.TempDir()
+	primaryPath := filepath.Join(dir, "resources.yaml")
+	legacyPath := filepath.Join(dir, "db")
+	requestRaw, err := proto.Marshal(&rpc.ConnectRequest{
+		ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Namespace: "workloads",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyBytes, err := json.Marshal(map[string]any{
+		"SchemaVersion": 1,
+		"SecondaryConnect": []any{map[string]any{
+			"RequestRaw": requestRaw, "ConnectionID": "conn-a", "ManagerNamespace": "kubevpn",
+			"WorkloadNamespace": "workloads", "OriginKubeconfigPath": "/tmp/cluster-a-config",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(legacyPath, legacyBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	useOfflineReadOnlyQuery(t, primaryPath, legacyPath)
+
+	output, err := runReadOnlyStatus(t, FormatJson)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response rpc.StatusResponse
+	if err = json.Unmarshal([]byte(output), &response); err != nil {
+		t.Fatalf("decode status output %q: %v", output, err)
+	}
+	if response.CurrentConnectionID != "conn-a" || len(response.List) != 1 {
+		t.Fatalf("offline response=%+v", &response)
+	}
+	status := response.List[0]
+	if status.ConnectionID != "conn-a" || status.Namespace != "workloads" || status.Kubeconfig != "/tmp/cluster-a-config" {
+		t.Fatalf("offline identity=%+v", status)
+	}
+	if status.Status != "daemon-not-running" || status.Health != string(lifecycle.HealthUnknown) {
+		t.Fatalf("offline health=%+v", status)
+	}
+	if status.LifecyclePhase != string(lifecycle.PhaseActive) {
+		t.Fatalf("offline LifecyclePhase=%q, want Active", status.LifecyclePhase)
+	}
+
+	listOutput, err := runReadOnlyConnectionList(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(listOutput, "conn-a") || !strings.Contains(listOutput, "daemon-not-running") {
+		t.Fatalf("offline connection list=%q", listOutput)
+	}
+
+	after, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, legacyBytes) {
+		t.Fatal("read-only queries changed legacy bytes")
+	}
+	for _, path := range []string{primaryPath, legacyPath + ".v1.backup"} {
+		if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read-only queries created %s", path)
+		}
+	}
+}
+
+func TestOfflineStatusReadsV2WithoutWrites(t *testing.T) {
+	dir := t.TempDir()
+	primaryPath := filepath.Join(dir, "resources.yaml")
+	legacyPath := filepath.Join(dir, "db")
+	store, err := lifecyclestore.Open(primaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(lifecyclestore.ConnectionPayload{
+		ConnectionID: "conn-v2", WorkloadNamespace: "v2-workloads", OriginKubeconfigPath: "/tmp/v2-config",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: "conn-v2"}
+	if err = store.Update(func(state *lifecycle.State) error {
+		state.CurrentConnectionID = key.ID
+		state.Resources[key] = &lifecycle.ResourceRecord{
+			Key: key, Scope: lifecycle.ScopeDaemon, Phase: lifecycle.PhaseDeleting,
+			Health: lifecycle.HealthUnhealthy, LastError: "stored error",
+			DomainRef: lifecycle.DomainRef{Type: "connection", Version: 1, Payload: payload},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(primaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	useOfflineReadOnlyQuery(t, primaryPath, legacyPath)
+
+	output, err := runReadOnlyStatus(t, FormatJson)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response rpc.StatusResponse
+	if err = json.Unmarshal([]byte(output), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.List) != 1 {
+		t.Fatalf("v2 status response=%+v", &response)
+	}
+	status := response.List[0]
+	if status.ConnectionID != "conn-v2" || status.Status != "daemon-not-running" || status.Health != string(lifecycle.HealthUnknown) ||
+		status.LifecyclePhase != string(lifecycle.PhaseDeleting) || status.LastError != "stored error" || status.ResourceRefs["ID"] != "conn-v2" {
+		t.Fatalf("v2 offline status=%+v", status)
+	}
+	after, err := os.ReadFile(primaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatal("read-only v2 query changed Store bytes")
+	}
+	if _, err = os.Stat(legacyPath + ".v1.backup"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("read-only v2 query created a legacy backup")
+	}
+}
+
+func TestOfflineReadOnlyCommandsMissingStoreSucceed(t *testing.T) {
+	dir := t.TempDir()
+	primaryPath := filepath.Join(dir, "resources.yaml")
+	legacyPath := filepath.Join(dir, "db")
+	useOfflineReadOnlyQuery(t, primaryPath, legacyPath)
+
+	output, err := runReadOnlyStatus(t, FormatJson)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output != "" {
+		t.Fatalf("missing-store status output=%q, want empty", output)
+	}
+	listOutput, err := runReadOnlyConnectionList(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(listOutput, "CONNECTION ID") {
+		t.Fatalf("missing-store list output=%q", listOutput)
+	}
+	for _, path := range []string{primaryPath, legacyPath, legacyPath + ".v1.backup"} {
+		if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("missing-store query created %s", path)
+		}
+	}
+}
+
+type readOnlyRPCClient struct {
+	rpc.DaemonClient
+	statusResponse *rpc.StatusResponse
+	listResponse   *rpc.ConnectionListResponse
+	statusCalls    int
+	listCalls      int
+}
+
+func (c *readOnlyRPCClient) Status(context.Context, *rpc.StatusRequest, ...grpc.CallOption) (*rpc.StatusResponse, error) {
+	c.statusCalls++
+	return c.statusResponse, nil
+}
+
+func (c *readOnlyRPCClient) ConnectionList(context.Context, *rpc.ConnectionListRequest, ...grpc.CallOption) (*rpc.ConnectionListResponse, error) {
+	c.listCalls++
+	return c.listResponse, nil
+}
+
+func TestReadOnlyCommandsPreferRunningDaemon(t *testing.T) {
+	status := &rpc.Status{
+		ConnectionID: "conn-live", Namespace: "workloads", Status: "connected",
+		LifecyclePhase: string(lifecycle.PhaseActive), Health: string(lifecycle.HealthHealthy),
+		LastError: "previous error", ResourceRefs: map[string]string{"DataPlaneRef": "conn-live"},
+	}
+	client := &readOnlyRPCClient{
+		statusResponse: &rpc.StatusResponse{CurrentConnectionID: "conn-live", List: []*rpc.Status{status}},
+		listResponse:   &rpc.ConnectionListResponse{CurrentConnectionID: "conn-live", List: []*rpc.Status{status}},
+	}
+	oldClient, oldSnapshot := readOnlyDaemonClient, readOnlySnapshot
+	readOnlyDaemonClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+	readOnlySnapshot = func() (lifecycle.State, error) {
+		t.Fatal("online query read an offline snapshot")
+		return lifecycle.State{}, nil
+	}
+	t.Cleanup(func() {
+		readOnlyDaemonClient, readOnlySnapshot = oldClient, oldSnapshot
+	})
+
+	output, err := runReadOnlyStatus(t, FormatJson)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response rpc.StatusResponse
+	if err = json.Unmarshal([]byte(output), &response); err != nil {
+		t.Fatal(err)
+	}
+	got := response.List[0]
+	if got.Status != "connected" || got.Health != string(lifecycle.HealthHealthy) || got.LastError != "previous error" || got.ResourceRefs["DataPlaneRef"] != "conn-live" {
+		t.Fatalf("online additive status=%+v", got)
+	}
+	listOutput, err := runReadOnlyConnectionList(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(listOutput, "connected") || strings.Contains(listOutput, "daemon-not-running") {
+		t.Fatalf("online connection list=%q", listOutput)
+	}
+	if client.statusCalls != 1 || client.listCalls != 1 {
+		t.Fatalf("RPC calls status=%d list=%d, want one each", client.statusCalls, client.listCalls)
+	}
+}

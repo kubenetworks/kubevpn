@@ -44,7 +44,7 @@ func (svr *Server) ConnectionList(ctx context.Context, req *rpc.ConnectionListRe
 	}
 	var list []*rpc.Status
 	for _, c := range connections {
-		list = append(list, buildConnectionStatus(c, ips))
+		list = append(list, svr.buildConnectionStatus(ctx, c, ips))
 	}
 	return &rpc.ConnectionListResponse{List: list, CurrentConnectionID: currentID}, nil
 }
