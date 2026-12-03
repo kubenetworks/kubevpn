@@ -47,12 +47,12 @@ func Get(ctx context.Context, client *http.Client, uri string) (*http.Response, 
 		if !shouldRetry(ctx, resp, err) {
 			return resp, err
 		}
+		if attempt == maxAttempts-1 {
+			return resp, err
+		}
 		if resp != nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainLimit))
 			_ = resp.Body.Close()
-		}
-		if attempt == maxAttempts-1 {
-			return resp, err
 		}
 		delay := min(2*time.Second*(1<<attempt), 10*time.Second)
 		if err := waitForRetry(ctx, delay); err != nil {

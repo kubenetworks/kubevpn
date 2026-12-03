@@ -12,6 +12,29 @@ import (
 	"time"
 )
 
+func TestGet_FinalResponseBodyReadable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, "not ready")
+	}))
+	defer srv.Close()
+	old := waitForRetry
+	waitForRetry = func(context.Context, time.Duration) error { return nil }
+	t.Cleanup(func() { waitForRetry = old })
+	resp, err := Get(context.Background(), nil, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("final response body is not readable: %v", err)
+	}
+	if string(body) != "not ready" {
+		t.Fatalf("body=%q", body)
+	}
+}
+
 func TestShouldRetry_PermanentURLFailure(t *testing.T) {
 	err := &url.Error{Op: "Get", URL: "https://example.com", Err: errors.New("certificate verification failed")}
 	if shouldRetry(context.Background(), nil, err) {
