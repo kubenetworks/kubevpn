@@ -32,7 +32,7 @@ The single source of truth is `pkg/util/exitcode` (constants + `Classify`/`AsSta
 | 50 | NotFound | workload/namespace/resource not found |
 | 51 | ConnectionNotFound | no active VPN connection/session |
 | 53 | AlreadyExists | resource/connection already exists |
-| 54 | ResourceConflict | lifecycle identity conflict, such as a same-name sync source with a different UID |
+| 54 | ResourceConflict | lifecycle identity/revision conflict (`config.ErrResourceConflict`, aliased as `lifecycle.ErrResourceConflict`); maps to gRPC `FailedPrecondition` |
 | 60 | TunDeviceFailed | TUN device create/configure failed |
 | 61 | RouteSetupFailed | route could not be added |
 | 62 | DNSSetupFailed | DNS configuration failed |
@@ -45,7 +45,7 @@ The single source of truth is `pkg/util/exitcode` (constants + `Classify`/`AsSta
 | 80 | DaemonNotRunning | local kubevpn daemon not running |
 | 81 | DaemonVersionMismatch | client/daemon/server versions incompatible |
 | 90 | Internal | panic / internal bug |
-| 92 | CleanupFailed | leave unpatch / reset restore / configmap rollback failed |
+| 92 | CleanupFailed | leave/reset rollback failed, or quit/uninstall completed only partially |
 | 100 | SSHConnect | SSH dial/handshake/jump-host unreachable |
 | 101 | SSHAuth | SSH auth rejected, or key file read/parse failed |
 | 102 | SSHConfig | invalid `--ssh-jump` spec / circular ProxyJump |

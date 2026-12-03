@@ -12,6 +12,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
@@ -80,8 +81,76 @@ func cleanupConnection(ctx context.Context, conn handler.Connection) error {
 }
 
 func (svr *Server) ConnectionUse(ctx context.Context, req *rpc.ConnectionUseRequest) (*rpc.ConnectionUseResponse, error) {
+	if svr.IsSudo {
+		if !svr.registry.use(req.ConnectionID) {
+			return nil, config.ErrConnectionNotFound
+		}
+		return &rpc.ConnectionUseResponse{}, nil
+	}
+	if connection, _ := svr.registry.find(req.ConnectionID); connection == nil {
+		return nil, config.ErrConnectionNotFound
+	}
+	resources, err := svr.lifecycleResources()
+	if err != nil {
+		return nil, err
+	}
+	if err = resources.SetCurrentConnection(req.ConnectionID); err != nil {
+		return nil, err
+	}
 	if !svr.registry.use(req.ConnectionID) {
 		return nil, config.ErrConnectionNotFound
 	}
 	return &rpc.ConnectionUseResponse{}, nil
+}
+
+// selectCurrentAfterDelete persists and publishes a deterministic replacement
+// only when the deleted connection was selected. CleanupPending connections stay
+// retryable, but are not eligible for implicit command selection.
+func (svr *Server) selectCurrentAfterDelete(deletedID string) error {
+	if svr.resources == nil {
+		return nil
+	}
+	snapshot := svr.resources.Snapshot()
+	if snapshot.CurrentConnectionID != deletedID {
+		return nil
+	}
+	next := ""
+	for _, key := range snapshot.SortedKeys() {
+		record := snapshot.Resources[key]
+		if key.Kind == lifecycle.KindConnection && record.Phase == lifecycle.PhaseActive {
+			next = key.ID
+			break
+		}
+	}
+	if err := svr.resources.SetCurrentConnection(next); err != nil {
+		return err
+	}
+	if next == "" {
+		svr.registry.clearCurrent()
+		return nil
+	}
+	if !svr.registry.use(next) {
+		return fmt.Errorf("connection %s: %w", next, config.ErrConnectionNotFound)
+	}
+	return nil
+}
+
+// restoreCurrentConnection reapplies the persisted selection after connection
+// replay without starting or repairing any sync workers.
+func (svr *Server) restoreCurrentConnection() error {
+	if svr.resources == nil {
+		return nil
+	}
+	current := svr.resources.Snapshot().CurrentConnectionID
+	if current == "" {
+		return svr.selectCurrentAfterDelete("")
+	}
+	record := svr.resources.Snapshot().Resources[lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: current}]
+	if record == nil || record.Phase != lifecycle.PhaseActive {
+		return svr.selectCurrentAfterDelete(current)
+	}
+	if !svr.registry.use(current) {
+		return fmt.Errorf("restore current connection %s: %w", current, config.ErrConnectionNotFound)
+	}
+	return nil
 }

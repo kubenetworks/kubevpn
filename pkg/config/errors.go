@@ -37,6 +37,8 @@ var (
 	ErrNotFound = errors.New("not found")
 	// ErrConnectionNotFound indicates there is no active VPN connection/session for the request.
 	ErrConnectionNotFound = errors.New("no connection found")
+	// ErrResourceConflict indicates that lifecycle identity or revision state conflicts with the requested operation.
+	ErrResourceConflict = errors.New("resource lifecycle conflict")
 
 	// --- data-plane networking ---
 

@@ -480,6 +480,7 @@ func TestCharacterization_ConnectionUse_Success(t *testing.T) {
 	conn := &handler.ConnectOptions{ConnectionID: "use-gggggggggggg"}
 	svr := &Server{registry: connectionRegistry{list: []handler.Connection{conn},
 		currentID: ""},
+		resourceStore: selectionTestStore(conn),
 	}
 
 	resp, err := svr.ConnectionUse(context.Background(), &rpc.ConnectionUseRequest{
@@ -505,6 +506,7 @@ func TestCharacterization_ConnectionUse_UpdatesCurrentFromExisting(t *testing.T)
 	connB := &handler.ConnectOptions{ConnectionID: "use-b-hhhhhhhhhh"}
 	svr := &Server{registry: connectionRegistry{list: []handler.Connection{connA, connB},
 		currentID: "use-a-hhhhhhhhhh"},
+		resourceStore: selectionTestStore(connA, connB),
 	}
 
 	_, err := svr.ConnectionUse(context.Background(), &rpc.ConnectionUseRequest{

@@ -73,7 +73,8 @@ func (a ConnectionAdapter) Ensure(ctx context.Context, record *lifecycle.Resourc
 		Health:    lifecycle.HealthUnknown,
 	}
 	publishErr := publish(ctx, operation)
-	graphErr := a.server.publishConnectionGraph(operation.connect)
+	selectCurrent := publishErr == nil && (operation.resp == nil || !isConnectionRestore(operation.resp.Context()))
+	graphErr := a.server.publishConnectionGraph(operation.connect, selectCurrent)
 	if err := errors.Join(publishErr, graphErr); err != nil {
 		return base, err
 	}
@@ -172,7 +173,7 @@ func (svr *Server) prepareConnectionResource(control *handler.ConnectOptions) (l
 // publishConnectionGraph retains the root and optional SOCKS references created
 // by the existing connect flow. TrafficManager is a shared requirement and is
 // deliberately neither owned nor deleted here.
-func (svr *Server) publishConnectionGraph(control *handler.ConnectOptions) error {
+func (svr *Server) publishConnectionGraph(control *handler.ConnectOptions, selectCurrent bool) error {
 	if svr.resourceStore == nil {
 		return errors.New("connection lifecycle store is not initialized")
 	}
@@ -198,6 +199,9 @@ func (svr *Server) publishConnectionGraph(control *handler.ConnectOptions) error
 		}
 		if state.Resources[managerKey] == nil {
 			return fmt.Errorf("required resource %s not found", managerKey.String())
+		}
+		if selectCurrent {
+			state.CurrentConnectionID = connectionID
 		}
 		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{
 			Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: connectionResourceKeyPointer(connectionKey),
@@ -269,9 +273,10 @@ func (svr *Server) lifecycleAdapters() map[lifecycle.Kind]lifecycle.Adapter {
 				return errors.New("route removal requires route admission metadata")
 			},
 		},
-		lifecycle.KindSyncSession: resourceadapter.SyncAdapter{Hooks: hooks},
-		lifecycle.KindSyncClone:   resourceadapter.SyncCloneAdapter{Hooks: hooks},
-		lifecycle.KindSyncRoute:   resourceadapter.SyncRouteAdapter{Hooks: hooks},
+		lifecycle.KindSyncSession:    resourceadapter.SyncAdapter{Hooks: hooks},
+		lifecycle.KindSyncClone:      resourceadapter.SyncCloneAdapter{Hooks: hooks},
+		lifecycle.KindSyncRoute:      resourceadapter.SyncRouteAdapter{Hooks: hooks},
+		lifecycle.KindTrafficManager: resourceadapter.TrafficManagerAdapter{},
 	}
 }
 

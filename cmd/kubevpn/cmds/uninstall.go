@@ -9,7 +9,6 @@ import (
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
-	"k8s.io/utils/ptr"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
@@ -73,18 +72,6 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, disconnectErr := runRPCStream[rpc.DisconnectRequest, rpc.DisconnectResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
-				return cli.Disconnect(ctx)
-			}, &rpc.DisconnectRequest{
-				KubeconfigBytes: ptr.To(string(bytes)),
-				Namespace:       ptr.To(ns),
-				SshJump:         handler.SshConfigToRPC(sshConf),
-				Level:           plog.GetLogLevel(),
-			}, os.Stdout)
-			if disconnectErr != nil {
-				plog.G(cmd.Context()).Warnf("Failed to disconnect from cluster: %v", disconnectErr)
-			}
-
 			req := &rpc.UninstallRequest{
 				KubeconfigBytes: string(bytes),
 				Namespace:       ns,

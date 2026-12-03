@@ -391,6 +391,9 @@ func (svr *Server) RestoreAndReconcile(ctx context.Context) {
 		_, loadErr = svr.lifecycleResources()
 	}
 	if loadErr == nil {
+		loadErr = svr.restoreCurrentConnection()
+	}
+	if loadErr == nil {
 		loadErr = svr.restoreSyncRuntimes(ctx)
 	}
 	if loadErr == nil {

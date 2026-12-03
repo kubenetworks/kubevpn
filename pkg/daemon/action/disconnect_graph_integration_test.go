@@ -283,6 +283,9 @@ func TestConnectionAdapterEnsurePublishesGraphAndObservation(t *testing.T) {
 	if stored := store.Snapshot().Resources[managerKey]; stored == nil || stored.Phase != lifecycle.PhaseActive {
 		t.Fatal("connection publication deleted or replaced the shared traffic manager")
 	}
+	if current := store.Snapshot().CurrentConnectionID; current != control.ConnectionID {
+		t.Fatalf("persisted current connection = %q, want newly published %q", current, control.ConnectionID)
+	}
 	if current, _ := svr.registry.find(control.ConnectionID); current != control {
 		t.Fatal("publication did not retain the real control session")
 	}
@@ -309,6 +312,9 @@ func TestConnectionAdapterEnsureFailureRetainsRootCleanupReference(t *testing.T)
 	})
 	if !errors.Is(err, publishErr) {
 		t.Fatalf("ensure error = %v, want publish sentinel", err)
+	}
+	if current := store.Snapshot().CurrentConnectionID; current != "" {
+		t.Fatalf("failed publication selected connection %q", current)
 	}
 	if record := store.Snapshot().Resources[connectionKey]; record == nil || record.Phase != lifecycle.PhaseCleanupPending {
 		t.Fatalf("partial connection record = %+v", record)
@@ -338,7 +344,7 @@ func TestProductionLifecycleAdaptersCoverConnectionGraph(t *testing.T) {
 	adapters := svr.lifecycleAdapters()
 	for _, kind := range []lifecycle.Kind{
 		lifecycle.KindConnection, lifecycle.KindDataPlane, lifecycle.KindProxyAttachment, lifecycle.KindManagedSOCKS,
-		lifecycle.KindRoute, lifecycle.KindSyncSession, lifecycle.KindSyncClone, lifecycle.KindSyncRoute,
+		lifecycle.KindRoute, lifecycle.KindSyncSession, lifecycle.KindSyncClone, lifecycle.KindSyncRoute, lifecycle.KindTrafficManager,
 	} {
 		if adapters[kind] == nil {
 			t.Errorf("production adapter %s is not registered", kind)
@@ -403,6 +409,7 @@ type disconnectGraphEnv struct {
 	t                   *testing.T
 	svr                 *Server
 	store               lifecycle.Store
+	storePath           string
 	control             *handler.ConnectOptions
 	Adapters            *disconnectGraphAdapters
 	sessionID           string
@@ -506,7 +513,8 @@ func (s *disconnectGraphStream) Recv() (*rpc.DisconnectRequest, error) {
 func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv {
 	t.Helper()
 	preserveDBFile(t)
-	store, err := lifecyclestore.Open(filepath.Join(t.TempDir(), "resources.yaml"))
+	storePath := filepath.Join(t.TempDir(), "resources.yaml")
+	store, err := lifecyclestore.Open(storePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,7 +522,7 @@ func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv 
 	t.Cleanup(func() { _ = logFile.Close() })
 
 	env := &disconnectGraphEnv{
-		t: t, store: store, sessionID: lifecycle.StableID(connectionID, "deployments/web"),
+		t: t, store: store, storePath: storePath, sessionID: lifecycle.StableID(connectionID, "deployments/web"),
 		managerKey: lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager},
 		Adapters:   &disconnectGraphAdapters{deleteError: map[lifecycle.Kind]error{}, deleteErrorFor: map[lifecycle.ResourceKey]error{}},
 	}
@@ -593,9 +601,10 @@ func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv 
 			},
 			ObserveFunc: storedDisconnectObservation,
 		},
-		lifecycle.KindSyncSession: resourceadapter.SyncAdapter{Hooks: hooks},
-		lifecycle.KindSyncClone:   resourceadapter.SyncCloneAdapter{Hooks: hooks},
-		lifecycle.KindSyncRoute:   resourceadapter.SyncRouteAdapter{Hooks: hooks},
+		lifecycle.KindSyncSession:    resourceadapter.SyncAdapter{Hooks: hooks},
+		lifecycle.KindSyncClone:      resourceadapter.SyncCloneAdapter{Hooks: hooks},
+		lifecycle.KindSyncRoute:      resourceadapter.SyncRouteAdapter{Hooks: hooks},
+		lifecycle.KindTrafficManager: trafficManagerTestAdapter{env: env},
 	}
 	for kind, adapter := range adapters {
 		adapters[kind] = disconnectGraphAdapter{Adapter: adapter, env: env}

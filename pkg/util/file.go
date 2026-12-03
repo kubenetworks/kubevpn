@@ -124,14 +124,19 @@ func ParseDirMapping(dir string) (local, remote string, err error) {
 	return
 }
 
-// CleanupTempKubeConfigFile removes all temporary kubeconfig files from the KubeVPN temp directory.
-func CleanupTempKubeConfigFile() error {
-	return cleanupTempFilesIn(config.GetTempPath())
+// CleanupUnreferencedTempKubeConfigFiles removes only temporary files absent
+// from the caller's referenced-path set.
+func CleanupUnreferencedTempKubeConfigFiles(referenced map[string]struct{}) error {
+	return cleanupTempFilesWithReferences(config.GetTempPath(), referenced)
 }
 
 // cleanupTempFilesIn removes every regular file under dir (keeping directories).
 // A missing dir is not an error — there is simply nothing to clean.
 func cleanupTempFilesIn(dir string) error {
+	return cleanupTempFilesWithReferences(dir, nil)
+}
+
+func cleanupTempFilesWithReferences(dir string, referenced map[string]struct{}) error {
 	return filepath.WalkDir(dir, func(path string, info fs.DirEntry, err error) error {
 		// WalkDir passes a non-nil err (and a nil info) when it cannot stat an
 		// entry — most notably the root dir itself when it does not exist.
@@ -143,6 +148,9 @@ func cleanupTempFilesIn(dir string) error {
 			return err
 		}
 		if info.IsDir() {
+			return nil
+		}
+		if _, ok := referenced[filepath.Clean(path)]; ok {
 			return nil
 		}
 		return os.Remove(path)

@@ -153,7 +153,7 @@ var rules = []struct {
 	// resource state (kubevpn sentinels first)
 	{is(config.ErrConnectionNotFound), ConnectionNotFound, codes.NotFound, "CONNECTION_NOT_FOUND"},
 	{is(lifecycle.ErrAlreadyExists), AlreadyExists, codes.AlreadyExists, "ALREADY_EXISTS"},
-	{is(lifecycle.ErrResourceConflict), ResourceConflict, codes.FailedPrecondition, "RESOURCE_CONFLICT"},
+	{is(config.ErrResourceConflict), ResourceConflict, codes.FailedPrecondition, "RESOURCE_CONFLICT"},
 	{is(config.ErrNotFound), NotFound, codes.NotFound, "NOT_FOUND"},
 	{is(config.ErrPermissionDenied), PermissionDenied, codes.PermissionDenied, "PERMISSION_DENIED"},
 

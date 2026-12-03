@@ -2,18 +2,21 @@ package action
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/dns"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
-// Quit handles the Quit RPC, cleaning up all connections and stopping the daemon.
+// Quit handles the Quit RPC, attempting every connection cleanup before stopping
+// the daemon. Failed user graphs remain CleanupPending for the next startup.
 func (svr *Server) Quit(resp rpc.Daemon_QuitServer) error {
-	defer svr.CleanupConfig()
-
 	var sendFunc func(string) error
 	var level int32
 	if resp != nil {
@@ -33,36 +36,101 @@ func (svr *Server) Quit(resp rpc.Daemon_QuitServer) error {
 	}
 	ctx = plog.WithLogger(ctx, logger)
 
+	if svr.IsSudo {
+		return svr.quitRoot(ctx)
+	}
+	return svr.quitUser(ctx)
+}
+
+func (svr *Server) quitRoot(ctx context.Context) error {
 	connects := svr.registry.takeAll()
-	sorted := connects.Sort()
-	// Emit the progress step only from the user daemon (the orchestrator). The sudo
-	// daemon cleans up its data-plane connections silently so the CLI renders
-	// "Cleaned up N connections" exactly once — see Disconnect for the same guard.
-	if !svr.IsSudo && len(sorted) > 0 {
+	var errs []error
+	for _, conn := range connects.Sort() {
+		if err := cleanupConnection(ctx, conn); err != nil {
+			errs = append(errs, fmt.Errorf("quit connection %s: %w", conn.GetConnectionID(), err))
+		}
+	}
+	_ = dns.CleanupHosts()
+	_ = os.RemoveAll("/etc/resolver")
+	svr.cancelDaemon()
+	// Root never opens or writes the user Store and never removes user-owned
+	// temporary kubeconfig files.
+	return errors.Join(errs...)
+}
+
+func (svr *Server) quitUser(ctx context.Context) error {
+	resources, resourceErr := svr.lifecycleResources()
+	var errs []error
+	if resourceErr != nil {
+		errs = append(errs, resourceErr)
+	}
+
+	var targets []string
+	if resourceErr == nil {
+		all := true
+		var err error
+		targets, err = svr.disconnectTargets(ctx, &rpc.DisconnectRequest{All: &all})
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if len(targets) > 0 {
 		plog.StepStart(ctx, "Cleaning up connections")
 	}
-	for _, conn := range sorted {
-		cleanupConnection(ctx, conn)
+	for _, id := range targets {
+		key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: id}
+		record := resources.Snapshot().Resources[key]
+		var cleanupErr error
+		if record != nil && record.Phase != lifecycle.PhaseRemoved {
+			cleanupErr = resources.Delete(ctx, key)
+		} else {
+			connection, _ := svr.registry.find(id)
+			cleanupErr = cleanupConnection(ctx, connection)
+		}
+		if cleanupErr != nil {
+			errs = append(errs, fmt.Errorf("quit connection %s: %w", id, cleanupErr))
+			continue
+		}
+		svr.finishConnectionGraphRemoval(id)
+		if err := svr.selectCurrentAfterDelete(id); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	if !svr.IsSudo && len(sorted) > 0 {
-		plog.StepDone(ctx, "Cleaned up %d connections", len(sorted))
+	if len(errs) == 0 && len(targets) > 0 {
+		plog.StepDone(ctx, "Cleaned up %d connections", len(targets))
 	}
 
-	if svr.IsSudo {
-		_ = dns.CleanupHosts()
-		_ = os.RemoveAll("/etc/resolver")
+	if resources != nil {
+		referenced := map[string]struct{}{}
+		for key, record := range resources.Snapshot().Resources {
+			if key.Kind == lifecycle.KindTempKubeconfig && record.Phase != lifecycle.PhaseRemoved && record.ObjectRef.Path != "" {
+				referenced[filepath.Clean(record.ObjectRef.Path)] = struct{}{}
+			}
+		}
+		if err := util.CleanupUnreferencedTempKubeConfigFiles(referenced); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	// last step is to quit GRPC server
+	svr.cancelDaemon()
+	if len(errs) == 0 {
+		if err := svr.CleanupConfig(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	} else if resourceErr == nil {
+		// Preserve a legacy replay snapshot for retry as well as the authoritative
+		// schema-v2 Store; completed connections are excluded by OffloadToConfig.
+		if err := svr.OffloadToConfig(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (svr *Server) cancelDaemon() {
 	if svr.Cancel != nil {
 		svr.Cancel()
 		svr.Cancel = nil
 	}
-
-	// Root can exit independently while user-daemon sessions remain alive.
-	// Only the user daemon may purge the shared temporary kubeconfig directory.
-	if !svr.IsSudo {
-		_ = util.CleanupTempKubeConfigFile()
-	}
-	return nil
 }

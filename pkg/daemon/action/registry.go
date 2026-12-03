@@ -125,6 +125,12 @@ func (r *connectionRegistry) use(id string) bool {
 	return true
 }
 
+func (r *connectionRegistry) clearCurrent() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.currentID = ""
+}
+
 func (r *connectionRegistry) resetCurrent(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

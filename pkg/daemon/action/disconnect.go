@@ -98,6 +98,9 @@ func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
 		}
 		svr.finishConnectionGraphRemoval(id)
 		graphRemovalSucceeded = true
+		if selectErr := svr.selectCurrentAfterDelete(id); selectErr != nil {
+			errs = append(errs, selectErr)
+		}
 	}
 	if err = errors.Join(errs...); err != nil {
 		return err

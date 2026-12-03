@@ -39,7 +39,7 @@ func TestClassify(t *testing.T) {
 		{"connection not found", fmt.Errorf("x: %w", config.ErrConnectionNotFound), ConnectionNotFound},
 		{"resource not found", fmt.Errorf("x: %w", config.ErrNotFound), NotFound},
 		{"lifecycle already exists", fmt.Errorf("x: %w", lifecycle.ErrAlreadyExists), AlreadyExists},
-		{"lifecycle resource conflict", fmt.Errorf("x: %w", lifecycle.ErrResourceConflict), ResourceConflict},
+		{"lifecycle resource conflict", fmt.Errorf("x: %w", config.ErrResourceConflict), ResourceConflict},
 
 		{"tun device", fmt.Errorf("x: %w", config.ErrTunDeviceFailed), TunDeviceFailed},
 		{"route setup", fmt.Errorf("x: %w", config.ErrRouteSetupFailed), RouteSetupFailed},

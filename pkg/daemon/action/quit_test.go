@@ -15,6 +15,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
 // fakeQuitServer is a minimal rpc.Daemon_QuitServer that captures the messages
@@ -86,6 +87,7 @@ func TestQuit_StepEmittedOnlyByUserDaemon(t *testing.T) {
 		svr := &Server{
 			IsSudo:  isSudo,
 			LogFile: logFile, registry: connectionRegistry{list: []handler.Connection{conn}},
+			resourceStore: &actionSyncStore{state: lifecycle.NewState()},
 		}
 		resp := &fakeQuitServer{ctx: context.Background()}
 
