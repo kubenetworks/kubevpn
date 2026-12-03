@@ -7,6 +7,8 @@ import (
 	"maps"
 	"slices"
 
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
+
 	"github.com/wencaiwulue/kubevpn/v2/pkg/cluster/manager"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/dns"
@@ -96,11 +98,10 @@ func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
 			errs = append(errs, fmt.Errorf("disconnect %s: %w", id, err))
 			continue
 		}
-		svr.finishConnectionGraphRemoval(id)
-		graphRemovalSucceeded = true
-		if selectErr := svr.selectCurrentAfterDelete(id); selectErr != nil {
-			errs = append(errs, selectErr)
+		if finishErr := svr.finishConnectionGraphRemoval(id); finishErr != nil {
+			errs = append(errs, finishErr)
 		}
+		graphRemovalSucceeded = true
 	}
 	if err = errors.Join(errs...); err != nil {
 		return err
@@ -146,7 +147,9 @@ func (svr *Server) disconnectTargets(ctx context.Context, req *rpc.DisconnectReq
 // finishConnectionGraphRemoval drops runtime references only after the complete
 // graph is Removed. Store ownership includes private, never-published runtimes.
 // In particular, this function never calls Cleanup a second time.
-func (svr *Server) finishConnectionGraphRemoval(connectionID string) {
+func (svr *Server) finishConnectionGraphRemoval(connectionID string) error {
+	svr.selectionMu.Lock()
+	defer svr.selectionMu.Unlock()
 	connection, _ := svr.registry.find(connectionID)
 	controller, hasController := connection.(handler.ProxyController)
 	snapshot := svr.resources.Snapshot()
@@ -172,6 +175,15 @@ func (svr *Server) finishConnectionGraphRemoval(connectionID string) {
 		svr.removeSyncRuntime(sessionID)
 	}
 	svr.registry.removeByID(connectionID)
+	return svr.selectCurrentAfterDeleteLocked(connectionID)
+}
+
+// finishRuntimeOnlyConnectionRemoval is the Store-unavailable fallback. It uses
+// the same selection gate but cannot perform Store selection updates.
+func (svr *Server) finishRuntimeOnlyConnectionRemoval(connectionID string) {
+	svr.selectionMu.Lock()
+	defer svr.selectionMu.Unlock()
+	svr.registry.removeByID(connectionID)
 }
 
 // resolveConnectionIDByKubeconfig derives the stored connection ID for a kubeconfig +
@@ -184,8 +196,14 @@ func resolveConnectionIDByKubeconfig(ctx context.Context, jump *rpc.SshJump, kub
 	if err != nil {
 		return "", err
 	}
+	return resolveConnectionIDByFactory(ctx, util.InitFactoryByBytes(resolvedBytes, ns), ns)
+}
+
+// resolveConnectionIDByFactory derives identity from the request's actual API
+// server and manager namespace UID, not from a non-unique namespace string.
+func resolveConnectionIDByFactory(ctx context.Context, factory cmdutil.Factory, ns string) (string, error) {
 	connect := &handler.ConnectOptions{}
-	if err = connect.InitClient(util.InitFactoryByBytes(resolvedBytes, ns)); err != nil {
+	if err := connect.InitClient(factory); err != nil {
 		return "", err
 	}
 	managerNamespace, err := manager.DetectManagerNamespace(ctx, connect.GetFactory(), ns)
@@ -219,6 +237,8 @@ func cleanupRootConnection(ctx context.Context, svr *Server, connection handler.
 	if err := cleanupConnection(ctx, connection); err != nil {
 		return err
 	}
+	svr.selectionMu.Lock()
+	defer svr.selectionMu.Unlock()
 	svr.registry.removeInstance(connection)
 	svr.registry.resetCurrent(connection.GetConnectionID())
 	return nil

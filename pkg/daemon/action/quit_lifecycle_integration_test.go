@@ -201,9 +201,9 @@ func TestUninstallJoinsConnectionAndManagerFailures(t *testing.T) {
 func TestUninstallStoreFailureStillDeletesTrafficManager(t *testing.T) {
 	env := newConnectedSyncEnv(t, "conn-a")
 	storeErr := errors.New("store unavailable")
-	failedStore := &selectionFailStore{Store: env.store, err: storeErr}
-	env.svr.resourceStore = failedStore
+	env.svr.resourceStore = nil
 	env.svr.resources = nil
+	env.svr.openResourceStore = func() (lifecycle.Store, error) { return nil, storeErr }
 	clientset := fake.NewSimpleClientset(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
 		Namespace: "manager", Name: config.ConfigMapPodTrafficManager,
 	}})
@@ -211,6 +211,12 @@ func TestUninstallStoreFailureStillDeletesTrafficManager(t *testing.T) {
 	err := env.svr.uninstall(context.Background(), "conn-a", clientset, "manager")
 	if !errors.Is(err, config.ErrCleanupFailed) || !errors.Is(err, storeErr) {
 		t.Fatalf("error=%v, want cleanup classification and Store cause", err)
+	}
+	if got := env.controlCleanupCalls.Load(); got != 1 {
+		t.Fatalf("target control cleanup calls=%d, want one despite Store-open failure", got)
+	}
+	if env.ConnectionExists("conn-a") {
+		t.Fatal("successfully cleaned runtime target remains registered")
 	}
 	_, getErr := clientset.AppsV1().Deployments("manager").Get(context.Background(), config.ConfigMapPodTrafficManager, metav1.GetOptions{})
 	if !apierrors.IsNotFound(getErr) {

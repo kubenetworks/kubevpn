@@ -26,6 +26,9 @@ type Server struct {
 	// dnsMu serializes DNS setup/teardown across data sessions.
 	dnsMu    sync.Mutex
 	registry connectionRegistry
+	// selectionMu serializes Store/runtime selection with connection finalization.
+	// It never covers adapter, peer-daemon, or other RPC calls.
+	selectionMu sync.Mutex
 	// connectMu serializes connect decisions through cleanup, setup and publication.
 	connectMu sync.Mutex
 	// persistMu serializes registry snapshots, full recovery batches, and persisted-state replacement.

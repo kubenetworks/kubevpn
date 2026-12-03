@@ -81,6 +81,8 @@ func cleanupConnection(ctx context.Context, conn handler.Connection) error {
 }
 
 func (svr *Server) ConnectionUse(ctx context.Context, req *rpc.ConnectionUseRequest) (*rpc.ConnectionUseResponse, error) {
+	svr.selectionMu.Lock()
+	defer svr.selectionMu.Unlock()
 	if svr.IsSudo {
 		if !svr.registry.use(req.ConnectionID) {
 			return nil, config.ErrConnectionNotFound
@@ -107,6 +109,12 @@ func (svr *Server) ConnectionUse(ctx context.Context, req *rpc.ConnectionUseRequ
 // only when the deleted connection was selected. CleanupPending connections stay
 // retryable, but are not eligible for implicit command selection.
 func (svr *Server) selectCurrentAfterDelete(deletedID string) error {
+	svr.selectionMu.Lock()
+	defer svr.selectionMu.Unlock()
+	return svr.selectCurrentAfterDeleteLocked(deletedID)
+}
+
+func (svr *Server) selectCurrentAfterDeleteLocked(deletedID string) error {
 	if svr.resources == nil {
 		return nil
 	}
@@ -138,16 +146,18 @@ func (svr *Server) selectCurrentAfterDelete(deletedID string) error {
 // restoreCurrentConnection reapplies the persisted selection after connection
 // replay without starting or repairing any sync workers.
 func (svr *Server) restoreCurrentConnection() error {
+	svr.selectionMu.Lock()
+	defer svr.selectionMu.Unlock()
 	if svr.resources == nil {
 		return nil
 	}
 	current := svr.resources.Snapshot().CurrentConnectionID
 	if current == "" {
-		return svr.selectCurrentAfterDelete("")
+		return svr.selectCurrentAfterDeleteLocked("")
 	}
 	record := svr.resources.Snapshot().Resources[lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: current}]
 	if record == nil || record.Phase != lifecycle.PhaseActive {
-		return svr.selectCurrentAfterDelete(current)
+		return svr.selectCurrentAfterDeleteLocked(current)
 	}
 	if !svr.registry.use(current) {
 		return fmt.Errorf("restore current connection %s: %w", current, config.ErrConnectionNotFound)

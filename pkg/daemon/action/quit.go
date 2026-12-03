@@ -43,7 +43,9 @@ func (svr *Server) Quit(resp rpc.Daemon_QuitServer) error {
 }
 
 func (svr *Server) quitRoot(ctx context.Context) error {
+	svr.selectionMu.Lock()
 	connects := svr.registry.takeAll()
+	svr.selectionMu.Unlock()
 	var errs []error
 	for _, conn := range connects.Sort() {
 		if err := cleanupConnection(ctx, conn); err != nil {
@@ -73,28 +75,41 @@ func (svr *Server) quitUser(ctx context.Context) error {
 		if err != nil {
 			errs = append(errs, err)
 		}
+	} else {
+		connections, _ := svr.registry.snapshot()
+		for _, connection := range connections.Sort() {
+			targets = append(targets, connection.GetConnectionID())
+		}
 	}
 
 	if len(targets) > 0 {
 		plog.StepStart(ctx, "Cleaning up connections")
 	}
 	for _, id := range targets {
-		key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: id}
-		record := resources.Snapshot().Resources[key]
 		var cleanupErr error
-		if record != nil && record.Phase != lifecycle.PhaseRemoved {
-			cleanupErr = resources.Delete(ctx, key)
-		} else {
+		if resourceErr != nil {
 			connection, _ := svr.registry.find(id)
 			cleanupErr = cleanupConnection(ctx, connection)
+		} else {
+			key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: id}
+			record := resources.Snapshot().Resources[key]
+			if record != nil && record.Phase != lifecycle.PhaseRemoved {
+				cleanupErr = resources.Delete(ctx, key)
+			} else {
+				connection, _ := svr.registry.find(id)
+				cleanupErr = cleanupConnection(ctx, connection)
+			}
 		}
 		if cleanupErr != nil {
 			errs = append(errs, fmt.Errorf("quit connection %s: %w", id, cleanupErr))
 			continue
 		}
-		svr.finishConnectionGraphRemoval(id)
-		if err := svr.selectCurrentAfterDelete(id); err != nil {
-			errs = append(errs, err)
+		if resourceErr != nil {
+			svr.finishRuntimeOnlyConnectionRemoval(id)
+			continue
+		}
+		if finishErr := svr.finishConnectionGraphRemoval(id); finishErr != nil {
+			errs = append(errs, finishErr)
 		}
 	}
 	if len(errs) == 0 && len(targets) > 0 {
@@ -118,9 +133,9 @@ func (svr *Server) quitUser(ctx context.Context) error {
 		if err := svr.CleanupConfig(); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
-	} else if resourceErr == nil {
-		// Preserve a legacy replay snapshot for retry as well as the authoritative
-		// schema-v2 Store; completed connections are excluded by OffloadToConfig.
+	} else {
+		// Preserve a legacy retry snapshot even when the lifecycle Store cannot be
+		// opened. Completed connections are excluded by OffloadToConfig.
 		if err := svr.OffloadToConfig(); err != nil {
 			errs = append(errs, err)
 		}

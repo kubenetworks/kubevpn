@@ -57,16 +57,20 @@ func (svr *Server) redirectConnectToSudoDaemon(req *rpc.ConnectRequest, resp rpc
 		if err = reconcileManagedSocksProxy(socksCtx, existing, req, isConnectionRestore(resp.Context())); err != nil {
 			return err
 		}
+		svr.selectionMu.Lock()
 		if svr.resources != nil || svr.resourceStore != nil {
 			resources, resourceErr := svr.lifecycleResources()
 			if resourceErr != nil {
+				svr.selectionMu.Unlock()
 				return resourceErr
 			}
 			if resourceErr = resources.SetCurrentConnection(connect.ConnectionID); resourceErr != nil {
+				svr.selectionMu.Unlock()
 				return resourceErr
 			}
 		}
 		svr.registry.use(connect.ConnectionID)
+		svr.selectionMu.Unlock()
 		logger.Infof("Connected with cluster")
 		return resp.Send(&rpc.ConnectResponse{ConnectionID: connect.ConnectionID})
 	}

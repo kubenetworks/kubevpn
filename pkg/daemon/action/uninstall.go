@@ -2,14 +2,12 @@ package action
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/resourceadapter"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
@@ -36,7 +34,10 @@ func (svr *Server) Uninstall(resp rpc.Daemon_UninstallServer) (err error) {
 	if err != nil {
 		return err
 	}
-	return svr.uninstall(ctx, "", clientset, req.Namespace)
+	connectionID, resolveErr := resolveConnectionIDByFactory(ctx, factory, req.Namespace)
+	// Even when identity resolution fails, still attempt the independent shared
+	// manager deletion. An empty ID never falls back to namespace-based selection.
+	return errors.Join(resolveErr, svr.uninstall(ctx, connectionID, clientset, req.Namespace))
 }
 
 // uninstall attempts both teardown stages even when the first one fails. The
@@ -48,14 +49,19 @@ func (svr *Server) uninstall(ctx context.Context, connectionID string, clientset
 	var errs []error
 	if resourceErr != nil {
 		errs = append(errs, resourceErr)
+		if connectionID != "" {
+			connection, _ := svr.registry.find(connectionID)
+			if cleanupErr := cleanupConnection(ctx, connection); cleanupErr != nil {
+				errs = append(errs, fmt.Errorf("delete connection %s: %w", connectionID, cleanupErr))
+			} else if connection != nil {
+				svr.finishRuntimeOnlyConnectionRemoval(connectionID)
+			}
+		}
 	} else {
 		if clientset != nil {
 			adapters := svr.lifecycleAdapters()
 			adapters[lifecycle.KindTrafficManager] = resourceadapter.TrafficManagerAdapter{Clientset: clientset}
 			resources = lifecycle.NewManager(svr.resourceStore, adapters)
-		}
-		if connectionID == "" {
-			connectionID = svr.connectionIDForManagerNamespace(resources.Snapshot(), namespace)
 		}
 		if connectionID != "" {
 			key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
@@ -70,11 +76,8 @@ func (svr *Server) uninstall(ctx context.Context, connectionID string, clientset
 			}
 			if deleteErr != nil {
 				errs = append(errs, fmt.Errorf("delete connection %s: %w", connectionID, deleteErr))
-			} else {
-				svr.finishConnectionGraphRemoval(connectionID)
-				if selectErr := svr.selectCurrentAfterDelete(connectionID); selectErr != nil {
-					errs = append(errs, selectErr)
-				}
+			} else if finishErr := svr.finishConnectionGraphRemoval(connectionID); finishErr != nil {
+				errs = append(errs, finishErr)
 			}
 		}
 	}
@@ -110,26 +113,6 @@ func (svr *Server) uninstall(ctx context.Context, connectionID string, clientset
 	}
 	plog.StepDone(ctx, "Uninstalled traffic manager from namespace %q", namespace)
 	return nil
-}
-
-func (svr *Server) connectionIDForManagerNamespace(snapshot lifecycle.State, namespace string) string {
-	connections, _ := svr.registry.snapshot()
-	for _, connection := range connections.Sort() {
-		if connection.GetManagerNamespace() == namespace {
-			return connection.GetConnectionID()
-		}
-	}
-	for _, key := range snapshot.SortedKeys() {
-		record := snapshot.Resources[key]
-		if key.Kind != lifecycle.KindConnection || record.Phase != lifecycle.PhaseActive {
-			continue
-		}
-		var payload lifecyclestore.ConnectionPayload
-		if json.Unmarshal(record.DomainRef.Payload, &payload) == nil && payload.ManagerNamespace == namespace {
-			return key.ID
-		}
-	}
-	return ""
 }
 
 // Uninstall removes shared traffic-manager resources without requiring an

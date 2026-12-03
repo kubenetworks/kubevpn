@@ -17,9 +17,11 @@ narrower concern — see [36-workload-restore.md](36-workload-restore.md).
 
 ## 2. Uninstall (`action.Uninstall`)
 
-The `Uninstall` RPC builds a self-contained client from the request kubeconfig, attempts to
-delete the target Connection graph through the lifecycle Manager, and independently invokes the
-shared `TrafficManagerAdapter`. The adapter deletes every resource by the shared name
+The `Uninstall` RPC builds a self-contained client from the request kubeconfig, derives the exact
+ConnectionID through manager-namespace detection plus that cluster's namespace UID, and attempts
+to delete that Connection graph through the lifecycle Manager. A namespace string alone is never
+used to choose a connection because different clusters can share it. The RPC independently invokes
+the shared `TrafficManagerAdapter`. The adapter deletes every resource by the shared name
 `config.ConfigMapPodTrafficManager`, each with `GracePeriodSeconds=0`:
 
 ```
@@ -40,7 +42,9 @@ Uninstall(ctx, clientset, ns)                          pkg/daemon/action/uninsta
   is joined and returned; a Connection failure never skips shared-manager deletion, and a manager
   success is not printed as overall success when either stage failed. Partial cleanup is wrapped
   with `config.ErrCleanupFailed` (exit code 92), while the original causes remain available through
-  `errors.Is`/`errors.As`. A failed Connection remains `CleanupPending` for retry.
+  `errors.Is`/`errors.As`. A failed Connection remains `CleanupPending` for retry. If the Store
+  cannot open, the exact runtime target is still cleaned directly, the shared-manager deletion is
+  still attempted, and all independent errors are joined.
 - `cleanupLocalContainer` inspects the `kubevpn-traffic-manager` Docker network and removes it only
   when it has no remaining containers (relevant to `kubevpn run`/`dev` — see
   [20-kubevpn-run.md](20-kubevpn-run.md)). This legacy local cleanup remains best-effort.
