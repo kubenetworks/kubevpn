@@ -29,18 +29,19 @@ type legacyConfig struct {
 }
 
 type legacyRecord struct {
-	RequestRaw           []byte      `json:"RequestRaw,omitempty"`
-	ManagerNamespace     string      `json:"ManagerNamespace"`
-	WorkloadNamespace    string      `json:"WorkloadNamespace"`
-	ExtraRouteInfo       legacyRoute `json:"ExtraRouteInfo"`
-	OriginKubeconfigPath string      `json:"OriginKubeconfigPath"`
-	Image                string      `json:"Image"`
-	ImagePullSecretName  string      `json:"ImagePullSecretName"`
-	OwnerID              string      `json:"OwnerID,omitempty"`
-	ConnectionID         string      `json:"ConnectionID"`
-	Sync                 *legacySync `json:"Sync"`
-	SocksListenAddr      string      `json:"SocksListenAddr,omitempty"`
-	SocksEgress          bool        `json:"SocksEgress,omitempty"`
+	RequestRaw           []byte        `json:"RequestRaw,omitempty"`
+	ManagerNamespace     string        `json:"ManagerNamespace"`
+	WorkloadNamespace    string        `json:"WorkloadNamespace"`
+	ExtraRouteInfo       legacyRoute   `json:"ExtraRouteInfo"`
+	OriginKubeconfigPath string        `json:"OriginKubeconfigPath"`
+	Image                string        `json:"Image"`
+	ImagePullSecretName  string        `json:"ImagePullSecretName"`
+	OwnerID              string        `json:"OwnerID,omitempty"`
+	ConnectionID         string        `json:"ConnectionID"`
+	Sync                 *legacySync   `json:"Sync"`
+	SyncSessions         []*legacySync `json:"SyncSessions,omitempty"`
+	SocksListenAddr      string        `json:"SocksListenAddr,omitempty"`
+	SocksEgress          bool          `json:"SocksEgress,omitempty"`
 }
 
 type legacyRoute struct {
@@ -50,6 +51,7 @@ type legacyRoute struct {
 }
 
 type legacySync struct {
+	SessionID            string            `json:"SessionID,omitempty"`
 	WorkloadNamespace    string            `json:"WorkloadNamespace"`
 	ManagerNamespace     string            `json:"ManagerNamespace"`
 	Headers              map[string]string `json:"Headers"`
@@ -223,71 +225,98 @@ func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.
 		}
 	}
 
-	if record.Sync == nil {
+	sourceOwners := make(map[string]string)
+	addSync := func(sync *legacySync, explicitSessionID string) error {
+		syncNamespace := sync.WorkloadNamespace
+		if syncNamespace == "" {
+			syncNamespace = record.WorkloadNamespace
+		}
+		if syncNamespace == "" {
+			syncNamespace = request.GetNamespace()
+		}
+		if syncNamespace == "" {
+			return errors.New("legacy sync namespace is empty")
+		}
+		for _, source := range sync.Workloads {
+			if source == "" {
+				return errors.New("legacy sync source is empty")
+			}
+			sessionID := explicitSessionID
+			if sessionID == "" {
+				sessionID = lifecycle.StableID(record.ConnectionID, source)
+			}
+			if previousOwner, exists := sourceOwners[source]; exists {
+				return fmt.Errorf("legacy sync source %s is owned by both %s and %s", source, previousOwner, sessionID)
+			}
+			sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+			if _, exists := state.Resources[sessionKey]; exists {
+				return fmt.Errorf("duplicate legacy sync session %s", sessionID)
+			}
+			target, exists := sync.TargetWorkloadNames[source]
+			if !exists || target == "" {
+				return fmt.Errorf("legacy sync source %s has no clone target", source)
+			}
+			objectName, err := legacyObjectName(target)
+			if err != nil {
+				return err
+			}
+			cloneIdentity := legacyCloneIdentity{namespace: syncNamespace, target: target}
+			if previousOwner, exists := cloneOwners[cloneIdentity]; exists {
+				return fmt.Errorf("legacy clone %s/%s is owned by both %s and %s/%s", syncNamespace, target, previousOwner, record.ConnectionID, source)
+			}
+			cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
+			routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}
+			cloneRef := lifecycle.ObjectRef{Namespace: syncNamespace, Name: target}
+			syncDomain, err := marshalDomainPayload("sync", SyncPayload{
+				WorkloadNamespace: sync.WorkloadNamespace, ManagerNamespace: sync.ManagerNamespace,
+				Headers: maps.Clone(sync.Headers), Workloads: slices.Clone(sync.Workloads),
+				ExtraRouteInfo: routePayload(sync.ExtraRouteInfo), TargetContainer: sync.TargetContainer,
+				TargetImage: sync.TargetImage, TargetWorkloadNames: maps.Clone(sync.TargetWorkloadNames),
+				OriginKubeconfigPath: sync.OriginKubeconfigPath, LocalDir: sync.LocalDir, RemoteDir: sync.RemoteDir,
+				Source: source, SessionID: sessionID, CloneRef: cloneRef,
+			})
+			if err != nil {
+				return err
+			}
+			state.Resources[sessionKey] = &lifecycle.ResourceRecord{
+				Key: sessionKey, Scope: lifecycle.ScopeDaemon, Owner: keyPointer(connectionKey),
+				ObjectRef: lifecycle.ObjectRef{Namespace: syncNamespace, Name: source},
+				Phase:     lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
+			}
+			state.Resources[cloneKey] = &lifecycle.ResourceRecord{
+				Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: keyPointer(sessionKey),
+				ObjectRef: lifecycle.ObjectRef{Namespace: syncNamespace, Name: objectName},
+				Phase:     lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
+			}
+			state.Resources[routeKey] = &lifecycle.ResourceRecord{
+				Key: routeKey, Scope: lifecycle.ScopeCluster, Owner: keyPointer(sessionKey),
+				Requires: []lifecycle.ResourceKey{dataPlaneKey, managerKey, cloneKey},
+				Phase:    lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
+			}
+			sourceOwners[source] = sessionID
+			cloneOwners[cloneIdentity] = record.ConnectionID + "/" + source
+		}
 		return nil
 	}
-	syncNamespace := record.Sync.WorkloadNamespace
-	if syncNamespace == "" {
-		syncNamespace = record.WorkloadNamespace
-	}
-	if syncNamespace == "" {
-		syncNamespace = request.GetNamespace()
-	}
-	if syncNamespace == "" {
-		return errors.New("legacy sync namespace is empty")
-	}
-	sources := make(map[string]struct{}, len(record.Sync.Workloads))
-	for _, source := range record.Sync.Workloads {
-		if source == "" {
-			return errors.New("legacy sync source is empty")
-		}
-		if _, exists := sources[source]; exists {
-			return fmt.Errorf("duplicate legacy sync source %s", source)
-		}
-		sources[source] = struct{}{}
-		target, exists := record.Sync.TargetWorkloadNames[source]
-		if !exists || target == "" {
-			return fmt.Errorf("legacy sync source %s has no clone target", source)
-		}
-		objectName, err := legacyObjectName(target)
-		if err != nil {
+
+	if record.Sync != nil {
+		if err := addSync(record.Sync, ""); err != nil {
 			return err
 		}
-		cloneIdentity := legacyCloneIdentity{namespace: syncNamespace, target: target}
-		if previousOwner, exists := cloneOwners[cloneIdentity]; exists {
-			return fmt.Errorf("legacy clone %s/%s is owned by both %s and %s/%s", syncNamespace, target, previousOwner, record.ConnectionID, source)
+	}
+	orderedSessions := slices.Clone(record.SyncSessions)
+	for i, sync := range orderedSessions {
+		if sync == nil {
+			return fmt.Errorf("legacy sync session %d is empty", i)
 		}
-		cloneOwners[cloneIdentity] = record.ConnectionID + "/" + source
-		sessionID := lifecycle.StableID(record.ConnectionID, source)
-		sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
-		cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
-		routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}
-		cloneRef := lifecycle.ObjectRef{Namespace: syncNamespace, Name: target}
-		syncDomain, err := marshalDomainPayload("sync", SyncPayload{
-			WorkloadNamespace: record.Sync.WorkloadNamespace, ManagerNamespace: record.Sync.ManagerNamespace,
-			Headers: maps.Clone(record.Sync.Headers), Workloads: slices.Clone(record.Sync.Workloads),
-			ExtraRouteInfo: routePayload(record.Sync.ExtraRouteInfo), TargetContainer: record.Sync.TargetContainer,
-			TargetImage: record.Sync.TargetImage, TargetWorkloadNames: maps.Clone(record.Sync.TargetWorkloadNames),
-			OriginKubeconfigPath: record.Sync.OriginKubeconfigPath, LocalDir: record.Sync.LocalDir, RemoteDir: record.Sync.RemoteDir,
-			Source: source, SessionID: sessionID, CloneRef: cloneRef,
-		})
-		if err != nil {
+		if sync.SessionID == "" {
+			return fmt.Errorf("legacy sync session %d has no session ID", i)
+		}
+	}
+	slices.SortFunc(orderedSessions, func(a, b *legacySync) int { return strings.Compare(a.SessionID, b.SessionID) })
+	for _, sync := range orderedSessions {
+		if err := addSync(sync, sync.SessionID); err != nil {
 			return err
-		}
-		state.Resources[sessionKey] = &lifecycle.ResourceRecord{
-			Key: sessionKey, Scope: lifecycle.ScopeDaemon, Owner: keyPointer(connectionKey),
-			ObjectRef: lifecycle.ObjectRef{Namespace: syncNamespace, Name: source},
-			Phase:     lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
-		}
-		state.Resources[cloneKey] = &lifecycle.ResourceRecord{
-			Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: keyPointer(sessionKey),
-			ObjectRef: lifecycle.ObjectRef{Namespace: syncNamespace, Name: objectName},
-			Phase:     lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
-		}
-		state.Resources[routeKey] = &lifecycle.ResourceRecord{
-			Key: routeKey, Scope: lifecycle.ScopeCluster, Owner: keyPointer(sessionKey),
-			Requires: []lifecycle.ResourceKey{dataPlaneKey, managerKey, cloneKey},
-			Phase:    lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
 		}
 	}
 	return nil

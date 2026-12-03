@@ -22,14 +22,14 @@ func TestControlSessionTracksIndependentSyncSessions(t *testing.T) {
 	}
 
 	a := &SyncOptions{
-		Workloads:           []string{"deployments/a"},
+		Workloads:           []string{"deployments/z"},
 		Headers:             map[string]string{"user": "alice"},
-		TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync-a"},
+		TargetWorkloadNames: map[string]string{"deployments/z": "deployments/z-sync-a"},
 	}
 	b := &SyncOptions{
-		Workloads:           []string{"deployments/b"},
+		Workloads:           []string{"deployments/a"},
 		Headers:             map[string]string{"user": "bob"},
-		TargetWorkloadNames: map[string]string{"deployments/b": "deployments/b-sync-b"},
+		TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync-b"},
 	}
 	c.SetSyncSession("session-b", b)
 	c.SetSyncSession("session-a", a)
@@ -47,17 +47,17 @@ func TestControlSessionTracksIndependentSyncSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapshot.Syncs) != 2 || snapshot.Syncs[0].Workloads[0] != "deployments/a" || snapshot.Syncs[1].Workloads[0] != "deployments/b" {
+	if len(snapshot.Syncs) != 2 || snapshot.Syncs[0].Workloads[0] != "deployments/z" || snapshot.Syncs[1].Workloads[0] != "deployments/a" {
 		t.Fatalf("syncs are not sorted by session ID: %+v", snapshot.Syncs)
 	}
 	snapshot.Syncs[0].Workloads[0] = "changed"
 	snapshot.Syncs[0].Headers["user"] = "changed"
-	snapshot.Syncs[0].TargetWorkloadNames["deployments/a"] = "changed"
+	snapshot.Syncs[0].TargetWorkloadNames["deployments/z"] = "changed"
 	again, err := c.StatusSnapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again.Syncs[0].Workloads[0] != "deployments/a" || again.Syncs[0].Headers["user"] != "alice" || again.Syncs[0].TargetWorkloadNames["deployments/a"] != "deployments/a-sync-a" {
+	if again.Syncs[0].Workloads[0] != "deployments/z" || again.Syncs[0].Headers["user"] != "alice" || again.Syncs[0].TargetWorkloadNames["deployments/z"] != "deployments/z-sync-a" {
 		t.Fatalf("status snapshot aliases sync state: %+v", again.Syncs[0])
 	}
 
@@ -70,7 +70,7 @@ func TestControlSessionTracksIndependentSyncSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapshot.Syncs) != 1 || snapshot.Syncs[0].Workloads[0] != "deployments/b" {
+	if len(snapshot.Syncs) != 1 || snapshot.Syncs[0].Workloads[0] != "deployments/a" {
 		t.Fatalf("syncs after removal=%+v", snapshot.Syncs)
 	}
 }

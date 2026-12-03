@@ -126,9 +126,33 @@ func (svr *Server) LoadFromConfig(ctx context.Context) error {
 		}
 		if err = grpcutil.PrintGRPCStream[rpc.ConnectResponse](ctx, resp, svr.LogFile); err != nil {
 			restoreErrors = append(restoreErrors, fmt.Errorf("restore connection %d: %w", i, err))
+			continue
+		}
+		if err = svr.restoreSyncMetadata(c); err != nil {
+			restoreErrors = append(restoreErrors, fmt.Errorf("restore sync metadata for connection %d: %w", i, err))
 		}
 	}
 	return errors.Join(restoreErrors...)
+}
+
+// restoreSyncMetadata reattaches persisted sync configuration without starting
+// Syncthing, initializing Kubernetes clients, or recovering runtime workers.
+func (svr *Server) restoreSyncMetadata(record *connectionRecord) error {
+	if len(record.SyncSessions) == 0 {
+		return nil
+	}
+	connection, _ := svr.registry.find(record.ConnectionID)
+	control, ok := connection.(*handler.ConnectOptions)
+	if !ok {
+		return fmt.Errorf("connection %s: %w", record.ConnectionID, config.ErrConnectionNotFound)
+	}
+	for _, sync := range record.SyncSessions {
+		if sync == nil {
+			return fmt.Errorf("connection %s contains an empty sync session", record.ConnectionID)
+		}
+		control.SetSyncSession(sync.SessionID, syncOptionsFromRecord(sync))
+	}
+	return nil
 }
 
 // RestoreAndReconcile rebuilds the authoritative user registry before reaping

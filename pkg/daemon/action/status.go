@@ -3,6 +3,7 @@ package action
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -231,29 +232,21 @@ func buildProxyAndSyncStatus(ctx context.Context, connect handler.Connection) ([
 	}
 	var syncList []*rpc.Sync
 	for _, sync := range snapshot.Syncs {
-		for _, workload := range sync.Workloads {
-			var connectionID, cluster, kubeconfig, namespace string
-			if connect != nil {
-				connectionID = connect.GetConnectionID()
-				cluster = connect.GetClusterName()
-				kubeconfig = connect.GetOriginKubeconfigPath()
-				namespace = connect.GetWorkloadNamespace()
-			}
-			syncList = append(syncList, &rpc.Sync{
-				ConnectionID:     connectionID,
-				Cluster:          cluster,
-				Kubeconfig:       kubeconfig,
-				Namespace:        namespace,
-				Workload:         workload,
-				SyncthingGUIAddr: sync.SyncthingGUIAddr,
-				RuleList: []*rpc.SyncRule{
-					{
-						Headers:     sync.Headers,
-						DstWorkload: sync.TargetWorkloadNames[workload],
-					},
-				},
-			})
+		var connectionID, cluster, kubeconfig, namespace string
+		if connect != nil {
+			connectionID = connect.GetConnectionID()
+			cluster = connect.GetClusterName()
+			kubeconfig = connect.GetOriginKubeconfigPath()
+			namespace = connect.GetWorkloadNamespace()
 		}
+		rules := make([]*rpc.SyncRule, 0, len(sync.Workloads))
+		for _, workload := range sync.Workloads {
+			rules = append(rules, &rpc.SyncRule{Headers: sync.Headers, DstWorkload: sync.TargetWorkloadNames[workload]})
+		}
+		syncList = append(syncList, &rpc.Sync{
+			ConnectionID: connectionID, Cluster: cluster, Kubeconfig: kubeconfig, Namespace: namespace,
+			Workload: strings.Join(sync.Workloads, ","), SyncthingGUIAddr: sync.SyncthingGUIAddr, RuleList: rules,
+		})
 	}
 
 	return proxyList, syncList, nil

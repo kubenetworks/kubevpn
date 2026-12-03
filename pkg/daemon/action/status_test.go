@@ -283,21 +283,24 @@ func TestBuildProxyAndSyncStatus_EmitsEverySyncSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(syncs) != 3 {
-		t.Fatalf("sync entries=%d, want 3: %+v", len(syncs), syncs)
+	if len(syncs) != 2 {
+		t.Fatalf("sync entries=%d, want one per session: %+v", len(syncs), syncs)
 	}
-	wantWorkloads := []string{"deployments/a", "deployments/b", "deployments/c"}
-	wantClones := []string{"deployments/a-sync", "deployments/b-sync", "deployments/c-sync"}
-	wantGUI := []string{"127.0.0.1:8384", "127.0.0.1:8385", "127.0.0.1:8385"}
+	if syncs[0].Workload != "deployments/a" || syncs[0].SyncthingGUIAddr != "127.0.0.1:8384" || len(syncs[0].RuleList) != 1 || syncs[0].RuleList[0].DstWorkload != "deployments/a-sync" || syncs[0].RuleList[0].Headers["user"] != "alice" {
+		t.Fatalf("first session=%+v", syncs[0])
+	}
+	if syncs[1].Workload != "deployments/b,deployments/c" || syncs[1].SyncthingGUIAddr != "127.0.0.1:8385" || len(syncs[1].RuleList) != 2 {
+		t.Fatalf("second session=%+v", syncs[1])
+	}
+	if syncs[1].RuleList[0].DstWorkload != "deployments/b-sync" || syncs[1].RuleList[1].DstWorkload != "deployments/c-sync" {
+		t.Fatalf("source/clone mappings=%+v", syncs[1].RuleList)
+	}
 	for i, sync := range syncs {
-		if sync.Workload != wantWorkloads[i] || sync.RuleList[0].DstWorkload != wantClones[i] || sync.SyncthingGUIAddr != wantGUI[i] {
-			t.Fatalf("sync[%d]=%+v", i, sync)
-		}
 		if sync.ConnectionID != "connection" || sync.Namespace != "work" || sync.Cluster != "cluster" || sync.Kubeconfig != "" {
 			t.Fatalf("sync[%d] identity=%+v", i, sync)
 		}
-	}
-	if syncs[0].RuleList[0].Headers["user"] != "alice" || syncs[1].RuleList[0].Headers["user"] != "bob" {
-		t.Fatal("sync sessions shared header state")
+		if sync.RuleList[0].Headers["user"] != []string{"alice", "bob"}[i] {
+			t.Fatalf("sync[%d] headers=%+v", i, sync.RuleList[0].Headers)
+		}
 	}
 }

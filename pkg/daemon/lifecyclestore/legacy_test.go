@@ -177,6 +177,100 @@ func TestMigrateLegacyPreservesConnectionAndSync(t *testing.T) {
 	}
 }
 
+func TestMigrateLegacyConsumesSyncSessionsDeterministically(t *testing.T) {
+	raw := marshalConnectRequest(t, &rpc.ConnectRequest{ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Namespace: "default"})
+	legacy := legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{
+		RequestRaw: raw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", WorkloadNamespace: "default",
+		Sync: &legacySync{
+			WorkloadNamespace: "workloads", ManagerNamespace: "kubevpn", Workloads: []string{"deployments/legacy"},
+			TargetWorkloadNames: map[string]string{"deployments/legacy": "deployments/legacy-sync"}, LocalDir: "/legacy/local", RemoteDir: "/legacy/remote",
+		},
+		SyncSessions: []*legacySync{
+			{
+				SessionID: "session-b", WorkloadNamespace: "workloads", ManagerNamespace: "kubevpn", Headers: map[string]string{"user": "bob"},
+				Workloads: []string{"deployments/a"}, TargetContainer: "app-b", TargetImage: "sync:b",
+				TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"}, OriginKubeconfigPath: "/b/config", LocalDir: "/b/local", RemoteDir: "/b/remote",
+			},
+			{
+				SessionID: "session-a", WorkloadNamespace: "workloads", ManagerNamespace: "kubevpn", Headers: map[string]string{"user": "alice"},
+				Workloads: []string{"deployments/z"}, ExtraRouteInfo: legacyRoute{ExtraCIDR: []string{"10.3.0.0/16"}, ExtraDomain: []string{"sync.test"}, ExtraNodeIP: true},
+				TargetContainer: "app-a", TargetImage: "sync:a", TargetWorkloadNames: map[string]string{"deployments/z": "deployments/z-sync"},
+				OriginKubeconfigPath: "/a/config", LocalDir: "/a/local", RemoteDir: "/a/remote",
+			},
+		},
+	}}}
+
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "config.yaml")
+	newPath := filepath.Join(dir, "resources.yaml")
+	writeLegacyConfig(t, oldPath, legacy)
+	if err := MigrateLegacy(oldPath, newPath); err != nil {
+		t.Fatal(err)
+	}
+	state, err := Read(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	legacyID := lifecycle.StableID("conn-a", "deployments/legacy")
+	if state.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: legacyID}] == nil {
+		t.Fatal("legacy single sync was dropped")
+	}
+	for _, want := range []struct {
+		sessionID string
+		source    string
+		clone     string
+		user      string
+		localDir  string
+	}{
+		{sessionID: "session-a", source: "deployments/z", clone: "deployments/z-sync", user: "alice", localDir: "/a/local"},
+		{sessionID: "session-b", source: "deployments/a", clone: "deployments/a-sync", user: "bob", localDir: "/b/local"},
+	} {
+		sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: want.sessionID}
+		session := state.Resources[sessionKey]
+		if session == nil || session.Owner == nil || session.Owner.ID != "conn-a" || session.ObjectRef.Name != want.source {
+			t.Fatalf("session %s=%+v", want.sessionID, session)
+		}
+		var payload SyncPayload
+		decodeDomainPayload(t, session, "sync", &payload)
+		if payload.SessionID != want.sessionID || payload.Source != want.source || payload.LocalDir != want.localDir || payload.Headers["user"] != want.user ||
+			!reflect.DeepEqual(payload.Workloads, []string{want.source}) || payload.TargetWorkloadNames[want.source] != want.clone || payload.CloneRef.Name != want.clone {
+			t.Fatalf("session payload %s=%+v", want.sessionID, payload)
+		}
+		clone := state.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: want.sessionID}]
+		route := state.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: want.sessionID}]
+		if clone == nil || route == nil || clone.Owner == nil || *clone.Owner != sessionKey || route.Owner == nil || *route.Owner != sessionKey {
+			t.Fatalf("incomplete resources for %s: clone=%+v route=%+v", want.sessionID, clone, route)
+		}
+	}
+	counts := map[lifecycle.Kind]int{}
+	for _, resource := range state.Resources {
+		counts[resource.Key.Kind]++
+	}
+	if counts[lifecycle.KindSyncSession] != 3 || counts[lifecycle.KindSyncClone] != 3 || counts[lifecycle.KindSyncRoute] != 3 {
+		t.Fatalf("migration dropped old or new sessions: %v", counts)
+	}
+	firstOutput, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	legacy.SecondaryConnect[0].SyncSessions[0], legacy.SecondaryConnect[0].SyncSessions[1] = legacy.SecondaryConnect[0].SyncSessions[1], legacy.SecondaryConnect[0].SyncSessions[0]
+	reversedOldPath := filepath.Join(dir, "reversed-config.yaml")
+	reversedNewPath := filepath.Join(dir, "reversed-resources.yaml")
+	writeLegacyConfig(t, reversedOldPath, legacy)
+	if err = MigrateLegacy(reversedOldPath, reversedNewPath); err != nil {
+		t.Fatal(err)
+	}
+	secondOutput, err := os.ReadFile(reversedNewPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstOutput, secondOutput) {
+		t.Fatal("migration output depends on SyncSessions input order")
+	}
+}
+
 func TestMigrateLegacyCreatesSocksFromRawRequest(t *testing.T) {
 	raw := marshalConnectRequest(t, &rpc.ConnectRequest{ConnectionID: "conn-a", EnableSocks: true, SocksListen: "127.0.0.1:0", SocksEgress: true})
 	legacy := legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: raw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn"}}}
@@ -222,6 +316,22 @@ func TestMigrateLegacyRejectsInvalidInputWithoutSideEffects(t *testing.T) {
 		{name: "negative schema", config: &legacyConfig{SchemaVersion: -1, SecondaryConnect: []*legacyRecord{validRecord()}}},
 		{name: "invalid RequestRaw", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: []byte{0xff}, ConnectionID: "conn-a"}}}},
 		{name: "duplicate ConnectionID", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{validRecord(), validRecord()}}},
+		{name: "duplicate identified session", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", SyncSessions: []*legacySync{
+			{SessionID: "shared", WorkloadNamespace: "default", Workloads: []string{"deployments/a"}, TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"}},
+			{SessionID: "shared", WorkloadNamespace: "default", Workloads: []string{"deployments/b"}, TargetWorkloadNames: map[string]string{"deployments/b": "deployments/b-sync"}},
+		}}}}},
+		{name: "duplicate source across legacy and identified sessions", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn",
+			Sync:         &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/web-sync"}},
+			SyncSessions: []*legacySync{{SessionID: "session-new", WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/web-sync-new"}}},
+		}}}},
+		{name: "duplicate source across identified sessions", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", SyncSessions: []*legacySync{
+			{SessionID: "session-a", WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/web-sync-a"}},
+			{SessionID: "session-b", WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/web-sync-b"}},
+		}}}}},
+		{name: "duplicate identified session across connections", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{
+			{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", SyncSessions: []*legacySync{{SessionID: "shared", WorkloadNamespace: "default", Workloads: []string{"deployments/a"}, TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"}}}},
+			{RequestRaw: validRaw, ConnectionID: "conn-b", ManagerNamespace: "kubevpn", SyncSessions: []*legacySync{{SessionID: "shared", WorkloadNamespace: "default", Workloads: []string{"deployments/b"}, TargetWorkloadNames: map[string]string{"deployments/b": "deployments/b-sync"}}}},
+		}}},
 		{name: "duplicate sync source", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web", "deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/web-sync-a"}}}}}},
 		{name: "missing clone target", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{}}}}}},
 		{name: "empty clone target", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": ""}}}}}},

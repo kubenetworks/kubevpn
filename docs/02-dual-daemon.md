@@ -132,7 +132,7 @@ Fields used:
 | `SessionBase.configMapStore` | ConfigMap informer for CIDR caching |
 
 `DataSession.Cleanup()` is ALWAYS the data-plane path — no nil-check needed.
-`DataSession` is NEVER persisted — `OffloadToConfig` maps only concrete `*ConnectOptions` to a disk-only `connectionRecord`. Its `syncRecord` values explicitly copy public sync configuration, never runtime `SyncOptions` or private Kubernetes clients. Legacy `Sync` remains available to migration, while sorted `SyncSessions` records preserve every session ID. Existing JSON names and omission rules are retained; replay still uses RequestRaw with the persisted OwnerID override and does not independently restart sync sessions.
+`DataSession` is NEVER persisted — `OffloadToConfig` maps only concrete `*ConnectOptions` to a disk-only `connectionRecord`. Its `syncRecord` values explicitly copy public sync configuration, never runtime `SyncOptions` or private Kubernetes clients. Legacy `Sync` remains available to migration, while sorted `SyncSessions` records preserve every session ID. Existing JSON names and omission rules are retained. Replay uses RequestRaw with the persisted OwnerID override and reattaches detached `SyncSessions` metadata to the replayed control session without starting Syncthing, initializing sync Kubernetes clients, or recovering runtime workers.
 
 `DataSession` satisfies `Connection` and `DataPlane`, not `ProxyController`.
 Proxy, sync and SOCKS methods are absent. Its status snapshot reads its own

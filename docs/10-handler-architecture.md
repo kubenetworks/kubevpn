@@ -41,9 +41,11 @@ names, null/omitempty behavior, original request bytes, OwnerID, SOCKS, route an
 sync configuration. Legacy `Sync` remains available to migration, and sorted
 `SyncSessions` records preserve every active session ID and detached configuration.
 Only concrete control sessions are persisted. Replay still replays `RequestRaw`
-through Connect and overrides its OwnerID with the stored nonempty owner; it does
-not independently restart sync workloads. SessionLifecycle remains logging-context
-teardown; handler rollback and ConfigMapStore remain session-owned.
+through Connect and overrides its OwnerID with the stored nonempty owner. It then
+reattaches detached `SyncSessions` metadata so the next offload cannot erase it,
+without starting Syncthing, initializing sync Kubernetes clients, or recovering
+runtime workers. SessionLifecycle remains logging-context teardown; handler rollback
+and ConfigMapStore remain session-owned.
 
 ## Session Types — C2-A Split
 

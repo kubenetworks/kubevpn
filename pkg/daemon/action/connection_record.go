@@ -53,6 +53,19 @@ func recordRoute(route handler.ExtraRouteInfo) routeRecord {
 	return routeRecord{ExtraCIDR: slices.Clone(route.ExtraCIDR), ExtraDomain: slices.Clone(route.ExtraDomain), ExtraNodeIP: route.ExtraNodeIP}
 }
 
+func syncOptionsFromRecord(record *syncRecord) *handler.SyncOptions {
+	return &handler.SyncOptions{
+		WorkloadNamespace: record.WorkloadNamespace,
+		Headers:           maps.Clone(record.Headers),
+		Workloads:         slices.Clone(record.Workloads),
+		ExtraRouteInfo: handler.ExtraRouteInfo{
+			ExtraCIDR: slices.Clone(record.ExtraRouteInfo.ExtraCIDR), ExtraDomain: slices.Clone(record.ExtraRouteInfo.ExtraDomain), ExtraNodeIP: record.ExtraRouteInfo.ExtraNodeIP,
+		},
+		TargetContainer: record.TargetContainer, TargetImage: record.TargetImage, TargetWorkloadNames: maps.Clone(record.TargetWorkloadNames),
+		OriginKubeconfigPath: record.OriginKubeconfigPath, LocalDir: record.LocalDir, RemoteDir: record.RemoteDir,
+	}
+}
+
 func recordConnection(c *handler.ConnectOptions) *connectionRecord {
 	record := &connectionRecord{
 		RequestRaw: c.GetRequestRaw(), ManagerNamespace: c.ManagerNamespace,
