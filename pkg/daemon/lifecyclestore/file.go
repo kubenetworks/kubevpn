@@ -88,23 +88,27 @@ func (f *FileStore) Update(fn func(*lifecycle.State) error) error {
 	if err := lifecycle.ValidateState(next); err != nil {
 		return err
 	}
-	disk := diskState{
-		SchemaVersion:       next.SchemaVersion,
-		CurrentConnectionID: next.CurrentConnectionID,
-		StoreRevision:       next.StoreRevision,
+	if err := writeStateFile(f.path, next); err != nil {
+		return err
 	}
-	for _, key := range next.SortedKeys() {
-		disk.Resources = append(disk.Resources, *next.Resources[key])
+	f.state = next
+	return nil
+}
+
+func writeStateFile(path string, state lifecycle.State) error {
+	disk := diskState{
+		SchemaVersion:       state.SchemaVersion,
+		CurrentConnectionID: state.CurrentConnectionID,
+		StoreRevision:       state.StoreRevision,
+	}
+	for _, key := range state.SortedKeys() {
+		disk.Resources = append(disk.Resources, *state.Resources[key])
 	}
 	data, err := json.Marshal(disk)
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(f.path, data); err != nil {
-		return err
-	}
-	f.state = next
-	return nil
+	return atomicWrite(path, data)
 }
 
 func atomicWrite(path string, data []byte) error {
