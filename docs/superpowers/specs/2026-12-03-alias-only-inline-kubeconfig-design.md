@@ -1,7 +1,7 @@
 # Alias-only Inline Kubeconfig 设计
 
 - **日期：** 2026-12-03
-- **状态：** 已与用户确认设计方向，待书面 spec 审阅
+- **状态：** 已并入 `2026-12-03-resource-lifecycle-design.md`，不单独实施
 - **范围：** `--kubeconfig-json` 仅作为 alias 配置语法保留；普通命令不注册该参数
 
 ## 1. 背景
