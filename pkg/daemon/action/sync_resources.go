@@ -442,7 +442,12 @@ func observeExistingSyncClone(ctx context.Context, runtime *syncRuntime, record 
 	if !record.ObjectRef.IsZero() {
 		observation.ObjectRef = record.ObjectRef
 	}
-	info, err := clusterworkload.GetUnstructuredObject(runtime.options.GetFactory(), namespace, target)
+	if isSyncRecoveryObservation(ctx) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, config.ManagerServiceGetTimeout)
+		defer cancel()
+	}
+	info, err := clusterworkload.GetUnstructuredObjectWithContext(ctx, runtime.options.GetFactory(), namespace, target)
 	if err != nil {
 		return observation, err
 	}
@@ -470,9 +475,7 @@ func observeExistingSyncClone(ctx context.Context, runtime *syncRuntime, record 
 		if clientset == nil {
 			return observation, errors.New("sync clone kubernetes client is not initialized")
 		}
-		listCtx, cancel := context.WithTimeout(ctx, config.ManagerServiceGetTimeout)
-		defer cancel()
-		if _, err = clientset.CoreV1().Pods(namespace).List(listCtx, metav1.ListOptions{LabelSelector: selector}); err != nil {
+		if _, err = clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector}); err != nil {
 			return observation, err
 		}
 		// The clone may exist and be Ready, but no Syncthing worker survived the

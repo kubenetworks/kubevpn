@@ -597,7 +597,16 @@ func TestSyncRecoveryCrashMatrix(t *testing.T) {
 	})
 }
 
-func TestSyncRecoveryProductionObserverNoReadyPodsReturnsPromptly(t *testing.T) {
+type productionRecoveryObserverEnv struct {
+	svr          *Server
+	sessionKey   lifecycle.ResourceKey
+	cloneKey     lifecycle.ResourceKey
+	objectRef    lifecycle.ObjectRef
+	podListCalls *int
+}
+
+func newProductionRecoveryObserverEnv(t *testing.T, cloneHandler http.HandlerFunc) *productionRecoveryObserverEnv {
+	t.Helper()
 	saveRestoreDB(t)
 	var podListCalls int
 	mux := http.NewServeMux()
@@ -613,13 +622,16 @@ func TestSyncRecoveryProductionObserverNoReadyPodsReturnsPromptly(t *testing.T) 
 	mux.HandleFunc("/apis/apps/v1", func(w http.ResponseWriter, _ *http.Request) {
 		writeActionSyncJSON(w, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment"}}})
 	})
-	mux.HandleFunc("/apis/apps/v1/namespaces/work/deployments/a-sync", func(w http.ResponseWriter, _ *http.Request) {
-		writeActionSyncJSON(w, &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{
-			Namespace: "work", Name: "a-sync", UID: types.UID("clone-uid"), Labels: map[string]string{
-				config.ManageBy: config.ConfigMapPodTrafficManager, "owner-ref": "a-sync", "origin-workload": "a",
-			},
-		}})
-	})
+	if cloneHandler == nil {
+		cloneHandler = func(w http.ResponseWriter, _ *http.Request) {
+			writeActionSyncJSON(w, &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{
+				Namespace: "work", Name: "a-sync", UID: types.UID("clone-uid"), Labels: map[string]string{
+					config.ManageBy: config.ConfigMapPodTrafficManager, "owner-ref": "a-sync", "origin-workload": "a",
+				},
+			}})
+		}
+	}
+	mux.HandleFunc("/apis/apps/v1/namespaces/work/deployments/a-sync", cloneHandler)
 	mux.HandleFunc("/api/v1/namespaces/work/pods", func(w http.ResponseWriter, _ *http.Request) {
 		podListCalls++
 		writeActionSyncJSON(w, &corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}})
@@ -653,6 +665,7 @@ current-context: context
 	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID}
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
+	objectRef := lifecycle.ObjectRef{Namespace: "work", Name: "a-sync", UID: "clone-uid", Path: "deployments/a-sync"}
 	store, err := lifecyclestore.Open(config.GetLifecycleStorePath())
 	if err != nil {
 		t.Fatal(err)
@@ -662,7 +675,7 @@ current-context: context
 		state.Resources[connectionKey] = &lifecycle.ResourceRecord{Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, Phase: lifecycle.PhaseActive}
 		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive}
 		state.Resources[sessionKey] = &lifecycle.ResourceRecord{Key: sessionKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: lifecycle.DomainRef{Type: "sync", Version: 1, Payload: payload}}
-		state.Resources[cloneKey] = &lifecycle.ResourceRecord{Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: &sessionKey, Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: lifecycle.DomainRef{Type: "sync", Version: 1, Payload: payload}, ObjectRef: lifecycle.ObjectRef{Namespace: "work", Name: "a-sync", UID: "clone-uid", Path: "deployments/a-sync"}}
+		state.Resources[cloneKey] = &lifecycle.ResourceRecord{Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: &sessionKey, Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: lifecycle.DomainRef{Type: "sync", Version: 1, Payload: payload}, ObjectRef: objectRef}
 		state.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}] = &lifecycle.ResourceRecord{Key: lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}, Scope: lifecycle.ScopeCluster, Owner: &sessionKey, Requires: []lifecycle.ResourceKey{dataPlaneKey, managerKey, cloneKey}, Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: lifecycle.DomainRef{Type: "sync", Version: 1, Payload: payload}}
 		return nil
 	}); err != nil {
@@ -680,20 +693,78 @@ current-context: context
 	peer := &metadataRestorePeer{svr: svr}
 	client := recoveryGRPCClient(t, peer)
 	svr.GetClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+	return &productionRecoveryObserverEnv{svr: svr, sessionKey: sessionKey, cloneKey: cloneKey, objectRef: objectRef, podListCalls: &podListCalls}
+}
 
+func TestSyncRecoveryProductionObserverNoReadyPodsReturnsPromptly(t *testing.T) {
+	env := newProductionRecoveryObserverEnv(t, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	svr.RestoreAndReconcile(ctx)
+	env.svr.RestoreAndReconcile(ctx)
 	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
 		t.Fatalf("restart observation waited for Ready pods instead of returning promptly: %v", elapsed)
 	}
-	if podListCalls != 1 {
-		t.Fatalf("restart pod List calls=%d, want one nonblocking observation", podListCalls)
+	if *env.podListCalls != 1 {
+		t.Fatalf("restart pod List calls=%d, want one nonblocking observation", *env.podListCalls)
 	}
-	got := svr.resources.Snapshot().Resources[sessionKey]
+	got := env.svr.resources.Snapshot().Resources[env.sessionKey]
 	if got == nil || got.Phase != lifecycle.PhaseActive || got.Health != lifecycle.HealthUnhealthy {
 		t.Fatalf("observed session=%+v, want Active/Unhealthy", got)
+	}
+}
+
+func TestSyncRecoveryProductionObserverBlockingCloneGetHonorsContext(t *testing.T) {
+	cloneGetStarted := make(chan struct{})
+	releaseCloneGet := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCloneGet) }) }
+	defer release()
+	env := newProductionRecoveryObserverEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		startOnce.Do(func() { close(cloneGetStarted) })
+		select {
+		case <-r.Context().Done():
+			return
+		case <-releaseCloneGet:
+			http.Error(w, "released broken request", http.StatusInternalServerError)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	started := time.Now()
+	go func() {
+		env.svr.RestoreAndReconcile(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		// The old builder used context.TODO for discovery/GET. Release its HTTP
+		// handler and join recovery before reporting the regression.
+		release()
+		<-done
+		t.Fatal("blocking clone retrieval ignored the recovery context")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("blocking clone retrieval returned too late: %v", elapsed)
+	}
+	select {
+	case <-cloneGetStarted:
+	default:
+		t.Fatal("test did not exercise clone retrieval")
+	}
+	snapshot := env.svr.resources.Snapshot()
+	clone := snapshot.Resources[env.cloneKey]
+	if clone == nil || clone.ObjectRef != env.objectRef {
+		t.Fatalf("clone ObjectRef changed after canceled observation: %+v", clone)
+	}
+	session := snapshot.Resources[env.sessionKey]
+	if session == nil || session.Phase != lifecycle.PhaseActive || session.Health != lifecycle.HealthUnhealthy || session.LastError == "" {
+		t.Fatalf("canceled observation session=%+v, want Active/Unhealthy with retained error", session)
+	}
+	if *env.podListCalls != 0 {
+		t.Fatalf("pod List ran after canceled clone retrieval: %d", *env.podListCalls)
 	}
 }
 
