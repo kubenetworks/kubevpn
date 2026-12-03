@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
 
@@ -247,11 +248,16 @@ func adoptSyncClone(runtime *syncRuntime, source string, clone *lifecycle.Resour
 	}
 	target := clone.ObjectRef.Path
 	if target == "" && clone.ObjectRef.Name != "" {
-		kind := source
-		if slash := strings.Index(kind, "/"); slash >= 0 {
-			kind = kind[:slash]
+		if resource, name, found := strings.Cut(clone.ObjectRef.Name, "/"); found && resource != "" && name != "" && !strings.Contains(name, "/") {
+			// Legacy CloneRef.Name sometimes retained the complete resource/name.
+			target = clone.ObjectRef.Name
+		} else if !strings.Contains(clone.ObjectRef.Name, "/") {
+			kind := source
+			if slash := strings.Index(kind, "/"); slash >= 0 {
+				kind = kind[:slash]
+			}
+			target = kind + "/" + clone.ObjectRef.Name
 		}
-		target = kind + "/" + clone.ObjectRef.Name
 	}
 	if target == "" {
 		return
@@ -420,6 +426,17 @@ func (svr *Server) observeSyncResource(ctx context.Context, record *lifecycle.Re
 	return observeExistingSyncClone(ctx, runtime, record, payload.WorkloadNamespace, target)
 }
 
+type syncRecoveryObservationKey struct{}
+
+func withSyncRecoveryObservation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, syncRecoveryObservationKey{}, true)
+}
+
+func isSyncRecoveryObservation(ctx context.Context) bool {
+	recovering, _ := ctx.Value(syncRecoveryObservationKey{}).(bool)
+	return recovering
+}
+
 func observeExistingSyncClone(ctx context.Context, runtime *syncRuntime, record *lifecycle.ResourceRecord, namespace, target string) (lifecycle.Observation, error) {
 	observation := syncCloneReference(namespace, target)
 	if !record.ObjectRef.IsZero() {
@@ -447,6 +464,22 @@ func observeExistingSyncClone(ctx context.Context, runtime *syncRuntime, record 
 	if originName == "" || cloneName == "" || labelsMap[config.ManageBy] != config.ConfigMapPodTrafficManager {
 		return observation, errors.New("sync clone generated labels are incomplete")
 	}
+	selector := fields.SelectorFromSet(handler.SyncPodSelectorLabels(originName, cloneName)).String()
+	if isSyncRecoveryObservation(ctx) {
+		clientset := runtime.options.GetClientset()
+		if clientset == nil {
+			return observation, errors.New("sync clone kubernetes client is not initialized")
+		}
+		listCtx, cancel := context.WithTimeout(ctx, config.ManagerServiceGetTimeout)
+		defer cancel()
+		if _, err = clientset.CoreV1().Pods(namespace).List(listCtx, metav1.ListOptions{LabelSelector: selector}); err != nil {
+			return observation, err
+		}
+		// The clone may exist and be Ready, but no Syncthing worker survived the
+		// user-daemon restart. Startup observes once and never waits for readiness.
+		observation.Health = lifecycle.HealthUnhealthy
+		return observation, nil
+	}
 	waitReady := runtime.waitReady
 	if waitReady == nil {
 		waitReady = func(ctx context.Context, selector string) error {
@@ -457,7 +490,7 @@ func observeExistingSyncClone(ctx context.Context, runtime *syncRuntime, record 
 			return clusterworkload.WaitPodReady(ctx, clientset.CoreV1(), namespace, selector, "")
 		}
 	}
-	if err = waitReady(ctx, fields.SelectorFromSet(handler.SyncPodSelectorLabels(originName, cloneName)).String()); err != nil {
+	if err = waitReady(ctx, selector); err != nil {
 		return observation, err
 	}
 	observation.Health = lifecycle.HealthHealthy

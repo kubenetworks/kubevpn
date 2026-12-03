@@ -215,6 +215,9 @@ func (svr *Server) restoreSyncRuntimes(ctx context.Context) error {
 			options = syncOptionsFromPayload(payload)
 		}
 		options.Workloads = []string{payload.Source}
+		// Legacy payloads repeat the complete historical source→clone map in each
+		// per-source record. Rebuild ownership only from this session's graph refs.
+		options.TargetWorkloadNames = map[string]string{}
 		if options.WorkloadNamespace == "" {
 			options.WorkloadNamespace = payload.WorkloadNamespace
 		}
@@ -253,8 +256,10 @@ func (svr *Server) restoreSyncRuntimes(ctx context.Context) error {
 		}
 		runtime := &syncRuntime{options: options, controller: controller, session: sourceSession, image: request.GetImage()}
 		clone := snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: key.ID}]
-		adoptSyncClone(runtime, payload.Source, clone)
-		if options.TargetWorkloadNames[payload.Source] == "" && !payload.CloneRef.IsZero() {
+		if clone != nil && clone.Phase != lifecycle.PhaseRemoved {
+			adoptSyncClone(runtime, payload.Source, clone)
+		}
+		if (clone == nil || clone.Phase != lifecycle.PhaseRemoved) && options.TargetWorkloadNames[payload.Source] == "" && !payload.CloneRef.IsZero() {
 			adoptSyncClone(runtime, payload.Source, &lifecycle.ResourceRecord{ObjectRef: payload.CloneRef, Phase: lifecycle.PhaseActive})
 		}
 		control.SetSyncSession(key.ID, options)
@@ -326,7 +331,7 @@ func (svr *Server) recoverSyncResources(ctx context.Context) error {
 			if child == nil || child.Phase == lifecycle.PhaseRemoved {
 				continue
 			}
-			observation, err := resources.Observe(ctx, childKey)
+			observation, err := resources.Observe(withSyncRecoveryObservation(ctx), childKey)
 			observations[childKey] = observation
 			if err != nil {
 				observationErrs = append(observationErrs, fmt.Errorf("observe %s: %w", childKey.String(), err))

@@ -95,7 +95,13 @@ func selectSyncSessions(snapshot lifecycle.State, connectionID string, options m
 }
 
 func matchesSyncSession(workload string, payload lifecyclestore.SyncPayload, clone *lifecycle.ResourceRecord, options *handler.SyncOptions) bool {
-	if workload == payload.Source || slices.Contains(payload.Workloads, workload) || workload == payload.CloneRef.Path || workload == payload.CloneRef.Name {
+	if workload == payload.Source || workload == payload.CloneRef.Path || workload == payload.CloneRef.Name {
+		return true
+	}
+	// A legacy multi-source payload repeats all historical sources and targets.
+	// Only new per-source payloads may use the original request alias; canonical
+	// legacy sources were matched above without consulting the shared list.
+	if len(payload.Workloads) == 1 && slices.Contains(payload.Workloads, workload) {
 		return true
 	}
 	if clone != nil && (workload == clone.ObjectRef.Path || workload == clone.ObjectRef.Name) {
@@ -111,10 +117,8 @@ func matchesSyncSession(workload string, payload lifecyclestore.SyncPayload, clo
 			}
 		}
 	}
-	for source, target := range payload.TargetWorkloadNames {
-		if workload == source || workload == target {
-			return true
-		}
+	if target := payload.TargetWorkloadNames[payload.Source]; target != "" && workload == target {
+		return true
 	}
 	return false
 }

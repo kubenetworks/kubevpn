@@ -13,14 +13,17 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"gopkg.in/natefinch/lumberjack.v2"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/resourceadapter"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
@@ -139,6 +142,33 @@ func (e *syncRecoveryEnv) restartWithoutSyncthing() {
 	if err := e.svr.OffloadToConfig(); err != nil {
 		e.t.Fatal(err)
 	}
+	e.restartFromPersistedState()
+}
+
+func (e *syncRecoveryEnv) restartStoreOnly() {
+	e.t.Helper()
+	if err := e.svr.OffloadToConfig(); err != nil {
+		e.t.Fatal(err)
+	}
+	data, err := os.ReadFile(config.GetDBPath())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	conf := decodePersistedConfig(e.t, data)
+	for _, record := range conf.SecondaryConnect {
+		record.Sync = nil
+		record.SyncSessions = nil
+	}
+	encoded, err := json.Marshal(&conf)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	writeDBFile(e.t, encoded)
+	e.restartFromPersistedState()
+}
+
+func (e *syncRecoveryEnv) restartFromPersistedState() {
+	e.t.Helper()
 	next := &Server{LogFile: &lumberjack.Logger{Filename: filepath.Join(e.t.TempDir(), "sync-restart.log")}, resources: e.manager, resourceStore: e.store}
 	e.t.Cleanup(func() { _ = next.LogFile.Close() })
 	peer := &metadataRestorePeer{svr: next}
@@ -398,6 +428,84 @@ func TestSyncRecoveryRetainsCloneDeletionOwnership(t *testing.T) {
 	}
 }
 
+func TestSyncRecoveryStoreOnlyLegacyMultiSourceIsolation(t *testing.T) {
+	env := newSyncRecoveryEnv(t)
+	if err := env.sync("deployments/a", "deployments/b"); err != nil {
+		t.Fatal(err)
+	}
+	allTargets := map[string]string{"deployments/a": "deployments/a-sync", "deployments/b": "deployments/b-sync"}
+	if err := env.store.Update(func(state *lifecycle.State) error {
+		for _, key := range state.SortedKeys() {
+			if key.Kind != lifecycle.KindSyncSession {
+				continue
+			}
+			payload := actionSyncPayload(t, state.Resources[key])
+			// Legacy migration retained the complete historical map in every
+			// per-source payload; recovery must not copy that map into each runtime.
+			payload.TargetWorkloadNames = allTargets
+			payload.Workloads = []string{"deployments/a", "deployments/b"}
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				return err
+			}
+			state.Resources[key].DomainRef.Payload = raw
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.restartStoreOnly()
+	if got := env.sessionCount(); got != 2 {
+		t.Fatalf("store-only restored sessions=%d", got)
+	}
+	if err := env.unsync("deployments/a"); err != nil {
+		t.Fatal(err)
+	}
+	if env.cloneExists("deployments/a") {
+		t.Fatal("unsync A retained its clone")
+	}
+	if !env.cloneExists("deployments/b") || !env.routeExists("deployments/b") || env.sessionCount() != 1 {
+		t.Fatal("store-only legacy unsync A affected B")
+	}
+}
+
+func TestSyncRecoveryCanonicalLegacyCloneRefWithoutCloneChild(t *testing.T) {
+	env := newSyncRecoveryEnv(t)
+	if err := env.sync("deployments/a"); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "deployments/a")
+	if err := env.store.Update(func(state *lifecycle.State) error {
+		sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+		payload := actionSyncPayload(t, state.Resources[sessionKey])
+		payload.TargetWorkloadNames = map[string]string{}
+		payload.CloneRef = lifecycle.ObjectRef{Namespace: "work", Name: "deployments/a-sync"}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		state.Resources[sessionKey].DomainRef.Payload = raw
+		delete(state.Resources, lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID})
+		delete(state.Resources, lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.restartStoreOnly()
+	options := env.control.GetSyncSessions()[sessionID]
+	if options == nil {
+		t.Fatal("legacy CloneRef-only session was not restored")
+	}
+	if got := options.TargetWorkloadNames["deployments/a"]; got != "deployments/a-sync" {
+		t.Fatalf("normalized clone target=%q", got)
+	}
+	options.SetRouteController(&recoveryRouteController{env: env})
+	cleanupConnection(context.Background(), env.control)
+	if env.cloneExists("deployments/a") || env.sessionCount() != 0 {
+		t.Fatal("legacy CloneRef cleanup did not delete the actual clone")
+	}
+}
+
 func TestSyncRecoveryCrashMatrix(t *testing.T) {
 	t.Run("EnsureClone retains no duplicate and preserves B", func(t *testing.T) {
 		env := newSyncRecoveryEnv(t)
@@ -487,6 +595,106 @@ func TestSyncRecoveryCrashMatrix(t *testing.T) {
 			t.Fatal("A NotFound recovery affected B")
 		}
 	})
+}
+
+func TestSyncRecoveryProductionObserverNoReadyPodsReturnsPromptly(t *testing.T) {
+	saveRestoreDB(t)
+	var podListCalls int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIVersions{Versions: []string{"v1"}})
+	})
+	mux.HandleFunc("/api/v1", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{{Name: "pods", Namespaced: true, Kind: "Pod"}}})
+	})
+	mux.HandleFunc("/apis", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIGroupList{Groups: []metav1.APIGroup{{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}}}})
+	})
+	mux.HandleFunc("/apis/apps/v1", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment"}}})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/work/deployments/a-sync", func(w http.ResponseWriter, _ *http.Request) {
+		writeActionSyncJSON(w, &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{
+			Namespace: "work", Name: "a-sync", UID: types.UID("clone-uid"), Labels: map[string]string{
+				config.ManageBy: config.ConfigMapPodTrafficManager, "owner-ref": "a-sync", "origin-workload": "a",
+			},
+		}})
+	})
+	mux.HandleFunc("/api/v1/namespaces/work/pods", func(w http.ResponseWriter, _ *http.Request) {
+		podListCalls++
+		writeActionSyncJSON(w, &corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	kubeconfig := `apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster:
+    server: ` + server.URL + `
+contexts:
+- name: context
+  context:
+    cluster: cluster
+    namespace: work
+current-context: context
+`
+	connectionID := actionSyncConnectionID
+	sessionID := lifecycle.StableID(connectionID, "deployments/a")
+	payload, err := json.Marshal(lifecyclestore.SyncPayload{
+		WorkloadNamespace: "work", Workloads: []string{"deployments/a"}, Source: "deployments/a", SourceUID: "source-uid", SessionID: sessionID,
+		TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
+	managerKey := lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager}
+	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID}
+	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
+	store, err := lifecyclestore.Open(config.GetLifecycleStorePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Update(func(state *lifecycle.State) error {
+		state.Resources[managerKey] = &lifecycle.ResourceRecord{Key: managerKey, Scope: lifecycle.ScopeCluster, Phase: lifecycle.PhaseActive}
+		state.Resources[connectionKey] = &lifecycle.ResourceRecord{Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, Phase: lifecycle.PhaseActive}
+		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive}
+		state.Resources[sessionKey] = &lifecycle.ResourceRecord{Key: sessionKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: lifecycle.DomainRef{Type: "sync", Version: 1, Payload: payload}}
+		state.Resources[cloneKey] = &lifecycle.ResourceRecord{Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: &sessionKey, Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: lifecycle.DomainRef{Type: "sync", Version: 1, Payload: payload}, ObjectRef: lifecycle.ObjectRef{Namespace: "work", Name: "a-sync", UID: "clone-uid", Path: "deployments/a-sync"}}
+		state.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}] = &lifecycle.ResourceRecord{Key: lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}, Scope: lifecycle.ScopeCluster, Owner: &sessionKey, Requires: []lifecycle.ResourceKey{dataPlaneKey, managerKey, cloneKey}, Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: lifecycle.DomainRef{Type: "sync", Version: 1, Payload: payload}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: connectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: kubeconfig})
+	encoded, err := json.Marshal(&Config{SchemaVersion: currentConfigSchemaVersion, SecondaryConnect: []*connectionRecord{{ConnectionID: connectionID, OwnerID: "owner", RequestRaw: raw}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeDBFile(t, encoded)
+	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "production-observer.log")}
+	t.Cleanup(func() { _ = logFile.Close() })
+	svr := &Server{LogFile: logFile}
+	peer := &metadataRestorePeer{svr: svr}
+	client := recoveryGRPCClient(t, peer)
+	svr.GetClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	svr.RestoreAndReconcile(ctx)
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("restart observation waited for Ready pods instead of returning promptly: %v", elapsed)
+	}
+	if podListCalls != 1 {
+		t.Fatalf("restart pod List calls=%d, want one nonblocking observation", podListCalls)
+	}
+	got := svr.resources.Snapshot().Resources[sessionKey]
+	if got == nil || got.Phase != lifecycle.PhaseActive || got.Health != lifecycle.HealthUnhealthy {
+		t.Fatalf("observed session=%+v, want Active/Unhealthy", got)
+	}
 }
 
 func TestSyncRecoveryIncompleteStoreSkipsDestructiveReconcile(t *testing.T) {
