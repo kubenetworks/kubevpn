@@ -292,8 +292,12 @@ The shared TrafficManager is a `Requires` dependency, not an owned child, so ord
 disconnect never deletes it. A failed child remains `CleanupPending`; any failed dependent
 that still requires DataPlane blocks its root disconnect. Once SyncRoute is removed, an
 independent SyncClone failure does not prevent DataPlane removal. Connection and sync runtime
-metadata remain available for a later disconnect retry. Root cleanup errors are returned to
-the user adapter, and a failed root DataSession remains registered for that retry.
+metadata remain available for a later disconnect retry. After a partial multi-connection
+disconnect, the legacy replay snapshot is still rewritten: completed connections are excluded
+and failed connections remain persisted. Finalization follows Removed Store ownership, so even
+an unpublished sync runtime releases its public metadata, worker session, and last shared parent.
+Root cleanup errors are returned to the user adapter, and a failed root DataSession remains
+registered for that retry.
 
 Note: TUN IP is NOT explicitly released — DHCP lease expiry handles reclaim.
 

@@ -18,9 +18,12 @@ import (
 
 // Disconnect handles the Disconnect RPC, tearing down VPN tunnel(s).
 func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
+	graphRemovalSucceeded := false
 	if !svr.IsSudo {
 		defer func() {
-			if err == nil {
+			// A partial --all success must still remove completed connections from
+			// legacy replay state. Failed graphs remain registered and persisted.
+			if err == nil || graphRemovalSucceeded {
 				if persistErr := svr.OffloadToConfig(); persistErr != nil {
 					plog.G(resp.Context()).Errorf("Failed to persist connections: %v", persistErr)
 				}
@@ -94,6 +97,7 @@ func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
 			continue
 		}
 		svr.finishConnectionGraphRemoval(id)
+		graphRemovalSucceeded = true
 	}
 	if err = errors.Join(errs...); err != nil {
 		return err
@@ -137,18 +141,32 @@ func (svr *Server) disconnectTargets(ctx context.Context, req *rpc.DisconnectReq
 }
 
 // finishConnectionGraphRemoval drops runtime references only after the complete
-// graph is Removed. In particular, it never calls Cleanup a second time.
+// graph is Removed. Store ownership includes private, never-published runtimes.
+// In particular, this function never calls Cleanup a second time.
 func (svr *Server) finishConnectionGraphRemoval(connectionID string) {
 	connection, _ := svr.registry.find(connectionID)
-	if controller, ok := connection.(handler.ProxyController); ok {
-		snapshot := svr.resources.Snapshot()
+	controller, hasController := connection.(handler.ProxyController)
+	snapshot := svr.resources.Snapshot()
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
+	removedSessions := map[string]struct{}{}
+	for key, record := range snapshot.Resources {
+		if key.Kind == lifecycle.KindSyncSession && record.Phase == lifecycle.PhaseRemoved && record.Owner != nil && *record.Owner == connectionKey {
+			removedSessions[key.ID] = struct{}{}
+		}
+	}
+	if hasController {
 		for sessionID := range controller.GetSyncSessions() {
 			record := snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}]
 			if record == nil || record.Phase == lifecycle.PhaseRemoved {
-				controller.RemoveSyncSession(sessionID)
-				svr.removeSyncRuntime(sessionID)
+				removedSessions[sessionID] = struct{}{}
 			}
 		}
+	}
+	for sessionID := range removedSessions {
+		if hasController {
+			controller.RemoveSyncSession(sessionID)
+		}
+		svr.removeSyncRuntime(sessionID)
 	}
 	svr.registry.removeByID(connectionID)
 }

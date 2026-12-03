@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"sigs.k8s.io/yaml"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
@@ -92,6 +94,62 @@ func TestDisconnectKeepsDataPlaneWhenRouteCleanupFails(t *testing.T) {
 	}
 	if !env.ConnectionExists("conn-b") || env.svr.getSyncRuntime(env.sessionID) == nil {
 		t.Fatal("route failure lost retry runtime metadata")
+	}
+}
+
+func TestDisconnectGraphAllPersistsPartialSuccess(t *testing.T) {
+	env := newConnectedSyncEnv(t, "conn-a")
+	failedRoute := env.addConnectionForPartialDisconnect("conn-b")
+	env.Adapters.SetDeleteErrorFor(lifecycle.KindSyncRoute, failedRoute.ID, errors.New("conn-b route cleanup failed"))
+	if err := env.svr.OffloadToConfig(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.DisconnectAll(); err == nil {
+		t.Fatal("missing partial disconnect error")
+	}
+	if env.ConnectionExists("conn-a") {
+		t.Fatal("completed connection remains in the runtime registry")
+	}
+	if !env.ConnectionExists("conn-b") {
+		t.Fatal("failed connection lost its runtime retry handle")
+	}
+	if got := env.ResourcePhase(lifecycle.KindConnection, "conn-b"); got != lifecycle.PhaseCleanupPending {
+		t.Fatalf("failed connection phase = %s, want CleanupPending", got)
+	}
+	ids := persistedConnectionIDs(t)
+	if slices.Contains(ids, "conn-a") || !slices.Contains(ids, "conn-b") {
+		t.Fatalf("legacy persisted connections = %v, want only failed conn-b", ids)
+	}
+}
+
+func TestDisconnectGraphRemovesUnpublishedSyncRuntimeAndParent(t *testing.T) {
+	env := newConnectedSyncEnv(t, "conn-private")
+	// A partially-created graph can have private runtime ownership before the
+	// public control-session map is published.
+	env.control.RemoveSyncSession(env.sessionID)
+	runtime := env.svr.getSyncRuntime(env.sessionID)
+	if runtime == nil {
+		t.Fatal("test runtime was not retained")
+	}
+	parent := NewSessionLifecycle(nil)
+	t.Cleanup(parent.Teardown)
+	runtime.parent = parent
+
+	if err := env.Disconnect("conn-private"); err != nil {
+		t.Fatal(err)
+	}
+	if env.ConnectionExists("conn-private") {
+		t.Fatal("successful disconnect retained the connection")
+	}
+	if got := env.svr.getSyncRuntime(env.sessionID); got != nil {
+		t.Fatal("successful disconnect retained unpublished sync runtime ownership")
+	}
+	if parent.Ctx.Err() == nil {
+		t.Fatal("successful disconnect retained the shared session/SSH parent")
+	}
+	if runtime.session.Ctx.Err() == nil {
+		t.Fatal("successful disconnect retained the source session")
 	}
 }
 
@@ -356,8 +414,9 @@ type disconnectGraphEnv struct {
 }
 
 type disconnectGraphAdapters struct {
-	mu          sync.Mutex
-	deleteError map[lifecycle.Kind]error
+	mu             sync.Mutex
+	deleteError    map[lifecycle.Kind]error
+	deleteErrorFor map[lifecycle.ResourceKey]error
 }
 
 func (a *disconnectGraphAdapters) SetDeleteError(kind lifecycle.Kind, err error) {
@@ -370,21 +429,34 @@ func (a *disconnectGraphAdapters) SetDeleteError(kind lifecycle.Kind, err error)
 	a.deleteError[kind] = err
 }
 
-func (a *disconnectGraphAdapters) deleteFailure(kind lifecycle.Kind) error {
+func (a *disconnectGraphAdapters) SetDeleteErrorFor(kind lifecycle.Kind, id string, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.deleteError[kind]
+	key := lifecycle.ResourceKey{Kind: kind, ID: id}
+	if err == nil {
+		delete(a.deleteErrorFor, key)
+		return
+	}
+	a.deleteErrorFor[key] = err
+}
+
+func (a *disconnectGraphAdapters) deleteFailure(key lifecycle.ResourceKey) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.deleteErrorFor[key]; err != nil {
+		return err
+	}
+	return a.deleteError[key.Kind]
 }
 
 type disconnectGraphAdapter struct {
 	lifecycle.Adapter
-	kind lifecycle.Kind
-	env  *disconnectGraphEnv
+	env *disconnectGraphEnv
 }
 
 func (a disconnectGraphAdapter) Delete(ctx context.Context, record *lifecycle.ResourceRecord) error {
 	err := a.Adapter.Delete(ctx, record)
-	if injected := a.env.Adapters.deleteFailure(a.kind); injected != nil {
+	if injected := a.env.Adapters.deleteFailure(record.Key); injected != nil {
 		return injected
 	}
 	return err
@@ -444,7 +516,7 @@ func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv 
 	env := &disconnectGraphEnv{
 		t: t, store: store, sessionID: lifecycle.StableID(connectionID, "deployments/web"),
 		managerKey: lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager},
-		Adapters:   &disconnectGraphAdapters{deleteError: map[lifecycle.Kind]error{}},
+		Adapters:   &disconnectGraphAdapters{deleteError: map[lifecycle.Kind]error{}, deleteErrorFor: map[lifecycle.ResourceKey]error{}},
 	}
 	control := &handler.ConnectOptions{
 		ConnectionID: connectionID, OwnerID: "owner-" + connectionID,
@@ -496,9 +568,9 @@ func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv 
 			}
 			return err
 		},
-		StopWorkers: func(context.Context, *lifecycle.ResourceRecord) error {
+		StopWorkers: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
 			env.record("stop-sync-workers")
-			return nil
+			return env.svr.stopSyncWorkers(ctx, record)
 		},
 	}
 	adapters := map[lifecycle.Kind]lifecycle.Adapter{
@@ -512,8 +584,11 @@ func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv 
 			ObserveFunc: storedDisconnectObservation,
 		},
 		lifecycle.KindManagedSOCKS: resourceadapter.ManagedSOCKS{
-			Stop: func(context.Context, *lifecycle.ResourceRecord) error {
-				control.ReplaceSocksStop(nil)
+			Stop: func(_ context.Context, record *lifecycle.ResourceRecord) error {
+				connection, _ := env.svr.registry.find(record.Key.ID)
+				if control, ok := connection.(*handler.ConnectOptions); ok {
+					control.ReplaceSocksStop(nil)
+				}
 				return nil
 			},
 			ObserveFunc: storedDisconnectObservation,
@@ -523,7 +598,7 @@ func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv 
 		lifecycle.KindSyncRoute:   resourceadapter.SyncRouteAdapter{Hooks: hooks},
 	}
 	for kind, adapter := range adapters {
-		adapters[kind] = disconnectGraphAdapter{Adapter: adapter, kind: kind, env: env}
+		adapters[kind] = disconnectGraphAdapter{Adapter: adapter, env: env}
 	}
 	env.svr.resources = lifecycle.NewManager(store, adapters)
 
@@ -540,6 +615,14 @@ func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv 
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: env.sessionID}
 	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: env.sessionID}
 	routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: env.sessionID}
+	syncPayloadJSON, err := json.Marshal(lifecyclestore.SyncPayload{
+		WorkloadNamespace: "work", ManagerNamespace: "manager", Workloads: []string{"deployments/web"},
+		Source: "deployments/web", SourceUID: "source-uid", SessionID: env.sessionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncDomain := lifecycle.DomainRef{Type: "sync", Version: 1, Payload: syncPayloadJSON}
 	if err = store.Update(func(state *lifecycle.State) error {
 		state.Resources[env.managerKey] = &lifecycle.ResourceRecord{
 			Key: env.managerKey, Scope: lifecycle.ScopeCluster, Phase: lifecycle.PhaseActive,
@@ -561,14 +644,14 @@ func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv 
 			Requires: []lifecycle.ResourceKey{dataPlaneKey}, Phase: lifecycle.PhaseActive,
 		}
 		state.Resources[sessionKey] = &lifecycle.ResourceRecord{
-			Key: sessionKey, Scope: lifecycle.ScopeDaemon, Owner: resourceKeyPointer(connectionKey), Phase: lifecycle.PhaseActive,
+			Key: sessionKey, Scope: lifecycle.ScopeDaemon, Owner: resourceKeyPointer(connectionKey), Phase: lifecycle.PhaseActive, DomainRef: syncDomain,
 		}
 		state.Resources[cloneKey] = &lifecycle.ResourceRecord{
-			Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: resourceKeyPointer(sessionKey), Phase: lifecycle.PhaseActive,
+			Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: resourceKeyPointer(sessionKey), Phase: lifecycle.PhaseActive, DomainRef: syncDomain,
 			ObjectRef: lifecycle.ObjectRef{Namespace: "work", Name: "web-sync", UID: "clone-uid", Path: "deployments/web-sync"},
 		}
 		state.Resources[routeKey] = &lifecycle.ResourceRecord{
-			Key: routeKey, Scope: lifecycle.ScopeCluster, Owner: resourceKeyPointer(sessionKey),
+			Key: routeKey, Scope: lifecycle.ScopeCluster, Owner: resourceKeyPointer(sessionKey), DomainRef: syncDomain,
 			Requires: []lifecycle.ResourceKey{dataPlaneKey, env.managerKey, cloneKey}, Phase: lifecycle.PhaseActive,
 		}
 		return nil
@@ -576,6 +659,57 @@ func newConnectedSyncEnv(t *testing.T, connectionID string) *disconnectGraphEnv 
 		t.Fatal(err)
 	}
 	return env
+}
+
+func (e *disconnectGraphEnv) addConnectionForPartialDisconnect(connectionID string) lifecycle.ResourceKey {
+	e.t.Helper()
+	control := &handler.ConnectOptions{
+		ConnectionID: connectionID, OwnerID: "owner-" + connectionID,
+		ManagerNamespace: "manager", WorkloadNamespace: "work",
+	}
+	e.svr.registry.add(control, false)
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
+	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID}
+	routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: "partial-route-" + connectionID}
+	if err := e.store.Update(func(state *lifecycle.State) error {
+		state.Resources[connectionKey] = &lifecycle.ResourceRecord{
+			Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{e.managerKey},
+			Phase: lifecycle.PhaseActive, RecoveryPolicy: lifecycle.Recreate,
+		}
+		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{
+			Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: resourceKeyPointer(connectionKey), Phase: lifecycle.PhaseActive,
+		}
+		state.Resources[routeKey] = &lifecycle.ResourceRecord{
+			Key: routeKey, Scope: lifecycle.ScopeCluster, Owner: resourceKeyPointer(connectionKey),
+			Requires: []lifecycle.ResourceKey{dataPlaneKey, e.managerKey}, Phase: lifecycle.PhaseActive,
+		}
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return routeKey
+}
+
+func persistedConnectionIDs(t *testing.T) []string {
+	t.Helper()
+	content, err := os.ReadFile(config.GetDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonContent, err := yaml.YAMLToJSON(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted Config
+	if err = json.Unmarshal(jsonContent, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(persisted.SecondaryConnect))
+	for _, record := range persisted.SecondaryConnect {
+		ids = append(ids, record.ConnectionID)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 func resourceKeyPointer(key lifecycle.ResourceKey) *lifecycle.ResourceKey { return &key }
@@ -588,6 +722,14 @@ func (e *disconnectGraphEnv) Disconnect(connectionID string) error {
 	return e.svr.Disconnect(&disconnectGraphStream{
 		ctx: context.Background(),
 		req: &rpc.DisconnectRequest{ConnectionID: &connectionID},
+	})
+}
+
+func (e *disconnectGraphEnv) DisconnectAll() error {
+	all := true
+	return e.svr.Disconnect(&disconnectGraphStream{
+		ctx: context.Background(),
+		req: &rpc.DisconnectRequest{All: &all},
 	})
 }
 
