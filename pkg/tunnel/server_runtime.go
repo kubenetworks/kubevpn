@@ -18,7 +18,10 @@ type Router struct {
 func NewRouter() *Router {
 	table := &routeTable{routes: make(map[string]*ConnList)}
 	writer := &routeWriter{table: table}
-	peers := &peerRegistry{table: table, writer: writer, clients: make(map[string]*clientStack)}
+	peers := &peerRegistry{
+		table: table, writer: writer, clients: make(map[string]*clientStack),
+		missingRoutes: newMissingRouteResponder(),
+	}
 	peers.resources = newResourceController(defaultResourceBudgetConfig(), &peers.drops)
 	table.peers = peers
 	return &Router{serverRuntime: &serverRuntime{

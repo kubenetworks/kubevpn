@@ -197,6 +197,24 @@ only (no I/O, logging, or hub reentry). The registry is started with the service
 do not register routes. See [48](48-shared-server-gvisor-stack.md) for grace epochs and
 [08](08-heartbeat-health.md) for read/write deadlines.
 
+### Missing Client Routes Fail Closed
+
+A destination in `config.CIDR`/`config.CIDR6` without a registered client route is never
+injected into the source client's server-side gVisor stack. This prevents promiscuous,
+spoofing-capable stacks from answering on behalf of released or nonexistent interIPs.
+The real VPN gateway remains an exception so registration and application gateway echoes
+continue to work; its historical non-ICMP no-route drop behavior is unchanged.
+
+A service-owned `missingRouteResponder`, shared by every listener on a `Router`, can return
+an independently allocated `packetTypeToTUN` ICMP host/address unreachable on the incoming
+data conn. IPv4 responses source from `RouterIP` (type 3/code 1); IPv6 responses source from
+`RouterIP6` (type 1/code 3). TCP, UDP and directly identifiable echo requests are eligible;
+ICMP errors, non-first fragments, non-VPN sources and unparsed IPv6 extension chains are
+drop-only. A shared 32-response/second, burst-32 token bucket limits notifications. Rate
+limiting never changes the requirement to drop the original. Response construction copies
+the invoking bytes before the original is released; write failures are not retried on another
+connection and never replay a partial frame.
+
 ## 7. Protocol Encapsulation
 
 ### 7.1 Datagram framing (`pkg/internal/wire/conn.go`)

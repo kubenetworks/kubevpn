@@ -123,7 +123,7 @@ func (h *gvisorTCPHandler) readFromTCPConnWriteToEndpoint(ctx context.Context, c
 }
 
 // dispatchServerDataPacket consumes packet and preserves the server routing
-// priority: direct client route, no-route cluster drop, gVisor, then TUN bridge.
+// priority: direct client route, no-route VPN drop, gVisor, then TUN bridge.
 // It returns false when the connection read loop must terminate.
 func (h *gvisorTCPHandler) dispatchServerDataPacket(ctx context.Context, conn net.Conn, packet *packet, inject, routeStage, tunEnqueue *datapathStage) bool {
 	read := packet.length
@@ -159,6 +159,7 @@ func (h *gvisorTCPHandler) dispatchServerDataPacket(ctx context.Context, conn ne
 		return false
 	}
 	dstKey := string(dst)
+	hasRoute := h.table.hasRoute(dstKey)
 	// Guard: a hub-owned destination (the traffic manager's own Service ClusterIP)
 	// must always be handled by the local gvisor forwarder, never routed to a client
 	// conn. Belt-and-braces for the addRoute guard in route_table.go: if a bogus
@@ -166,7 +167,7 @@ func (h *gvisorTCPHandler) dispatchServerDataPacket(ctx context.Context, conn ne
 	// effect), honoring it would bounce every client's DNS (:53) and xDS (:9002)
 	// flow back to the spoofing client and black-hole them for the connection's
 	// lifetime (the route-table self-registration loop).
-	if !h.table.isReserved(dstKey) && h.table.hasRoute(dstKey) {
+	if !h.table.isReserved(dstKey) && hasRoute {
 		token := routeStage.begin()
 		usedConn, writeErr := h.writer.writeToRoutePacket(ctx, dstKey, packet)
 		routeStage.finish(token, 1, read, writeErr == nil && ctx.Err() == nil)
@@ -178,7 +179,29 @@ func (h *gvisorTCPHandler) dispatchServerDataPacket(ctx context.Context, conn ne
 		packet.release()
 		return true
 	}
-	if (config.CIDR.Contains(dst) || config.CIDR6.Contains(dst)) && ipProtocol != 1 && ipProtocol != 58 {
+	vpnDestination := config.CIDR.Contains(dst) || config.CIDR6.Contains(dst)
+	gateway := dst.Equal(config.RouterIP) || dst.Equal(config.RouterIP6)
+	if !hasRoute && vpnDestination && !gateway {
+		h.drops.report(ctx, dropRouteMissing, dst)
+		response, responseErr := h.missingRoutes.prepare(ctx, ip)
+		packet.release()
+		if responseErr != nil {
+			dataPlaneWarn.Load().Warnf(ctx, "missing-route-response", "Failed to build missing-route response: %v", responseErr)
+			return true
+		}
+		if response != nil {
+			writeErr := h.missingRoutes.write(ctx, conn, response)
+			if writeErr != nil {
+				h.reportRouteDrop(ctx, writeErr, response.dst)
+			}
+			response.release()
+		}
+		return true
+	}
+	// Preserve the historical gateway behavior: non-ICMP traffic to an otherwise
+	// unregistered VPN-pool address is silently dropped, while real gateway echo
+	// continues to the source client's server-side gVisor stack below.
+	if vpnDestination && ipProtocol != 1 && ipProtocol != 58 {
 		h.drops.report(ctx, dropRouteMissing, dst)
 		packet.release()
 		return true

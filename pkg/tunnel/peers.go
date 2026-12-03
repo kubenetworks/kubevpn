@@ -50,6 +50,7 @@ type peerRegistry struct {
 	nextConnID     uint64 // protected by mu; server-local identity
 	drops          datapathDrops
 	resources      *resourceController
+	missingRoutes  *missingRouteResponder
 }
 
 // Start binds peers to the service, never to its first accepted connection.

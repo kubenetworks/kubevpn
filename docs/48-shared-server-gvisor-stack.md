@@ -170,6 +170,13 @@ new conn.
 
 ### 6.2 Client isolation
 
+Per-client server stacks do not terminate arbitrary missing peers. A VPN-pool destination
+with no registered route is dropped before `getOrCreateClientStack`; eligible packets receive
+a rate-limited gateway-sourced ICMP unreachable through the incoming data conn. Consequently
+promiscuous/spoofing mode remains available for legitimate cluster forwarding, but cannot
+produce an echo reply or TCP handshake impersonating an offline interIP. Registered
+inter-client direct routes and stack retention across reconnects are unchanged.
+
 Each client's `readFromEndpointWriteToRoute` is independent and uses
 `WriteToRoutePacket(ctx, dstKey, pkt)`. A blocked client enqueue does not hold the hub or
 membership mutex, so it does not serialize unrelated route operations. This does not

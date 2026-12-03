@@ -1,12 +1,15 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 
@@ -80,40 +83,147 @@ func TestInterClient_ICMP_EndToEnd(t *testing.T) {
 	}
 }
 
-// TestInterClient_ICMP_ServerAnswersWhenPeerRouteMissing covers the fallback path: when the
-// pingee has no registered route on the server (idle peer, or its route was evicted), the
-// server must answer the echo request from its own gvisor stack (via spoofing) so the pinger
-// still gets a reply. This is the branch that diverges from the peer-to-peer path in
-// readFromTCPConnWriteToEndpoint (HasRoute miss -> InjectInbound), and a real ping depends on
-// it whenever the peer's route is not currently present.
-func TestInterClient_ICMP_ServerAnswersWhenPeerRouteMissing(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	hub := newInterClientServer(ctx, t)
-	osA, replyA := startPipeClient(ctx, t, hub.port, "198.18.0.5")
-
-	// Only A registers; the pingee 198.18.0.3 is never announced, so HasRoute(.3) is false.
-	registerRoute(t, osA, "198.18.0.5")
-	assertRegistrationEcho(t, replyA, "198.18.0.5")
-	waitForRoutes(t, hub.hub, "198.18.0.5")
-
-	if _, err := osA.Write(genEchoRequest(t, "198.18.0.5", "198.18.0.3")); err != nil {
-		t.Fatalf("write ping: %v", err)
+func drainPipePackets(packets <-chan []byte) {
+	for {
+		select {
+		case <-packets:
+		default:
+			return
+		}
 	}
+}
 
-	select {
-	case pkt := <-replyA:
-		src, dst, _, _ := netutil.ParseIPFast(pkt)
-		if !src.Equal(net.ParseIP("198.18.0.3")) || !dst.Equal(net.ParseIP("198.18.0.5")) {
-			t.Fatalf("fallback reply addressing = %s->%s, want 198.18.0.3->198.18.0.5", src, dst)
+func buildMissingRouteTCP(t *testing.T, src, dst string) []byte {
+	t.Helper()
+	srcIP, dstIP := net.ParseIP(src), net.ParseIP(dst)
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
+	if srcIP.To4() != nil {
+		ip := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, SrcIP: srcIP, DstIP: dstIP, Protocol: layers.IPProtocolTCP}
+		tcp := &layers.TCP{SrcPort: 42345, DstPort: 22, SYN: true, Window: 4096, DataOffset: 5}
+		if err := tcp.SetNetworkLayerForChecksum(ip); err != nil {
+			t.Fatal(err)
 		}
-		if err := verifyEchoReplyChecksum(pkt); err != nil {
-			t.Fatalf("fallback reply invalid checksum: %v", err)
+		if err := gopacket.SerializeLayers(buf, opts, ip, tcp); err != nil {
+			t.Fatal(err)
 		}
-		t.Log("✅ server answered ping on behalf of the unregistered peer")
-	case <-time.After(10 * time.Second):
-		t.Fatal("❌ no reply when peer route missing — server fallback (spoofed FindRoute) broken")
+		return append([]byte(nil), buf.Bytes()...)
+	}
+	ip := &layers.IPv6{Version: 6, HopLimit: 64, SrcIP: srcIP, DstIP: dstIP, NextHeader: layers.IPProtocolTCP}
+	tcp := &layers.TCP{SrcPort: 42345, DstPort: 22, SYN: true, Window: 4096, DataOffset: 5}
+	if err := tcp.SetNetworkLayerForChecksum(ip); err != nil {
+		t.Fatal(err)
+	}
+	if err := gopacket.SerializeLayers(buf, opts, ip, tcp); err != nil {
+		t.Fatal(err)
+	}
+	return append([]byte(nil), buf.Bytes()...)
+}
+
+func buildMissingRouteUDP(t *testing.T, src, dst string) []byte {
+	t.Helper()
+	srcIP, dstIP := net.ParseIP(src), net.ParseIP(dst)
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
+	if srcIP.To4() != nil {
+		ip := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, SrcIP: srcIP, DstIP: dstIP, Protocol: layers.IPProtocolUDP}
+		udp := &layers.UDP{SrcPort: 42345, DstPort: 53}
+		if err := udp.SetNetworkLayerForChecksum(ip); err != nil {
+			t.Fatal(err)
+		}
+		if err := gopacket.SerializeLayers(buf, opts, ip, udp, gopacket.Payload([]byte("missing"))); err != nil {
+			t.Fatal(err)
+		}
+		return append([]byte(nil), buf.Bytes()...)
+	}
+	ip := &layers.IPv6{Version: 6, HopLimit: 64, SrcIP: srcIP, DstIP: dstIP, NextHeader: layers.IPProtocolUDP}
+	udp := &layers.UDP{SrcPort: 42345, DstPort: 53}
+	if err := udp.SetNetworkLayerForChecksum(ip); err != nil {
+		t.Fatal(err)
+	}
+	if err := gopacket.SerializeLayers(buf, opts, ip, udp, gopacket.Payload([]byte("missing"))); err != nil {
+		t.Fatal(err)
+	}
+	return append([]byte(nil), buf.Bytes()...)
+}
+
+func assertGatewayUnreachable(t *testing.T, packets <-chan []byte, original []byte, gateway string) {
+	t.Helper()
+	originalSrc, originalDst, _, err := netutil.ParseIPFast(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case response := <-packets:
+			src, dst, _, parseErr := netutil.ParseIPFast(response)
+			if parseErr != nil {
+				t.Fatalf("parse error response: %v", parseErr)
+			}
+			if src.Equal(originalDst) {
+				t.Fatalf("missing peer %s impersonated by response to %s", originalDst, dst)
+			}
+			if !src.Equal(net.ParseIP(gateway)) || !dst.Equal(originalSrc) {
+				continue
+			}
+			if err = verifyEchoReplyChecksum(response); err != nil {
+				t.Fatalf("invalid unreachable checksum: %v", err)
+			}
+			if netutil.IsIPv4(response) {
+				ihl := int(response[0]&0x0f) * 4
+				if response[9] != 1 || response[ihl] != 3 || response[ihl+1] != 1 {
+					t.Fatalf("not ICMP host unreachable: protocol=%d type=%d code=%d", response[9], response[ihl], response[ihl+1])
+				}
+				originalIHL := int(original[0]&0x0f) * 4
+				quote := original[:originalIHL+min(8, len(original)-originalIHL)]
+				if !bytes.Equal(response[ihl+8:], quote) {
+					t.Fatal("IPv4 unreachable does not quote the original header and payload")
+				}
+				return
+			}
+			if response[6] != 58 || response[40] != 1 || response[41] != 3 {
+				t.Fatalf("not ICMPv6 address unreachable: next=%d type=%d code=%d", response[6], response[40], response[41])
+			}
+			wantQuote := original[:min(len(original), 1232)]
+			if !bytes.Equal(response[48:], wantQuote) {
+				t.Fatal("ICMPv6 unreachable does not contain the expected invoking packet")
+			}
+			return
+		case <-deadline.C:
+			t.Fatalf("no gateway unreachable for %s -> %s", originalSrc, originalDst)
+		}
+	}
+}
+
+func TestInterClient_MissingPeerReturnsGatewayUnreachable(t *testing.T) {
+	for _, tc := range []struct {
+		name, a, b, gateway string
+	}{
+		{name: "ipv4", a: "198.18.0.5", b: "198.18.0.3", gateway: config.RouterIP.String()},
+		{name: "ipv6", a: "2001:2::5", b: "2001:2::3", gateway: config.RouterIP6.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			server := newInterClientServer(ctx, t)
+			a := startPipeClientWithOptions(ctx, t, server.port, tc.a, pipeClientOptions{})
+			registerRoute(t, a.os, tc.a)
+			assertRegistrationEcho(t, a.replies, tc.a)
+			drainPipePackets(a.packets)
+
+			for _, packet := range [][]byte{
+				genEchoRequest(t, tc.a, tc.b),
+				buildMissingRouteTCP(t, tc.a, tc.b),
+				buildMissingRouteUDP(t, tc.a, tc.b),
+			} {
+				if _, err := a.os.Write(packet); err != nil {
+					t.Fatalf("write missing-peer packet: %v", err)
+				}
+				assertGatewayUnreachable(t, a.packets, packet, tc.gateway)
+			}
+		})
 	}
 }
 
