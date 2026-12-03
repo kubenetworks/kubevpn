@@ -111,7 +111,7 @@ func (a RootDataPlane) Delete(ctx context.Context, record *lifecycle.ResourceRec
 		return rootDataPlaneDisconnectError("open root disconnect stream", err)
 	}
 	request := &rpc.DisconnectRequest{ConnectionID: ptr.To(record.Key.ID), All: ptr.To(false)}
-	if err = stream.Send(request); err != nil {
+	if err = stream.Send(request); err != nil && !errors.Is(err, io.EOF) {
 		return rootDataPlaneDisconnectError("send root disconnect request", err)
 	}
 	if err = grpcutil.PrintGRPCStream[rpc.DisconnectResponse](ctx, stream, io.Discard); err != nil {

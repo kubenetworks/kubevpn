@@ -135,8 +135,7 @@ func (ds *DataSession) Cleanup(logCtx context.Context) error {
 		return nil
 	}
 	return ds.SessionBase.cleanup(logCtx, func(ctx context.Context) error {
-		ds.cleanupDataPlane(logCtx)
-		return nil
+		return ds.cleanupDataPlane(logCtx)
 	})
 }
 
@@ -263,8 +262,8 @@ func (ds *DataSession) Get(ctx context.Context, key string) (string, error) {
 
 // cleanupDataPlane tears down the data-plane side: runs rollback functions,
 // stops the networking stack, and cancels the connection context.
-func (ds *DataSession) cleanupDataPlane(logCtx context.Context) {
-	executeRollbackFuncs(logCtx, ds.getRollbackFuncs())
+func (ds *DataSession) cleanupDataPlane(logCtx context.Context) error {
+	rollbackErr := executeRollbackFuncs(logCtx, ds.getRollbackFuncs())
 	if ds.nm != nil {
 		plog.G(logCtx).Debugf("Stopping network manager")
 		ds.nm.Stop()
@@ -272,6 +271,7 @@ func (ds *DataSession) cleanupDataPlane(logCtx context.Context) {
 	if ds.cancel != nil {
 		ds.cancel()
 	}
+	return rollbackErr
 }
 
 // setupSignalHandler waits for a termination signal or context cancellation.

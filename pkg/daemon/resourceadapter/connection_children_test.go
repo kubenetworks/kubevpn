@@ -107,24 +107,75 @@ func TestDataPlaneAdapterDeletePreservesErrors(t *testing.T) {
 			if !errors.Is(err, sentinel) {
 				t.Fatalf("error = %v, want wrapped sentinel", err)
 			}
+			if test.name != "receive" && client.recvCalls != 0 {
+				t.Fatalf("non-EOF %s error unexpectedly drained receive", test.name)
+			}
 		})
 	}
 }
 
 func TestDataPlaneAdapterDeleteTreatsNotFoundAsSuccess(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		err  error
+		name  string
+		stage string
+		err   error
 	}{
-		{name: "connection not found", err: config.ErrConnectionNotFound},
-		{name: "gRPC not found", err: status.Error(codes.NotFound, "connection absent")},
+		{name: "open connection not found", stage: "open", err: config.ErrConnectionNotFound},
+		{name: "open gRPC not found", stage: "open", err: status.Error(codes.NotFound, "connection absent")},
+		{name: "send connection not found", stage: "send", err: config.ErrConnectionNotFound},
+		{name: "send gRPC not found", stage: "send", err: status.Error(codes.NotFound, "connection absent")},
+		{name: "receive connection not found", stage: "receive", err: config.ErrConnectionNotFound},
+		{name: "receive gRPC not found", stage: "receive", err: status.Error(codes.NotFound, "connection absent")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			client := &recordingDaemonClient{recvErr: test.err}
+			client := &recordingDaemonClient{}
+			switch test.stage {
+			case "open":
+				client.openErr = test.err
+			case "send":
+				client.sendErr = test.err
+			case "receive":
+				client.recvErr = test.err
+			}
 			adapter := RootDataPlane{Client: client}
 			record := &lifecycle.ResourceRecord{Key: lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: "conn-a"}}
 			if err := adapter.Delete(context.Background(), record); err != nil {
 				t.Fatalf("NotFound delete returned %v", err)
+			}
+			wantRecvCalls := 0
+			if test.stage == "receive" {
+				wantRecvCalls = 1
+			}
+			if client.recvCalls != wantRecvCalls {
+				t.Fatalf("receive calls = %d, want %d", client.recvCalls, wantRecvCalls)
+			}
+		})
+	}
+}
+
+func TestDataPlaneAdapterDeleteSendEOFDrainsFinalStatus(t *testing.T) {
+	receiveErr := errors.New("definitive receive failure")
+	for _, test := range []struct {
+		name    string
+		recvErr error
+		wantErr error
+	}{
+		{name: "receive EOF"},
+		{name: "receive connection not found", recvErr: config.ErrConnectionNotFound},
+		{name: "receive gRPC not found", recvErr: status.Error(codes.NotFound, "connection absent")},
+		{name: "receive failure", recvErr: receiveErr, wantErr: receiveErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &recordingDaemonClient{sendErr: io.EOF, recvErr: test.recvErr}
+			adapter := RootDataPlane{Client: client}
+			record := &lifecycle.ResourceRecord{Key: lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: "conn-a"}}
+
+			err := adapter.Delete(context.Background(), record)
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("error = %v, want %v", err, test.wantErr)
+			}
+			if client.recvCalls != 1 {
+				t.Fatalf("receive calls = %d, want final status drain", client.recvCalls)
 			}
 		})
 	}

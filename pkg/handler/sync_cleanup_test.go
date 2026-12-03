@@ -27,6 +27,7 @@ import (
 type fakeSyncRouteController struct {
 	owner  string
 	fail   bool
+	err    error
 	record func(string)
 }
 
@@ -34,6 +35,9 @@ func (f *fakeSyncRouteController) GetOwnerID() string { return f.owner }
 func (f *fakeSyncRouteController) LeaveResource(_ context.Context, resources []Resources, _ string) error {
 	for _, resource := range resources {
 		f.record("leave:" + resource.Workload)
+	}
+	if f.err != nil {
+		return f.err
 	}
 	if f.fail {
 		return errors.New("injected leave failure")
@@ -144,6 +148,31 @@ current-context: test
 				t.Fatalf("expected leave -> delete clone -> rollback, got %v", events)
 			}
 		})
+	}
+}
+
+func TestSyncOptions_Cleanup_JoinsRouteAndRollbackErrors(t *testing.T) {
+	routeErr := errors.New("route cleanup failed")
+	rollbackErr := errors.New("sync rollback failed")
+	laterRollbackCalls := 0
+	opts := &SyncOptions{Workloads: []string{"deployments/authors"}}
+	opts.SetRouteController(&fakeSyncRouteController{
+		owner:  "owner-a",
+		err:    routeErr,
+		record: func(string) {},
+	})
+	opts.AddRollbackFunc(func() error { return rollbackErr })
+	opts.AddRollbackFunc(func() error {
+		laterRollbackCalls++
+		return nil
+	})
+
+	err := opts.Cleanup(context.Background())
+	if !errors.Is(err, routeErr) || !errors.Is(err, rollbackErr) {
+		t.Fatalf("cleanup error = %v, want route and rollback sentinels", err)
+	}
+	if laterRollbackCalls != 1 {
+		t.Fatalf("later rollback calls = %d, want 1", laterRollbackCalls)
 	}
 }
 

@@ -108,13 +108,13 @@ func (d *SyncOptions) Cleanup(ctx context.Context, workloads ...string) error {
 		}
 		err = r.Cleanup(ctx, workloads...)
 	}
-	executeRollbackFuncs(ctx, d.getRollbackFuncs())
+	rollbackErr := executeRollbackFuncs(ctx, d.getRollbackFuncs())
 	if uninitialized {
 		plog.StepDone(ctx, "Stopped file sync")
 	} else {
 		plog.StepDone(ctx, "Stopped file sync for %d workloads", count)
 	}
-	return err
+	return errors.Join(err, rollbackErr)
 }
 
 // DeleteRoutes removes only this session's routes. Session rollback and clone
