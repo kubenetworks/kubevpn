@@ -181,8 +181,11 @@ func TestStreamFollowDegradesWhenFileDeletedBeforeTailOpen(t *testing.T) {
 			return nil
 		})
 	}()
+	for _, want := range []string{"[USER] user-survives\n", "[ROOT] root-before-race\n"} {
+		waitForLogMessage(t, messages, want)
+	}
 	waitForLogMessageContaining(t, messages, "warning: ")
-	waitForLogMessage(t, messages, "[USER] user-survives\n")
+	appendUntilLogMessage(t, messages, user, "user-after-open-race\n", "[USER] user-after-open-race\n")
 	cancel()
 	select {
 	case err := <-done:
@@ -218,8 +221,8 @@ func TestStreamJoinsActualTailOpenErrors(t *testing.T) {
 	if !errors.Is(err, userErr) || !errors.Is(err, rootErr) {
 		t.Fatalf("error=%v, want both actual open errors", err)
 	}
-	if out.Len() != 0 {
-		t.Fatalf("neither source opened, output=%q", out.String())
+	if got, want := out.String(), "[USER] user\n[ROOT] root\n"; got != want {
+		t.Fatalf("initial snapshots before open failure=%q, want %q", got, want)
 	}
 }
 
@@ -252,7 +255,9 @@ func TestStreamFollowContinuesPeerAfterSourceTerminalError(t *testing.T) {
 			return nil
 		})
 	}()
-	waitForLogMessages(t, messages, "[USER] user-initial\n", "[ROOT] root-initial\n")
+	for _, want := range []string{"[USER] user-initial\n", "[ROOT] root-initial\n"} {
+		waitForLogMessage(t, messages, want)
+	}
 	select {
 	case <-rootOpened:
 	case <-time.After(3 * time.Second):
@@ -260,17 +265,7 @@ func TestStreamFollowContinuesPeerAfterSourceTerminalError(t *testing.T) {
 	}
 	rootTail.Kill(rootErr)
 	<-rootTail.Dead()
-	appendLogFile(t, user, "user-after-root-close\n")
-	select {
-	case message := <-messages:
-		if message != "[USER] user-after-root-close\n" {
-			t.Fatalf("peer message=%q, want appended user line", message)
-		}
-	case err := <-done:
-		t.Fatalf("Stream returned when only root closed: %v", err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("peer did not continue after root closed")
-	}
+	appendUntilLogMessage(t, messages, user, "user-after-root-close\n", "[USER] user-after-root-close\n")
 	cancel()
 	select {
 	case err := <-done:
@@ -353,9 +348,11 @@ func TestStreamFollowRotationUsesSingleContinuousTail(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	messages := make(chan string, 16)
+	var sent []string
 	done := make(chan error, 1)
 	go func() {
 		done <- Stream(ctx, Options{Follow: true, Lines: 1, UserPath: user, RootPath: root}, func(message string) error {
+			sent = append(sent, message)
 			messages <- message
 			return nil
 		})
@@ -366,6 +363,9 @@ func TestStreamFollowRotationUsesSingleContinuousTail(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("continuous follow source was not opened")
 	}
+	appendUntilLogMessage(t, messages, user, "tail-ready\n", "[USER] tail-ready\n")
+	// Let the tail producer finish its post-append read and arm rotation notifications.
+	time.Sleep(100 * time.Millisecond)
 	if err := os.Rename(user, user+".old"); err != nil {
 		t.Fatal(err)
 	}
@@ -383,6 +383,17 @@ func TestStreamFollowRotationUsesSingleContinuousTail(t *testing.T) {
 	if userOpens != 1 {
 		t.Fatalf("user source opened %d times, want one continuous tail", userOpens)
 	}
+	for _, message := range []string{"[USER] before-rotation\n", "[USER] after-rotation\n"} {
+		count := 0
+		for _, got := range sent {
+			if got == message {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("rotation message %q emitted %d times; messages=%q", message, count, sent)
+		}
+	}
 }
 
 func TestSeekToLastLineHonorsContextBetweenChunks(t *testing.T) {
@@ -390,7 +401,12 @@ func TestSeekToLastLineHonorsContextBetweenChunks(t *testing.T) {
 	writeLogFile(t, path, strings.Repeat("0123456789\n", 1000))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err := seekToLastLine(ctx, path, 10)
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	_, _, err = seekToLastLine(ctx, file, 10)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error=%v, want context cancellation", err)
 	}

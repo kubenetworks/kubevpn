@@ -142,7 +142,9 @@ func TestStreamFollowStopsOnCancellation(t *testing.T) {
 			return nil
 		})
 	}()
-	waitForLogMessages(t, messages, "[USER] user-initial\n", "[ROOT] root-initial\n")
+	for _, want := range []string{"[USER] user-initial\n", "[ROOT] root-initial\n"} {
+		waitForLogMessage(t, messages, want)
+	}
 	appendUntilLogMessage(t, messages, user, "user-followed\n", "[USER] user-followed\n")
 	cancel()
 	select {
@@ -174,24 +176,6 @@ func appendUntilLogMessage(t *testing.T, messages <-chan string, path, content, 
 		case <-time.After(50 * time.Millisecond):
 		case <-deadline.C:
 			t.Fatalf("timed out waiting for appended log message %q", want)
-		}
-	}
-}
-
-func waitForLogMessages(t *testing.T, messages <-chan string, wants ...string) {
-	t.Helper()
-	pending := make(map[string]struct{}, len(wants))
-	for _, want := range wants {
-		pending[want] = struct{}{}
-	}
-	timeout := time.NewTimer(5 * time.Second)
-	defer timeout.Stop()
-	for len(pending) > 0 {
-		select {
-		case got := <-messages:
-			delete(pending, got)
-		case <-timeout.C:
-			t.Fatalf("timed out waiting for log messages %q", pending)
 		}
 	}
 }

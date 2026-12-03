@@ -153,12 +153,15 @@ is dropped. Tags match as whole tokens, so `connID=abc` doesn't match `connID=ab
 still seeks the last N raw lines before filtering. The CLI and the Logs RPC call the same reader; the
 CLI reads the local files directly without starting or acquiring a daemon, while the RPC adapts each
 emitted string to `LogResponse`. If only one log is unreadable, the reader emits a warning containing
-its path and continues with the other; if both are unreadable, it returns their joined errors. Follow
-mode opens each source once at its last-N offset and keeps that tail for initial lines, new lines, and
-rotation/reopen, avoiding a stale recent-to-follow offset. One source closing does not close its peer;
-real terminal errors are retained and joined. On cancellation or output failure, cleanup kills every
-producer, drains each unbuffered `Lines` channel until closure, and waits for tail termination, so a
-blocked producer cannot deadlock shutdown.
+its path and continues with the other; if both are unreadable, it returns their joined errors. The
+reader first opens each initial file and sends a complete USER snapshot followed by ROOT using ordinary
+file reads, including an unterminated final line at EOF. Follow mode then opens each ready source once
+at the exact consumed offset. File identity and size are revalidated before that open; replacement or
+truncation recomputes the recent offset rather than seeking a shorter file past its existing content.
+The same tail handles new lines and rotation/reopen. One source closing does not close its peer; real
+terminal errors are retained and joined. On cancellation or output failure, cleanup kills every producer,
+drains each unbuffered `Lines` channel until closure, and waits for tail termination, so a blocked
+producer cannot deadlock shutdown.
 
 ### Default anomaly summaries
 

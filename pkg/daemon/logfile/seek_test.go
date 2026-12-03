@@ -14,7 +14,7 @@ func TestSeekToLastLine_BasicFile(t *testing.T) {
 	f := createTempFile(t, content)
 
 	// Ask for last 3 lines
-	offset, size, err := seekToLastLine(context.Background(), f, 3)
+	offset, size, err := seekTestFile(t, f, 3)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -33,7 +33,7 @@ func TestSeekToLastLine_RequestMoreLinesThanExist(t *testing.T) {
 	f := createTempFile(t, content)
 
 	// Ask for 100 lines but file has only 2
-	offset, size, err := seekToLastLine(context.Background(), f, 100)
+	offset, size, err := seekTestFile(t, f, 100)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestSeekToLastLine_RequestMoreLinesThanExist(t *testing.T) {
 func TestSeekToLastLine_EmptyFile(t *testing.T) {
 	f := createTempFile(t, "")
 
-	offset, size, err := seekToLastLine(context.Background(), f, 10)
+	offset, size, err := seekTestFile(t, f, 10)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestSeekToLastLine_SingleLine(t *testing.T) {
 	// File has 1 newline, request 1 line. lineCount reaches 1 but never > 1,
 	// so the function returns (0, size, nil): read from the start, but report
 	// the file end so a follower tails only new lines.
-	offset, size, err := seekToLastLine(context.Background(), f, 1)
+	offset, size, err := seekTestFile(t, f, 1)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestSeekToLastLine_ZeroLines(t *testing.T) {
 	f := createTempFile(t, content)
 
 	// Requesting 0 lines should return the position after the last newline
-	offset, size, err := seekToLastLine(context.Background(), f, 0)
+	offset, size, err := seekTestFile(t, f, 0)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestSeekToLastLine_NoTrailingNewline(t *testing.T) {
 
 	// 2 newlines in file, requesting 2 lines. lineCount reaches 2 but
 	// never > 2, so the function returns (0, size, nil).
-	offset, size, err := seekToLastLine(context.Background(), f, 2)
+	offset, size, err := seekTestFile(t, f, 2)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestSeekToLastLine_ExactLineCount(t *testing.T) {
 	f := createTempFile(t, content)
 
 	// File has exactly 3 lines, ask for 3
-	offset, _, err := seekToLastLine(context.Background(), f, 3)
+	offset, _, err := seekTestFile(t, f, 3)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestSeekToLastLine_LargeFile(t *testing.T) {
 	f := createTempFile(t, content)
 
 	// Ask for last 5 lines
-	offset, size, err := seekToLastLine(context.Background(), f, 5)
+	offset, size, err := seekTestFile(t, f, 5)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestSeekToLastLine_LargeFile(t *testing.T) {
 }
 
 func TestSeekToLastLine_NonexistentFile(t *testing.T) {
-	_, _, err := seekToLastLine(context.Background(), "/nonexistent/path/file.log", 10)
+	_, _, err := seekTestFile(t, "/nonexistent/path/file.log", 10)
 	if err == nil {
 		t.Fatal("expected error for nonexistent file")
 	}
@@ -174,7 +174,7 @@ func TestSeekToLastLine_OneLine_RequestOne(t *testing.T) {
 	content := "hello\n"
 	f := createTempFile(t, content)
 
-	offset, size, err := seekToLastLine(context.Background(), f, 1)
+	offset, size, err := seekTestFile(t, f, 1)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestSeekToLastLine_ConsecutiveNewlines(t *testing.T) {
 	f := createTempFile(t, content)
 
 	// 4 newlines total. Ask for 2 lines.
-	offset, _, err := seekToLastLine(context.Background(), f, 2)
+	offset, _, err := seekTestFile(t, f, 2)
 	if err != nil {
 		t.Fatalf("seekToLastLine: %v", err)
 	}
@@ -201,6 +201,16 @@ func TestSeekToLastLine_ConsecutiveNewlines(t *testing.T) {
 	if tail != "\nb\n" {
 		t.Errorf("expected '\\nb\\n', got %q", tail)
 	}
+}
+
+func seekTestFile(t *testing.T, path string, lines int64) (int64, int64, error) {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer file.Close()
+	return seekToLastLine(context.Background(), file, lines)
 }
 
 func createTempFile(t *testing.T, content string) string {
