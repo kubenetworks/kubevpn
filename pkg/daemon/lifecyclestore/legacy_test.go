@@ -147,8 +147,12 @@ func TestMigrateLegacyPreservesConnectionAndSync(t *testing.T) {
 			t.Fatalf("sync route payload=%+v", syncPayload.ExtraRouteInfo)
 		}
 		wantClone := syncPayload.TargetWorkloadNames[source]
-		if syncPayload.CloneRef.Namespace != "workloads" || syncPayload.CloneRef.Name != wantClone || clone.ObjectRef != syncPayload.CloneRef {
-			t.Fatalf("clone ref=%+v, object=%+v", syncPayload.CloneRef, clone.ObjectRef)
+		wantObjectName := map[string]string{"deployments/web": "web-sync-a", "deployments/api": "api-sync-a"}[source]
+		if syncPayload.CloneRef.Namespace != "workloads" || syncPayload.CloneRef.Name != wantClone {
+			t.Fatalf("canonical clone ref=%+v", syncPayload.CloneRef)
+		}
+		if clone.ObjectRef.Namespace != "workloads" || clone.ObjectRef.Name != wantObjectName {
+			t.Fatalf("clone object ref must be directly usable by adapters: %+v", clone.ObjectRef)
 		}
 		if session.ObjectRef.Namespace != "workloads" || session.ObjectRef.Name != source {
 			t.Fatalf("source ref=%+v", session.ObjectRef)
@@ -218,7 +222,17 @@ func TestMigrateLegacyRejectsInvalidInputWithoutSideEffects(t *testing.T) {
 		{name: "negative schema", config: &legacyConfig{SchemaVersion: -1, SecondaryConnect: []*legacyRecord{validRecord()}}},
 		{name: "invalid RequestRaw", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: []byte{0xff}, ConnectionID: "conn-a"}}}},
 		{name: "duplicate ConnectionID", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{validRecord(), validRecord()}}},
-		{name: "duplicate sync source", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{Workloads: []string{"deployments/web", "deployments/web"}}}}}},
+		{name: "duplicate sync source", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web", "deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/web-sync-a"}}}}}},
+		{name: "missing clone target", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{}}}}}},
+		{name: "empty clone target", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": ""}}}}}},
+		{name: "empty effective sync namespace", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/web-sync-a"}}}}}},
+		{name: "malformed clone target", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "web-sync-a"}}}}}},
+		{name: "clone target with extra separator", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/web/sync"}}}}}},
+		{name: "duplicate clone target across sources", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web", "deployments/api"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/shared-sync", "deployments/api": "deployments/shared-sync"}}}}}},
+		{name: "duplicate clone target across connections", config: &legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{
+			{RequestRaw: validRaw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/shared-sync"}}},
+			{RequestRaw: validRaw, ConnectionID: "conn-b", ManagerNamespace: "kubevpn", Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/api"}, TargetWorkloadNames: map[string]string{"deployments/api": "deployments/shared-sync"}}},
+		}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -302,6 +316,36 @@ func TestReadEitherUsesLegacyWithoutWriting(t *testing.T) {
 	assertFileContent(t, legacyPath, original)
 	assertNotExist(t, primary)
 	assertNotExist(t, legacyPath+".v1.backup")
+}
+
+func TestReadEitherSyncDomainPayloadsDoNotAlias(t *testing.T) {
+	raw := marshalConnectRequest(t, &rpc.ConnectRequest{ConnectionID: "conn-a"})
+	legacy := legacyConfig{SchemaVersion: 1, SecondaryConnect: []*legacyRecord{{
+		RequestRaw: raw, ConnectionID: "conn-a", ManagerNamespace: "kubevpn",
+		Sync: &legacySync{WorkloadNamespace: "default", Workloads: []string{"deployments/web"}, TargetWorkloadNames: map[string]string{"deployments/web": "deployments/web-sync-a"}},
+	}}}
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, "config.yaml")
+	original := writeLegacyConfig(t, legacyPath, legacy)
+	state, err := ReadEither(filepath.Join(dir, "resources.yaml"), legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID := lifecycle.StableID("conn-a", "deployments/web")
+	session := state.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}]
+	clone := state.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}]
+	route := state.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}]
+	clonePayload := bytes.Clone(clone.DomainRef.Payload)
+	routePayload := bytes.Clone(route.DomainRef.Payload)
+	session.DomainRef.Payload[0] = '['
+	if !bytes.Equal(clone.DomainRef.Payload, clonePayload) || !bytes.Equal(route.DomainRef.Payload, routePayload) {
+		t.Fatal("mutating SyncSession payload changed clone or route payload")
+	}
+	clone.DomainRef.Payload[1] = 'X'
+	if !bytes.Equal(route.DomainRef.Payload, routePayload) {
+		t.Fatal("mutating SyncClone payload changed route payload")
+	}
+	assertFileContent(t, legacyPath, original)
 }
 
 func TestReadEitherPrefersPrimary(t *testing.T) {

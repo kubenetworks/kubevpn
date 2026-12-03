@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 	"sigs.k8s.io/yaml"
@@ -103,6 +104,11 @@ func ReadEither(primary, legacy string) (lifecycle.State, error) {
 	return readLegacy(legacy)
 }
 
+type legacyCloneIdentity struct {
+	namespace string
+	target    string
+}
+
 func readLegacy(path string) (lifecycle.State, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -128,6 +134,7 @@ func readLegacy(path string) (lifecycle.State, error) {
 
 	state := lifecycle.NewState()
 	connectionIDs := make(map[string]struct{}, len(legacy.SecondaryConnect))
+	cloneOwners := make(map[legacyCloneIdentity]string)
 	for i, record := range legacy.SecondaryConnect {
 		if record == nil || len(record.RequestRaw) == 0 || record.ConnectionID == "" {
 			return lifecycle.State{}, fmt.Errorf("invalid legacy record %d", i)
@@ -140,7 +147,7 @@ func readLegacy(path string) (lifecycle.State, error) {
 		if err := proto.Unmarshal(record.RequestRaw, &request); err != nil {
 			return lifecycle.State{}, fmt.Errorf("decode legacy record %d: %w", i, err)
 		}
-		if err := addLegacyRecord(&state, record, &request); err != nil {
+		if err := addLegacyRecord(&state, record, &request, cloneOwners); err != nil {
 			return lifecycle.State{}, fmt.Errorf("convert legacy record %d: %w", i, err)
 		}
 	}
@@ -153,7 +160,7 @@ func readLegacy(path string) (lifecycle.State, error) {
 	return state, nil
 }
 
-func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.ConnectRequest) error {
+func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.ConnectRequest, cloneOwners map[legacyCloneIdentity]string) error {
 	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: record.ConnectionID}
 	if _, exists := state.Resources[connectionKey]; exists {
 		return fmt.Errorf("duplicate legacy connection %s", record.ConnectionID)
@@ -226,6 +233,9 @@ func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.
 	if syncNamespace == "" {
 		syncNamespace = request.GetNamespace()
 	}
+	if syncNamespace == "" {
+		return errors.New("legacy sync namespace is empty")
+	}
 	sources := make(map[string]struct{}, len(record.Sync.Workloads))
 	for _, source := range record.Sync.Workloads {
 		if source == "" {
@@ -235,11 +245,24 @@ func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.
 			return fmt.Errorf("duplicate legacy sync source %s", source)
 		}
 		sources[source] = struct{}{}
+		target, exists := record.Sync.TargetWorkloadNames[source]
+		if !exists || target == "" {
+			return fmt.Errorf("legacy sync source %s has no clone target", source)
+		}
+		objectName, err := legacyObjectName(target)
+		if err != nil {
+			return err
+		}
+		cloneIdentity := legacyCloneIdentity{namespace: syncNamespace, target: target}
+		if previousOwner, exists := cloneOwners[cloneIdentity]; exists {
+			return fmt.Errorf("legacy clone %s/%s is owned by both %s and %s/%s", syncNamespace, target, previousOwner, record.ConnectionID, source)
+		}
+		cloneOwners[cloneIdentity] = record.ConnectionID + "/" + source
 		sessionID := lifecycle.StableID(record.ConnectionID, source)
 		sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 		cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
 		routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}
-		cloneRef := lifecycle.ObjectRef{Namespace: syncNamespace, Name: record.Sync.TargetWorkloadNames[source]}
+		cloneRef := lifecycle.ObjectRef{Namespace: syncNamespace, Name: target}
 		syncDomain, err := marshalDomainPayload("sync", SyncPayload{
 			WorkloadNamespace: record.Sync.WorkloadNamespace, ManagerNamespace: record.Sync.ManagerNamespace,
 			Headers: maps.Clone(record.Sync.Headers), Workloads: slices.Clone(record.Sync.Workloads),
@@ -254,19 +277,34 @@ func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.
 		state.Resources[sessionKey] = &lifecycle.ResourceRecord{
 			Key: sessionKey, Scope: lifecycle.ScopeDaemon, Owner: keyPointer(connectionKey),
 			ObjectRef: lifecycle.ObjectRef{Namespace: syncNamespace, Name: source},
-			Phase:     lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: syncDomain,
+			Phase:     lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
 		}
 		state.Resources[cloneKey] = &lifecycle.ResourceRecord{
-			Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: keyPointer(sessionKey), ObjectRef: cloneRef,
-			Phase: lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: syncDomain,
+			Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: keyPointer(sessionKey),
+			ObjectRef: lifecycle.ObjectRef{Namespace: syncNamespace, Name: objectName},
+			Phase:     lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
 		}
 		state.Resources[routeKey] = &lifecycle.ResourceRecord{
 			Key: routeKey, Scope: lifecycle.ScopeCluster, Owner: keyPointer(sessionKey),
 			Requires: []lifecycle.ResourceKey{dataPlaneKey, managerKey, cloneKey},
-			Phase:    lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: syncDomain,
+			Phase:    lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
 		}
 	}
 	return nil
+}
+
+func legacyObjectName(target string) (string, error) {
+	resource, name, found := strings.Cut(target, "/")
+	if !found || resource == "" || name == "" || strings.Contains(name, "/") ||
+		strings.TrimSpace(resource) != resource || strings.TrimSpace(name) != name {
+		return "", fmt.Errorf("invalid legacy clone target %q: expected resource/name", target)
+	}
+	return name, nil
+}
+
+func cloneDomainRef(domain lifecycle.DomainRef) lifecycle.DomainRef {
+	domain.Payload = bytes.Clone(domain.Payload)
+	return domain
 }
 
 func routePayload(route legacyRoute) RoutePayload {
