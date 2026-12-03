@@ -28,6 +28,9 @@ type SyncOptions struct {
 	OriginKubeconfigPath string
 	LocalDir             string
 	RemoteDir            string
+	ConnectionID         string
+	SyncSessionID        string
+	OwnerID              string
 
 	rollbackList
 	ctx             context.Context
@@ -73,6 +76,9 @@ func (d *SyncOptions) syncRuntime(ctx context.Context) *syncworkload.Runtime {
 			TargetImage:       d.TargetImage,
 			LocalDir:          d.LocalDir,
 			RemoteDir:         d.RemoteDir,
+			ConnectionID:      d.ConnectionID,
+			SyncSessionID:     d.SyncSessionID,
+			OwnerID:           d.OwnerID,
 		}, d.clientset, d.factory, d.config, d.TargetWorkloadNames)
 	}
 	return d.runtime

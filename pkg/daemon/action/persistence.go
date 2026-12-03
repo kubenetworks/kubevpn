@@ -215,6 +215,9 @@ func (svr *Server) restoreSyncRuntimes(ctx context.Context) error {
 			options = syncOptionsFromPayload(payload)
 		}
 		options.Workloads = []string{payload.Source}
+		options.ConnectionID = record.Owner.ID
+		options.SyncSessionID = key.ID
+		options.OwnerID = control.GetOwnerID()
 		// Legacy payloads repeat the complete historical source→clone map in each
 		// per-source record. Rebuild ownership only from this session's graph refs.
 		options.TargetWorkloadNames = map[string]string{}

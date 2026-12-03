@@ -201,6 +201,10 @@ func (e *syncRecoveryEnv) sessionRecords() []*lifecycle.ResourceRecord {
 
 func (e *syncRecoveryEnv) ensureClone(_ context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
 	payload := actionSyncPayload(e.t, record)
+	runtime := e.svr.getSyncRuntime(payload.SessionID)
+	if runtime == nil || runtime.options.ConnectionID != actionSyncConnectionID || runtime.options.SyncSessionID != payload.SessionID || runtime.options.OwnerID != "owner" {
+		e.t.Errorf("sync clone ownership was not propagated: runtime=%+v", runtime)
+	}
 	name := strings.TrimPrefix(payload.Source, "deployments/") + "-sync"
 	target := "deployments/" + name
 	e.mu.Lock()

@@ -177,6 +177,9 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 	}
 	options := runtime.options
 	options.SetRouteController(controller)
+	options.ConnectionID = connectionID
+	options.SyncSessionID = sessionID
+	options.OwnerID = control.GetOwnerID()
 
 	extraRoute := handler.ParseExtraRouteFromRPC(req.ExtraRoute)
 	payload := lifecyclestore.SyncPayload{

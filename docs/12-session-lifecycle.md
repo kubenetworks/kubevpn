@@ -135,6 +135,17 @@ this gate. If the user Store cannot open, quit still enumerates and independentl
 runtime connection; successful runtime-only removals use the same gate, while failed cleanup
 handles remain registered.
 
+The lifecycle Manager has no global operation lock. Ordinary child Ensure/Observe operations hold
+their Connection's read admission and then one ResourceKey lock; EnsureGraph also holds its graph
+root lock, allowing different Connections and independent session graphs to run concurrently.
+Disconnect, quit, and Connection replacement close new child admission before joining started
+readers, then hold exclusive admission and the graph root through cleanup. A Connection in
+Deleting, CleanupPending, or Removed rejects new children with `ErrParentDeleting`. Store updates
+are never held across Adapter/RPC/Kubernetes calls. Creating and adapter-result writebacks compare
+the expected Revision and return `ErrResourceConflict` rather than overwriting newer state. Recover
+re-reads every record immediately before dispatch, and ObserveOnly observation failures retain the
+Active graph while persisting Unhealthy/LastError.
+
 ## Cleanup Two-Path Design
 
 Cleanup dispatches by type identity — no flag or nil-check needed:

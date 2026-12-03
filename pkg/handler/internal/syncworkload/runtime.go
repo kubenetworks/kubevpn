@@ -37,6 +37,9 @@ type Config struct {
 	TargetImage       string
 	LocalDir          string
 	RemoteDir         string
+	ConnectionID      string
+	SyncSessionID     string
+	OwnerID           string
 }
 
 // Runtime owns cloned workloads and local sync workers. Its context is a child
@@ -123,6 +126,15 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 		u.SetName(fmt.Sprintf("%s-sync-%s", u.GetName(), newUUID.String()[:5]))
 		d.targetWorkloadNames[workload] = fmt.Sprintf("%s/%s", controller.Mapping.Resource.GroupResource().Resource, u.GetName())
 		labelsMap := GeneratedPodLabels(originName, u.GetName())
+		if d.ConnectionID != "" {
+			labelsMap["kubevpn.io/connection-id"] = d.ConnectionID
+		}
+		if d.SyncSessionID != "" {
+			labelsMap["kubevpn.io/sync-session-id"] = d.SyncSessionID
+		}
+		if d.OwnerID != "" {
+			labelsMap["kubevpn.io/owner-id"] = d.OwnerID
+		}
 		u.SetLabels(labels.Merge(u.GetLabels(), labelsMap))
 		u.SetDeletionGracePeriodSeconds(ptr.To[int64](60))
 		var path []string

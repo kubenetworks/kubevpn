@@ -9,14 +9,72 @@ import (
 	"github.com/google/uuid"
 )
 
+// keyedMutex serializes adapter operations for one stable resource identity.
+// Map bookkeeping is released before waiting on the resource lock.
+type keyedMutex struct {
+	mu    sync.Mutex
+	locks map[ResourceKey]*sync.Mutex
+}
+
+func (m *keyedMutex) lock(key ResourceKey) *sync.Mutex {
+	m.mu.Lock()
+	if m.locks == nil {
+		m.locks = map[ResourceKey]*sync.Mutex{}
+	}
+	lock := m.locks[key]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		m.locks[key] = lock
+	}
+	m.mu.Unlock()
+	lock.Lock()
+	return lock
+}
+
+// connectionGate separates admission from joining. Closing admission is
+// immediate, while the write lock waits for every previously admitted reader.
+type connectionGate struct {
+	admission  sync.Mutex
+	exclusive  sync.Mutex
+	operations sync.RWMutex
+	deleting   bool
+}
+
+func (g *connectionGate) acquireRead() bool {
+	g.admission.Lock()
+	defer g.admission.Unlock()
+	if g.deleting {
+		return false
+	}
+	// A writer sets deleting under admission before waiting for operations, so
+	// this RLock cannot queue behind a writer while admission is still open.
+	g.operations.RLock()
+	return true
+}
+
+func (g *connectionGate) beginExclusive() {
+	g.exclusive.Lock()
+	g.admission.Lock()
+	g.deleting = true
+	g.admission.Unlock()
+}
+
+func (g *connectionGate) syncAdmission(record *ResourceRecord) {
+	g.admission.Lock()
+	g.deleting = record != nil && (record.Phase == PhaseDeleting || record.Phase == PhaseCleanupPending || record.Phase == PhaseRemoved)
+	g.admission.Unlock()
+}
+
 // Manager coordinates lifecycle state transitions and adapter side effects.
-// Its operation lock is intentionally global until per-connection admission is
-// introduced; graphMu additionally prevents graph creations from interleaving.
+// Connection gates admit or join operations; ResourceKey locks serialize only
+// the affected graph/resource. Store transactions never contain adapter calls.
 type Manager struct {
-	mu       sync.Mutex
-	graphMu  sync.Mutex
 	store    Store
 	adapters map[Kind]Adapter
+
+	resources keyedMutex
+	gatesMu   sync.Mutex
+	gates     map[ResourceKey]*connectionGate
 }
 
 func NewManager(store Store, adapters map[Kind]Adapter) *Manager {
@@ -27,10 +85,71 @@ func (m *Manager) Snapshot() State {
 	return m.store.Snapshot()
 }
 
+func (m *Manager) gateFor(record ResourceRecord) *connectionGate {
+	if record.Key.Kind == KindConnection {
+		return m.connectionGate(record.Key)
+	}
+	return m.connectionGateFor(record, m.store.Snapshot())
+}
+
+func (m *Manager) connectionGateFor(record ResourceRecord, snapshot State) *connectionGate {
+	visited := map[ResourceKey]struct{}{}
+	for {
+		if record.Key.Kind == KindConnection {
+			return m.connectionGate(record.Key)
+		}
+		if record.Owner == nil {
+			return nil
+		}
+		owner := *record.Owner
+		if _, ok := visited[owner]; ok {
+			return nil
+		}
+		visited[owner] = struct{}{}
+		if owner.Kind == KindConnection {
+			return m.connectionGate(owner)
+		}
+		parent := snapshot.Resources[owner]
+		if parent == nil {
+			return nil
+		}
+		record = *parent
+	}
+}
+
+func (m *Manager) connectionGate(key ResourceKey) *connectionGate {
+	m.gatesMu.Lock()
+	defer m.gatesMu.Unlock()
+	if m.gates == nil {
+		m.gates = map[ResourceKey]*connectionGate{}
+	}
+	gate := m.gates[key]
+	if gate == nil {
+		gate = &connectionGate{}
+		m.gates[key] = gate
+	}
+	return gate
+}
+
 // Observe reads real state without persisting the returned observation.
 func (m *Manager) Observe(ctx context.Context, key ResourceKey) (Observation, error) {
-	record := m.store.Snapshot().Resources[key]
+	snapshot := m.store.Snapshot()
+	record := snapshot.Resources[key]
 	if record == nil {
+		return Observation{}, fmt.Errorf("resource %s not found", key.String())
+	}
+	if gate := m.connectionGateFor(*record, snapshot); gate != nil {
+		if !gate.acquireRead() {
+			return Observation{}, ErrParentDeleting
+		}
+		defer gate.operations.RUnlock()
+	}
+	lock := m.resources.lock(key)
+	defer lock.Unlock()
+	// Re-read after admission and ResourceKey serialization so an observation
+	// cannot dispatch against a record removed while waiting.
+	record = m.store.Snapshot().Resources[key]
+	if record == nil || record.Phase == PhaseRemoved {
 		return Observation{}, fmt.Errorf("resource %s not found", key.String())
 	}
 	adapter, err := m.adapter(key.Kind)
@@ -43,18 +162,52 @@ func (m *Manager) Observe(ctx context.Context, key ResourceKey) (Observation, er
 // Ensure commits Creating before invoking the adapter. A failed Ensure retains
 // a non-zero ObjectRef as CleanupPending so a later Delete can finish cleanup.
 func (m *Manager) Ensure(ctx context.Context, record ResourceRecord) (Observation, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if record.Owner != nil {
-		parent := m.store.Snapshot().Resources[*record.Owner]
-		if parent != nil && (parent.Phase == PhaseDeleting || parent.Phase == PhaseCleanupPending || parent.Phase == PhaseRemoved) {
+	gate := m.gateFor(record)
+	if record.Key.Kind == KindConnection {
+		gate.beginExclusive()
+		gate.operations.Lock()
+		defer func() {
+			gate.syncAdmission(m.store.Snapshot().Resources[record.Key])
+			gate.operations.Unlock()
+			gate.exclusive.Unlock()
+		}()
+	} else if gate != nil {
+		if !gate.acquireRead() {
 			return Observation{}, ErrParentDeleting
 		}
+		defer gate.operations.RUnlock()
+	}
+	return m.ensure(ctx, record, nil)
+}
+
+// ensure performs one resource operation. lockedRoot is held by the enclosing
+// graph operation and must not be acquired recursively.
+func (m *Manager) ensure(ctx context.Context, record ResourceRecord, lockedRoot *ResourceKey) (Observation, error) {
+	if err := m.checkParentAdmission(record); err != nil {
+		return Observation{}, err
 	}
 	adapter, err := m.adapter(record.Key.Kind)
 	if err != nil {
 		return Observation{}, err
+	}
+	if lockedRoot == nil || *lockedRoot != record.Key {
+		lock := m.resources.lock(record.Key)
+		defer lock.Unlock()
+	}
+	// Admission is checked again after waiting for the ResourceKey lock. This
+	// also protects direct child operations whose owner has no Connection gate.
+	if err := m.checkParentAdmission(record); err != nil {
+		return Observation{}, err
+	}
+	current := m.store.Snapshot().Resources[record.Key]
+	currentExists := current != nil
+	var currentRevision uint64
+	if current != nil {
+		currentRevision = current.Revision
+		record.Revision = current.Revision
+		if record.OperationID == "" {
+			record.OperationID = current.OperationID
+		}
 	}
 	if record.OperationID == "" {
 		record.OperationID = uuid.NewString()
@@ -63,22 +216,27 @@ func (m *Manager) Ensure(ctx context.Context, record ResourceRecord) (Observatio
 	record.Health = HealthUnknown
 	record.Revision++
 	if err := m.store.Update(func(s *State) error {
-		s.Resources[record.Key] = &record
+		stored := s.Resources[record.Key]
+		if currentExists && (stored == nil || stored.Revision != currentRevision) || !currentExists && stored != nil {
+			return fmt.Errorf("write Creating for %s from revision %d: %w", record.Key.String(), currentRevision, ErrResourceConflict)
+		}
+		recordCopy := record
+		s.Resources[record.Key] = &recordCopy
 		return nil
 	}); err != nil {
 		return Observation{}, err
 	}
+	writeRevision := record.Revision
 
 	observation, ensureErr := adapter.Ensure(ctx, &record)
 	updateErr := m.store.Update(func(s *State) error {
 		current := s.Resources[record.Key]
+		if current == nil || current.Revision != writeRevision {
+			return fmt.Errorf("write %s at revision %d: %w", record.Key.String(), writeRevision, ErrResourceConflict)
+		}
 		if observation.ObjectRef.IsZero() && ensureErr != nil {
 			delete(s.Resources, record.Key)
 			return nil
-		}
-		if current == nil {
-			current = &record
-			s.Resources[record.Key] = current
 		}
 		current.ObjectRef = observation.ObjectRef
 		current.Revision++
@@ -96,6 +254,17 @@ func (m *Manager) Ensure(ctx context.Context, record ResourceRecord) (Observatio
 	return observation, errors.Join(ensureErr, updateErr)
 }
 
+func (m *Manager) checkParentAdmission(record ResourceRecord) error {
+	if record.Owner == nil {
+		return nil
+	}
+	parent := m.store.Snapshot().Resources[*record.Owner]
+	if parent != nil && (parent.Phase == PhaseDeleting || parent.Phase == PhaseCleanupPending || parent.Phase == PhaseRemoved) {
+		return ErrParentDeleting
+	}
+	return nil
+}
+
 // EnsureGraph creates every supplied resource in Owner/Requires dependency
 // order, including shared requirements outside the root's ownership subtree.
 // Adapters must deduplicate retries by stable ResourceKey and OperationID,
@@ -104,9 +273,6 @@ func (m *Manager) EnsureGraph(ctx context.Context, records []ResourceRecord) err
 	if len(records) == 0 {
 		return nil
 	}
-	m.graphMu.Lock()
-	defer m.graphMu.Unlock()
-
 	combined := m.store.Snapshot()
 	byKey := make(map[ResourceKey]ResourceRecord, len(records))
 	for i := range records {
@@ -126,13 +292,33 @@ func (m *Manager) EnsureGraph(ctx context.Context, records []ResourceRecord) err
 	}
 
 	root := records[0]
+	gate := m.connectionGateFor(root, combined)
+	if gate != nil {
+		if root.Key.Kind == KindConnection {
+			gate.beginExclusive()
+			gate.operations.Lock()
+			defer func() {
+				gate.syncAdmission(m.store.Snapshot().Resources[root.Key])
+				gate.operations.Unlock()
+				gate.exclusive.Unlock()
+			}()
+		} else {
+			if !gate.acquireRead() {
+				return ErrParentDeleting
+			}
+			defer gate.operations.RUnlock()
+		}
+	}
+	rootLock := m.resources.lock(root.Key)
+	defer rootLock.Unlock()
+
 	hasPartialObjects := false
 	for _, key := range order {
 		record, ok := byKey[key]
 		if !ok {
 			continue
 		}
-		observation, ensureErr := m.Ensure(ctx, record)
+		observation, ensureErr := m.ensure(ctx, record, &root.Key)
 		if !observation.ObjectRef.IsZero() {
 			hasPartialObjects = true
 		}
@@ -168,10 +354,51 @@ func (m *Manager) markGraphRoot(root ResourceRecord, cause error, hasPartialObje
 // Delete removes an owned graph while preserving every Owner/Requires
 // dependency needed to retry a failed dependent. Independent cleanup continues.
 func (m *Manager) Delete(ctx context.Context, key ResourceKey) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	snapshot := m.store.Snapshot()
+	root := snapshot.Resources[key]
+	var gate *connectionGate
+	if key.Kind == KindConnection {
+		gate = m.connectionGate(key)
+		gate.beginExclusive()
+	} else if root != nil {
+		gate = m.connectionGateFor(*root, snapshot)
+		// Cleanup is admitted even after creation closes. If a Connection writer
+		// is waiting, RWMutex joins this operation before cleanup can continue.
+		if gate != nil {
+			gate.operations.RLock()
+		}
+	}
+	if gate != nil && key.Kind != KindConnection {
+		defer gate.operations.RUnlock()
+	}
+
+	rootLock := m.resources.lock(key)
+	defer rootLock.Unlock()
+	joined := false
+	if gate != nil && key.Kind == KindConnection {
+		defer func() {
+			if joined {
+				gate.operations.Unlock()
+			}
+			gate.syncAdmission(m.store.Snapshot().Resources[key])
+			gate.exclusive.Unlock()
+		}()
+		current := m.store.Snapshot().Resources[key]
+		if current == nil || current.Phase == PhaseRemoved {
+			return nil
+		}
+		// Close admission and publish Deleting before joining admitted readers.
+		// New children fail immediately; already-started operations finish first.
+		if _, err := m.transition(key, PhaseDeleting, nil, nil); err != nil {
+			return err
+		}
+		gate.operations.Lock()
+		joined = true
+	}
+
+	// Re-read after exclusive admission so children admitted before Deleting are
+	// included in this graph cleanup rather than left behind by a stale snapshot.
+	snapshot = m.store.Snapshot()
 	order, err := snapshot.OwnedDeleteOrder(key)
 	if err != nil {
 		return err
@@ -195,7 +422,7 @@ func (m *Manager) Delete(ctx context.Context, key ResourceKey) error {
 			failed[current] = true
 			continue
 		}
-		if err := m.deleteOne(ctx, current); err != nil {
+		if err := m.deleteOne(ctx, current, &key); err != nil {
 			failed[current] = true
 			errs = append(errs, err)
 		}
@@ -221,12 +448,17 @@ func blockedByFailedDependent(snapshot State, failed map[ResourceKey]bool, depen
 	return false
 }
 
-func (m *Manager) deleteOne(ctx context.Context, key ResourceKey) error {
+func (m *Manager) deleteOne(ctx context.Context, key ResourceKey, lockedRoot *ResourceKey) error {
+	if lockedRoot == nil || *lockedRoot != key {
+		lock := m.resources.lock(key)
+		defer lock.Unlock()
+	}
 	record := m.store.Snapshot().Resources[key]
 	if record == nil || record.Phase == PhaseRemoved {
 		return nil
 	}
-	if err := m.mark(key, PhaseDeleting, nil); err != nil {
+	deletingRevision, err := m.transition(key, PhaseDeleting, nil, nil)
+	if err != nil {
 		return err
 	}
 	adapter, adapterErr := m.adapter(key.Kind)
@@ -240,17 +472,28 @@ func (m *Manager) deleteOne(ctx context.Context, key ResourceKey) error {
 	if deleteErr != nil {
 		phase = PhaseCleanupPending
 	}
-	return errors.Join(deleteErr, m.mark(key, phase, deleteErr))
+	_, updateErr := m.transition(key, phase, deleteErr, &deletingRevision)
+	return errors.Join(deleteErr, updateErr)
 }
 
-func (m *Manager) mark(key ResourceKey, phase Phase, cause error) error {
-	return m.store.Update(func(s *State) error {
+// transition writes a phase and returns its committed Revision. A non-nil
+// expected Revision makes this a compare-and-swap writeback for adapter results.
+func (m *Manager) transition(key ResourceKey, phase Phase, cause error, expected *uint64) (uint64, error) {
+	var revision uint64
+	err := m.store.Update(func(s *State) error {
 		record := s.Resources[key]
 		if record == nil {
+			if expected != nil {
+				return fmt.Errorf("write %s at revision %d: %w", key.String(), *expected, ErrResourceConflict)
+			}
 			return nil
+		}
+		if expected != nil && record.Revision != *expected {
+			return fmt.Errorf("write %s at revision %d, current revision %d: %w", key.String(), *expected, record.Revision, ErrResourceConflict)
 		}
 		record.Phase = phase
 		record.Revision++
+		revision = record.Revision
 		if phase == PhaseCleanupPending {
 			record.Health = HealthUnknown
 		}
@@ -261,11 +504,15 @@ func (m *Manager) mark(key ResourceKey, phase Phase, cause error) error {
 		}
 		return nil
 	})
+	return revision, err
+}
+
+func (m *Manager) mark(key ResourceKey, phase Phase, cause error) error {
+	_, err := m.transition(key, phase, cause, nil)
+	return err
 }
 
 func (m *Manager) SetCurrentConnection(id string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	return m.store.Update(func(s *State) error {
 		if id != "" {
 			key := ResourceKey{Kind: KindConnection, ID: id}
@@ -297,8 +544,22 @@ func (m *Manager) Recover(ctx context.Context) error {
 			_, err := m.Ensure(ctx, *record)
 			errs = append(errs, err)
 		case record.RecoveryPolicy == ObserveOnly && record.Phase == PhaseActive:
-			_, err := m.Observe(ctx, key)
-			errs = append(errs, err)
+			_, observeErr := m.Observe(ctx, key)
+			if observeErr == nil {
+				continue
+			}
+			expected := record.Revision
+			updateErr := m.store.Update(func(state *State) error {
+				current := state.Resources[key]
+				if current == nil || current.Revision != expected {
+					return fmt.Errorf("write observation failure for %s at revision %d: %w", key.String(), expected, ErrResourceConflict)
+				}
+				current.Health = HealthUnhealthy
+				current.LastError = observeErr.Error()
+				current.Revision++
+				return nil
+			})
+			errs = append(errs, errors.Join(observeErr, updateErr))
 		}
 	}
 	return errors.Join(errs...)

@@ -119,7 +119,7 @@ func TestRuntime_CloneReadyCancelCleanup(t *testing.T) {
 			}))
 			defer server.Close()
 			factory := util.InitFactoryByBytes([]byte("apiVersion: v1\nkind: Config\nclusters:\n- name: test\n  cluster:\n    server: "+server.URL+"\ncontexts:\n- name: test\n  context:\n    cluster: test\n    namespace: test\ncurrent-context: test\n"), "test")
-			cfg := Config{WorkloadNamespace: "test", Workloads: []string{"deployments/app"}, Headers: map[string]string{"user": "alice"}, LocalDir: t.TempDir(), RemoteDir: "/app", TargetContainer: "app", TargetImage: "debug:v2"}
+			cfg := Config{WorkloadNamespace: "test", Workloads: []string{"deployments/app"}, Headers: map[string]string{"user": "alice"}, LocalDir: t.TempDir(), RemoteDir: "/app", TargetContainer: "app", TargetImage: "debug:v2", ConnectionID: "conn-a", SyncSessionID: "session-a", OwnerID: "owner-a"}
 			r := New(ctx, cfg, client, factory, nil, nil)
 			defer r.Stop()
 			var workerCtx context.Context
@@ -150,8 +150,17 @@ func TestRuntime_CloneReadyCancelCleanup(t *testing.T) {
 			if created.GetLabels()["source-only"] != "controller-label" {
 				t.Fatal("source controller labels should remain on the cloned controller")
 			}
-			if !maps.Equal(spec.Labels, GeneratedPodLabels("app", created.GetName())) {
-				t.Fatalf("pod labels=%v, want generated sync labels only", spec.Labels)
+			wantLabels := GeneratedPodLabels("app", created.GetName())
+			wantLabels["kubevpn.io/connection-id"] = cfg.ConnectionID
+			wantLabels["kubevpn.io/sync-session-id"] = cfg.SyncSessionID
+			wantLabels["kubevpn.io/owner-id"] = cfg.OwnerID
+			for key, value := range wantLabels {
+				if created.GetLabels()[key] != value {
+					t.Errorf("controller label %s=%q, want %q", key, created.GetLabels()[key], value)
+				}
+			}
+			if !maps.Equal(spec.Labels, wantLabels) {
+				t.Fatalf("pod labels=%v, want generated sync and ownership labels", spec.Labels)
 			}
 			if created.GetUID() != "" || created.GetName() == original.Name || len(spec.Spec.Containers) != 2 {
 				t.Fatalf("invalid clone: %v", created)
