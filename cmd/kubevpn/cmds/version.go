@@ -35,6 +35,7 @@ func reformatDate(buildTime string) string {
 func CmdVersion(cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "version",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Print the client version information"),
 		Long: templates.LongDesc(i18n.T(`
 		Print the client version information
@@ -42,7 +43,7 @@ func CmdVersion(cmdutil.Factory) *cobra.Command {
 		Run: func(cmd *cobra.Command, args []string) {
 			fmt.Printf("KubeVPN: CLI\n")
 			fmt.Printf("    Version: %s\n", config.Version)
-			fmt.Printf("    Daemon: %s\n", getDaemonVersion())
+			fmt.Printf("    Daemon: %s\n", getDaemonVersion(cmd.Context()))
 			fmt.Printf("    Image: %s\n", config.Image)
 			fmt.Printf("    Branch: %s\n", Branch)
 			fmt.Printf("    Git commit: %s\n", config.GitCommit)
@@ -63,12 +64,12 @@ func init() {
 	}
 }
 
-func getDaemonVersion() string {
+func getDaemonVersion(ctx context.Context) string {
 	cli, err := daemon.GetClient(false)
 	if err != nil {
 		return "unknown"
 	}
-	version, err := cli.Version(context.Background(), &rpc.VersionRequest{})
+	version, err := cli.Version(ctx, &rpc.VersionRequest{})
 	if err != nil {
 		return "unknown"
 	}

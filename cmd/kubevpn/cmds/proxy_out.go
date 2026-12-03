@@ -21,6 +21,7 @@ func CmdProxyOut(f cmdutil.Factory) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "proxy-out",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Expose cluster workloads through a local outbound proxy"),
 		Long: templates.LongDesc(i18n.T(`
 Expose cluster workloads through a local outbound proxy.

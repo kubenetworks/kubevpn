@@ -24,6 +24,7 @@ func CmdDaemon(cmdutil.Factory) *cobra.Command {
 	var opt = &daemon.SvrOption{}
 	cmd := &cobra.Command{
 		Use:   "daemon",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Startup kubevpn daemon server"),
 		Long:  templates.LongDesc(i18n.T(`Startup kubevpn daemon server`)),
 		PreRunE: func(cmd *cobra.Command, args []string) error {

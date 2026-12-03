@@ -34,6 +34,13 @@ func TestBuildTunnelCommand_SetsManagerServiceAndAgent(t *testing.T) {
 	t.Fatalf("tunnel environment is missing port-free %s", wantEnv)
 }
 
+func TestBuildTunnelCommand_UsesTunnelSubcommand(t *testing.T) {
+	cmd := buildTunnelCommand(context.Background(), "kubevpn", "kubevpn-traffic-manager.kubevpn", "node-a")
+	if len(cmd.Args) < 2 || cmd.Args[1] != "tunnel" {
+		t.Fatalf("node-agent must invoke tunnel, got %v", cmd.Args)
+	}
+}
+
 func TestConfigMapInformer_UsesResourceNameFieldSelector(t *testing.T) {
 	clientset := fake.NewSimpleClientset()
 	var listSelector string

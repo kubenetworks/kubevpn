@@ -6,8 +6,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/grpc"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	utilcomp "k8s.io/kubectl/pkg/util/completion"
 	"k8s.io/kubectl/pkg/util/i18n"
@@ -130,19 +129,10 @@ func CmdProxy(f cmdutil.Factory) *cobra.Command {
 				OriginKubeconfigPath: util.GetKubeConfigPath(f),
 				ManagerNamespace:     managerNamespace,
 			}
-			resp, err := cli.Proxy(context.Background())
+			_, err = runRPCStream[rpc.ProxyRequest, rpc.ConnectResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Proxy(ctx)
+			}, req, os.Stdout)
 			if err != nil {
-				return err
-			}
-			err = resp.Send(req)
-			if err != nil {
-				return err
-			}
-			_, err = printProgressStream[rpc.ConnectResponse](cmd.Context(), resp, os.Stdout)
-			if err != nil {
-				if status.Code(err) == codes.Canceled {
-					return nil
-				}
 				return err
 			}
 			printSlogan(os.Stdout)
@@ -151,11 +141,13 @@ func CmdProxy(f cmdutil.Factory) *cobra.Command {
 				// leave from cluster resources
 				<-cmd.Context().Done()
 
-				err = leave(cli, ns, args)
+				cleanupCtx, cleanupCancel := detachedCleanupContext(cmd.Context())
+				defer cleanupCancel()
+				err = leave(cleanupCtx, cli, ns, args)
 				if err != nil {
 					return err
 				}
-				err = disconnect(cli, bytes, ns, sshConf)
+				err = disconnect(cleanupCtx, cli, bytes, ns, sshConf)
 				if err != nil {
 					return err
 				}
@@ -167,7 +159,7 @@ func CmdProxy(f cmdutil.Factory) *cobra.Command {
 	cmd.Flags().StringToStringVarP(&headers, "headers", "H", map[string]string{}, "Traffic with special headers (use `and` to match all headers) with reverse it to local PC, If not special, redirect all traffic to local PC. format: <KEY>=<VALUE> eg: --headers foo=bar --headers env=dev")
 	cmd.Flags().StringArrayVar(&portmap, "portmap", []string{}, "Port map, map container port to local port, format: [tcp/udp]/containerPort:localPort, If not special, localPort will use containerPort. eg: tcp/80:8080 or udp/5000:5001 or 80 or 80:8080")
 	handler.AddCommonFlags(cmd.Flags(), &transferImage, &imagePullSecretName)
-	cmd.Flags().BoolVar(&foreground, "foreground", false, "foreground hang up")
+	cmd.Flags().BoolVar(&foreground, "foreground", false, "Run in the foreground and clean up the proxy and connection on exit")
 	cmd.Flags().StringVar(&managerNamespace, "manager-namespace", "", "The namespace where the traffic manager is to be found. Only works in cluster mode (install kubevpn server by helm)")
 
 	handler.AddExtraRoute(cmd.Flags(), extraRoute)
@@ -176,25 +168,10 @@ func CmdProxy(f cmdutil.Factory) *cobra.Command {
 	return cmd
 }
 
-func leave(cli rpc.DaemonClient, ns string, args []string) error {
-	req := &rpc.LeaveRequest{
-		Namespace: ns,
-		Workloads: args,
-	}
-	resp, err := cli.Leave(context.Background())
-	if err != nil {
-		return err
-	}
-	err = resp.Send(req)
-	if err != nil {
-		return err
-	}
-	_, err = printProgressStream[rpc.LeaveResponse](nil, resp, os.Stdout)
-	if err != nil {
-		if status.Code(err) == codes.Canceled {
-			return nil
-		}
-		return err
-	}
-	return nil
+func leave(ctx context.Context, cli rpc.DaemonClient, ns string, args []string) error {
+	req := &rpc.LeaveRequest{Namespace: ns, Workloads: args}
+	_, err := runRPCStream[rpc.LeaveRequest, rpc.LeaveResponse](ctx, func(streamCtx context.Context) (grpc.ClientStream, error) {
+		return cli.Leave(streamCtx)
+	}, req, os.Stdout)
+	return err
 }

@@ -34,6 +34,7 @@ func CmdSSH(cmdutil.Factory) *cobra.Command {
 	var lite bool
 	cmd := &cobra.Command{
 		Use:   "ssh",
+		Args:  cobra.NoArgs,
 		Short: "Ssh to jump server",
 		Long: templates.LongDesc(i18n.T(`
 		Ssh to jump server

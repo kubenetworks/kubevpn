@@ -72,12 +72,10 @@ const (
 	// so they always agree.
 	ObfuscationKey = "KUBEVPN_OBFUSCATE"
 
+	// ContainerTrafficManager is the unified traffic-manager container name.
+	ContainerTrafficManager = "manager"
 	// ContainerSidecarEnvoy is the container name for the Envoy proxy sidecar.
 	ContainerSidecarEnvoy = "envoy"
-	// ContainerSidecarXDS is the container name for the xDS server sidecar.
-	ContainerSidecarXDS = "xds"
-	// ContainerSidecarDNS is the container name for the DNS forward server sidecar.
-	ContainerSidecarDNS = "dns"
 	// ContainerSidecarVPN is the container name for the VPN sidecar.
 	ContainerSidecarVPN = "vpn"
 	// ContainerSidecarSyncthing is the container name for the Syncthing file-sync sidecar.

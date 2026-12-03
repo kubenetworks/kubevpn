@@ -31,7 +31,7 @@ Local Machine                          Traffic Manager Pod
 
 ## 3. DNS Forward Server (`forward_server.go`)
 
-Runs in the traffic manager pod as the `dns` container (`kubevpn dns`), listening on port 53.
+Runs as the DNS component of the unified `manager` container, started by `kubevpn server`, and listens on port 53/UDP.
 
 ### Resolution Strategy
 

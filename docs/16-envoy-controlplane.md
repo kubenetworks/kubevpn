@@ -259,10 +259,10 @@ succeeds, the other gets a 409 and retries with a fresh Get. `retry.DefaultBacko
 
 ## 6. Startup Flow
 
-`Main()` orchestrates everything:
+`Run()` orchestrates the xDS component inside the unified traffic-manager process:
 
 ```
-Main(ctx, factory, port, logger):
+Run(ctx, RunOptions{Factory, Clientset, Namespace, Port, Logger, Health, Ready}):
   1. Create SnapshotCache + Processor
   2. Create TunConfigServer (fatal on failure) + start LeaseReaper
   3. Start gRPC server (goroutine)
@@ -276,7 +276,7 @@ runs `InitDHCP` (a ConfigMap read/create), which can transiently fail on a fresh
 created traffic-manager pod whose network is not yet ready (`connect: connection refused`
 to the API server ClusterIP). It therefore retries with a bounded exponential backoff
 (`initDHCPBackoff`, ~1 min). If init still fails, `Main` returns the error — **fatal**,
-so the xds container exits non-zero and Kubernetes restarts it. This avoids the failure
+so the unified server exits non-zero and Kubernetes restarts the manager Pod. This avoids the failure
 mode where the gRPC server comes up **without** `TunConfigService` registered: that
 endpoint is otherwise healthy and never restarts, so every client's TUN setup fails
 permanently with `unknown service rpc.TunConfigService`.
@@ -310,7 +310,7 @@ Envoy routes requests with `x-user: alice` to `198.18.0.5:9080` (Alice's local m
 
 | File | Purpose |
 |------|---------|
-| `pkg/xds/xds.go` | `Main()` — startup orchestration (TunConfigServer init is fatal on failure) |
+| `pkg/xds/xds.go` | `Run()` — xDS component orchestration with injectable client/watch and aggregate health (TunConfigServer init is fatal on failure) |
 | `pkg/xds/cache.go` | Virtual/Rule types, xDS resource generation |
 | `pkg/xds/processor.go` | Processor — YAML → xDS snapshot pipeline |
 | `pkg/xds/watcher.go` | ConfigMap watcher with informer |

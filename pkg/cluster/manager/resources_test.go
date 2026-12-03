@@ -6,29 +6,20 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 )
 
-func TestTcpProbes(t *testing.T) {
-	liveness, readiness, startup := tcpProbes(8080)
-
-	if liveness == nil || readiness == nil || startup == nil {
-		t.Fatal("expected non-nil probes")
-	}
-
-	// All three must have TCPSocket handler on the same port
+func TestGrpcProbes(t *testing.T) {
+	liveness, readiness, startup := grpcProbes(9002)
 	for name, probe := range map[string]*v1.Probe{"liveness": liveness, "readiness": readiness, "startup": startup} {
-		if probe.TCPSocket == nil {
-			t.Fatalf("%s: expected TCP socket handler", name)
+		if probe == nil || probe.GRPC == nil {
+			t.Fatalf("%s: expected gRPC handler", name)
 		}
-		if probe.TCPSocket.Port != intstr.FromInt32(8080) {
-			t.Errorf("%s: expected port 8080, got %v", name, probe.TCPSocket.Port)
+		if probe.GRPC.Port != 9002 || probe.TCPSocket != nil {
+			t.Errorf("%s: expected gRPC port 9002 only, got %+v", name, probe)
 		}
 	}
-
-	// Timing: liveness is most lenient, startup is most aggressive
 	if liveness.InitialDelaySeconds != 5 || liveness.PeriodSeconds != 15 || liveness.FailureThreshold != 3 {
 		t.Errorf("liveness timing: delay=%d period=%d failures=%d", liveness.InitialDelaySeconds, liveness.PeriodSeconds, liveness.FailureThreshold)
 	}
@@ -40,25 +31,18 @@ func TestTcpProbes(t *testing.T) {
 	}
 }
 
-// Req3: the traffic-manager server and xds containers default to
-// --debug so kubectl logs shows Debug; dns has no debug flag and must not get it.
-func TestGenDeploySpec_SidecarDefaultDebug(t *testing.T) {
+func TestGenDeploySpec_ManagerDefaultsToDebug(t *testing.T) {
 	deploy := genDeploySpec("ns", "img:latest", "")
-	byName := map[string]v1.Container{}
-	for _, c := range deploy.Spec.Template.Spec.Containers {
-		byName[c.Name] = c
+	containers := deploy.Spec.Template.Spec.Containers
+	if len(containers) != 1 {
+		t.Fatalf("expected one manager container, got %d", len(containers))
 	}
-
-	// All kubevpn server-side containers (server, xds, dns) default to Debug so the full record
-	// is available via `kubectl logs`.
-	for _, name := range []string{config.ContainerSidecarVPN, config.ContainerSidecarXDS, config.ContainerSidecarDNS} {
-		c, ok := byName[name]
-		if !ok {
-			t.Fatalf("container %q not found", name)
-		}
-		if !slices.Contains(c.Args, "--debug") {
-			t.Errorf("container %q args should contain --debug, got %v", name, c.Args)
-		}
+	manager := containers[0]
+	if manager.Name != config.ContainerTrafficManager {
+		t.Fatalf("expected manager container, got %q", manager.Name)
+	}
+	if !slices.Contains(manager.Args, "--debug") {
+		t.Errorf("manager args should contain --debug, got %v", manager.Args)
 	}
 }
 
@@ -70,8 +54,6 @@ func TestGenDeploySpec_ImagePullSecret(t *testing.T) {
 	}
 }
 
-// Fix 1: the traffic-manager must use the Recreate strategy so at most one
-// xds pod (and thus one TunConfigServer lease writer) runs at a time.
 func TestGenDeploySpec_RecreateStrategy(t *testing.T) {
 	deploy := genDeploySpec("ns", "img:latest", "")
 	if deploy.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
@@ -89,19 +71,13 @@ func TestGenDeploySpec_NoImagePullSecret(t *testing.T) {
 func TestGenDeploySpec_ProbesSet(t *testing.T) {
 	deploy := genDeploySpec("ns", "img:latest", "")
 	containers := deploy.Spec.Template.Spec.Containers
-	if len(containers) != 3 {
-		t.Fatalf("expected 3 containers, got %d", len(containers))
+	if len(containers) != 1 {
+		t.Fatalf("expected one manager container, got %d", len(containers))
 	}
-	// VPN and xds containers have probes; DNS container does not
-	for _, c := range containers[:2] {
-		if c.LivenessProbe == nil {
-			t.Errorf("container %s: missing liveness probe", c.Name)
-		}
-		if c.ReadinessProbe == nil {
-			t.Errorf("container %s: missing readiness probe", c.Name)
-		}
-		if c.StartupProbe == nil {
-			t.Errorf("container %s: missing startup probe", c.Name)
+	manager := containers[0]
+	for name, probe := range map[string]*v1.Probe{"liveness": manager.LivenessProbe, "readiness": manager.ReadinessProbe, "startup": manager.StartupProbe} {
+		if probe == nil || probe.GRPC == nil || probe.GRPC.Port != 9002 || probe.TCPSocket != nil {
+			t.Errorf("%s probe must use aggregate gRPC 9002: %+v", name, probe)
 		}
 	}
 }

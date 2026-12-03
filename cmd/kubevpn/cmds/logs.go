@@ -18,6 +18,7 @@ func CmdLogs(f cmdutil.Factory) *cobra.Command {
 	req := &rpc.LogRequest{}
 	cmd := &cobra.Command{
 		Use:   "logs",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Log kubevpn daemon grpc server"),
 		Long: templates.LongDesc(i18n.T(`
 		Print the logs for kubevpn daemon grpc server. it will show sudo daemon and daemon grpc server log in both

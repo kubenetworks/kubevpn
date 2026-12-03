@@ -45,7 +45,7 @@ func TestPrintProgressStream_RendersStepsAndCapturesConnID(t *testing.T) {
 		{Message: plog.EncodeStep(plog.StepEnd, "Forwarded ports (TCP/UDP/xDS)\n"), ConnectionID: "abc123def456"},
 	}}
 	var buf strings.Builder
-	id, err := printProgressStream[rpc.ConnectResponse](context.Background(), stream, &buf)
+	id, err := printProgressStream[rpc.ConnectResponse](context.Background(), stream, &buf, func() {})
 	if err != nil {
 		t.Fatalf("printProgressStream: %v", err)
 	}

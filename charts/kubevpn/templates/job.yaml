@@ -33,6 +33,6 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - kubevpn
-            - once
+            - helm-init
             - --image
             - "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"

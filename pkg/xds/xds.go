@@ -9,12 +9,12 @@ import (
 	"github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	serverv3 "github.com/envoyproxy/go-control-plane/pkg/server/v3"
 	log "github.com/sirupsen/logrus"
+	"google.golang.org/grpc/health"
 	"k8s.io/client-go/kubernetes"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
 // applyDebugLevel raises the logger to DebugLevel when --debug is set. The
@@ -27,25 +27,52 @@ func applyDebugLevel(logger *log.Entry) {
 	}
 }
 
-// Main starts the envoy xDS control plane: gRPC server, ConfigMap watcher, and snapshot processor.
-func Main(ctx context.Context, factory cmdutil.Factory, port uint, logger *log.Entry) error {
+type WatchFunc func(context.Context, chan<- NotifyMessage, ...OnDHCPChange) error
+
+type RunOptions struct {
+	Factory   cmdutil.Factory
+	Clientset kubernetes.Interface
+	Namespace string
+	Port      uint
+	Logger    *log.Entry
+	Health    *health.Server
+	Ready     func()
+	Watch     WatchFunc
+}
+
+// Run starts the envoy xDS control plane with injectable Kubernetes dependencies.
+func Run(ctx context.Context, opts RunOptions) error {
+	if opts.Logger == nil {
+		opts.Logger = plog.G(ctx)
+	}
+	if opts.Clientset == nil {
+		return fmt.Errorf("xds clientset is required")
+	}
+	if opts.Namespace == "" {
+		return fmt.Errorf("xds namespace is required")
+	}
+	if opts.Watch == nil {
+		opts.Watch = func(ctx context.Context, ch chan<- NotifyMessage, callbacks ...OnDHCPChange) error {
+			return WatchClient(ctx, opts.Clientset, opts.Namespace, ch, callbacks...)
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var workers sync.WaitGroup
-	applyDebugLevel(logger)
-	snapshotCache := cache.NewSnapshotCache(false, cache.IDHash{}, logger)
-	proc := newProcessor(snapshotCache, logger)
+	applyDebugLevel(opts.Logger)
+	snapshotCache := cache.NewSnapshotCache(false, cache.IDHash{}, opts.Logger)
+	proc := newProcessor(snapshotCache, opts.Logger)
 
-	namespace, _ := util.GetNamespace(factory)
-	restConfig, _ := factory.ToRESTConfig()
-	clientset, _ := kubernetes.NewForConfig(restConfig)
-
+	var factories []cmdutil.Factory
+	if opts.Factory != nil {
+		factories = append(factories, opts.Factory)
+	}
 	// TunConfigServer is a hard prerequisite for the data plane. Its init retries
-	// transient API blips internally; a returned error is fatal so the container
+	// transient API blips internally; a returned error is fatal so the process
 	// exits non-zero and K8s restarts it, rather than serving an xDS endpoint that
 	// silently lacks TunConfigService (which would fail every client's TUN setup
 	// with "unknown service rpc.TunConfigService" for the pod's whole lifetime).
-	tunConfig, err := NewTunConfigServer(ctx, clientset, namespace, factory)
+	tunConfig, err := NewTunConfigServer(ctx, opts.Clientset, opts.Namespace, factories...)
 	if err != nil {
 		return fmt.Errorf("start TunConfigServer: %w", err)
 	}
@@ -84,7 +111,7 @@ func Main(ctx context.Context, factory cmdutil.Factory, port uint, logger *log.E
 	go func() {
 		defer workers.Done()
 		server := serverv3.NewServer(ctx, snapshotCache, nil)
-		errChan <- runServer(ctx, server, tunConfig, port)
+		errChan <- runServer(ctx, server, tunConfig, opts.Port, opts.Health, opts.Ready)
 	}()
 
 	notifyCh := make(chan NotifyMessage, 100)
@@ -93,7 +120,7 @@ func Main(ctx context.Context, factory cmdutil.Factory, port uint, logger *log.E
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		errChan <- Watch(ctx, factory, notifyCh, tunConfig.ReconcileDHCP, tunConfig.ReconcileAllocsFromConfigMap)
+		errChan <- opts.Watch(ctx, notifyCh, tunConfig.ReconcileDHCP, tunConfig.ReconcileAllocsFromConfigMap)
 	}()
 
 	for {

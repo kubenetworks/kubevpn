@@ -15,6 +15,7 @@ func CmdSyncthing(cmdutil.Factory) *cobra.Command {
 	var dir string
 	cmd := &cobra.Command{
 		Use:   "syncthing",
+		Args:  cobra.NoArgs,
 		Short: i18n.T("Syncthing"),
 		Long:  templates.LongDesc(i18n.T(`Syncthing`)),
 		RunE: func(cmd *cobra.Command, args []string) (err error) {

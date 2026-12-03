@@ -5,8 +5,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/grpc"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
@@ -20,10 +19,17 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
+// resolveUninstallNamespace keeps namespace selection on --namespace. The optional
+// positional manager name is accepted for compatibility but never overrides it.
+func resolveUninstallNamespace(namespace string, _ []string) string {
+	return namespace
+}
+
 func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 	var sshConf = &pkgssh.SshConfig{}
 	cmd := &cobra.Command{
-		Use:   "uninstall",
+		Use:   "uninstall [MANAGER_NAME]",
+		Args:  cobra.MaximumNArgs(1),
 		Short: "Uninstall all resource create by kubevpn in k8s cluster",
 		Long: templates.LongDesc(i18n.T(`
 		Uninstall all resource create by kubevpn in k8s cluster
@@ -62,24 +68,21 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			ns = resolveUninstallNamespace(ns, args)
 			cli, err := daemon.GetClient(false)
 			if err != nil {
 				return err
 			}
-			disconnectResp, err := cli.Disconnect(context.Background())
-			if err != nil {
-				plog.G(cmd.Context()).Warnf("Failed to disconnect from cluter: %v", err)
-			} else {
-				err = disconnectResp.Send(&rpc.DisconnectRequest{
-					KubeconfigBytes: ptr.To(string(bytes)),
-					Namespace:       ptr.To(ns),
-					SshJump:         handler.SshConfigToRPC(sshConf),
-					Level:           plog.GetLogLevel(),
-				})
-				if err != nil {
-					plog.G(cmd.Context()).Warnf("Failed to disconnect from cluter: %v", err)
-				}
-				_, _ = printProgressStream[rpc.DisconnectResponse](cmd.Context(), disconnectResp, os.Stdout)
+			_, disconnectErr := runRPCStream[rpc.DisconnectRequest, rpc.DisconnectResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Disconnect(ctx)
+			}, &rpc.DisconnectRequest{
+				KubeconfigBytes: ptr.To(string(bytes)),
+				Namespace:       ptr.To(ns),
+				SshJump:         handler.SshConfigToRPC(sshConf),
+				Level:           plog.GetLogLevel(),
+			}, os.Stdout)
+			if disconnectErr != nil {
+				plog.G(cmd.Context()).Warnf("Failed to disconnect from cluster: %v", disconnectErr)
 			}
 
 			req := &rpc.UninstallRequest{
@@ -88,19 +91,10 @@ func CmdUninstall(f cmdutil.Factory) *cobra.Command {
 				SshJump:         handler.SshConfigToRPC(sshConf),
 				Level:           plog.GetLogLevel(),
 			}
-			resp, err := cli.Uninstall(context.Background())
+			_, err = runRPCStream[rpc.UninstallRequest, rpc.UninstallResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Uninstall(ctx)
+			}, req, os.Stdout)
 			if err != nil {
-				return err
-			}
-			err = resp.Send(req)
-			if err != nil {
-				return err
-			}
-			_, err = printProgressStream[rpc.UninstallResponse](cmd.Context(), resp, os.Stdout)
-			if err != nil {
-				if status.Code(err) == codes.Canceled {
-					return nil
-				}
 				return err
 			}
 			return nil

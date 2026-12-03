@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -197,275 +198,85 @@ func TestGenSecret(t *testing.T) {
 }
 
 func TestGenDeploySpec(t *testing.T) {
-	namespace := "test-ns"
-	image := "docker.io/naison/kubevpn:test"
-	imagePullSecret := "my-pull-secret"
-
-	deploy := genDeploySpec(namespace, image, imagePullSecret)
-
-	if deploy.Name != config.ConfigMapPodTrafficManager {
-		t.Fatalf("expected name %q, got %q", config.ConfigMapPodTrafficManager, deploy.Name)
+	deploy := genDeploySpec("test-ns", "docker.io/naison/kubevpn:test", "my-pull-secret")
+	if deploy.Name != config.ConfigMapPodTrafficManager || deploy.Namespace != "test-ns" {
+		t.Fatalf("unexpected manager identity: %s/%s", deploy.Namespace, deploy.Name)
 	}
-	if deploy.Namespace != namespace {
-		t.Fatalf("expected namespace %q, got %q", namespace, deploy.Namespace)
-	}
-
-	// Replicas
 	if deploy.Spec.Replicas == nil || *deploy.Spec.Replicas != 1 {
 		t.Fatal("expected replicas = 1")
 	}
-
-	// Selector
-	if deploy.Spec.Selector.MatchLabels["app"] != config.ConfigMapPodTrafficManager {
-		t.Fatalf("expected selector app=%q, got %v", config.ConfigMapPodTrafficManager, deploy.Spec.Selector.MatchLabels)
-	}
-
-	// Template labels
-	if deploy.Spec.Template.Labels["app"] != config.ConfigMapPodTrafficManager {
-		t.Fatalf("expected template label app=%q, got %v", config.ConfigMapPodTrafficManager, deploy.Spec.Template.Labels)
-	}
-
-	// ServiceAccountName
 	if deploy.Spec.Template.Spec.ServiceAccountName != config.ConfigMapPodTrafficManager {
-		t.Fatalf("expected serviceAccountName %q, got %q", config.ConfigMapPodTrafficManager, deploy.Spec.Template.Spec.ServiceAccountName)
+		t.Fatalf("unexpected service account %q", deploy.Spec.Template.Spec.ServiceAccountName)
 	}
-
-	// 3 containers
 	containers := deploy.Spec.Template.Spec.Containers
-	if len(containers) != 3 {
-		t.Fatalf("expected 3 containers, got %d", len(containers))
+	if len(containers) != 1 {
+		t.Fatalf("expected one manager container, got %d", len(containers))
 	}
-
-	// Container 0: VPN
-	vpn := containers[0]
-	if vpn.Name != config.ContainerSidecarVPN {
-		t.Fatalf("expected container[0] name %q, got %q", config.ContainerSidecarVPN, vpn.Name)
+	manager := containers[0]
+	if manager.Name != config.ContainerTrafficManager || manager.Image != "docker.io/naison/kubevpn:test" {
+		t.Fatalf("unexpected manager container: %+v", manager)
 	}
-	if vpn.Image != image {
-		t.Fatalf("expected container[0] image %q, got %q", image, vpn.Image)
+	if !slices.Equal(manager.Args, []string{"server", "--debug"}) {
+		t.Fatalf("unexpected manager args: %v", manager.Args)
 	}
-	if len(vpn.Ports) != 1 || vpn.Ports[0].ContainerPort != 10801 {
-		t.Fatalf("expected container[0] port 10801, got %v", vpn.Ports)
+	if len(manager.Ports) != 4 {
+		t.Fatalf("expected four manager ports, got %d", len(manager.Ports))
 	}
-	if vpn.LivenessProbe == nil || vpn.ReadinessProbe == nil || vpn.StartupProbe == nil {
-		t.Fatal("expected container[0] to have all three probes")
+	if manager.Resources.Requests.Cpu().String() != "500m" || manager.Resources.Requests.Memory().String() != "512Mi" {
+		t.Fatalf("unexpected requests: %v", manager.Resources.Requests)
 	}
-
-	// Container 1: Control Plane
-	cp := containers[1]
-	if cp.Name != config.ContainerSidecarXDS {
-		t.Fatalf("expected container[1] name %q, got %q", config.ContainerSidecarXDS, cp.Name)
+	if manager.Resources.Limits.Cpu().String() != "2" || manager.Resources.Limits.Memory().String() != "2Gi" {
+		t.Fatalf("unexpected limits: %v", manager.Resources.Limits)
 	}
-	if cp.Image != image {
-		t.Fatalf("expected container[1] image %q, got %q", image, cp.Image)
+	for name, probe := range map[string]*v1.Probe{"liveness": manager.LivenessProbe, "readiness": manager.ReadinessProbe, "startup": manager.StartupProbe} {
+		if probe == nil || probe.GRPC == nil || probe.GRPC.Port != 9002 || probe.TCPSocket != nil {
+			t.Fatalf("%s probe must use aggregate gRPC 9002: %+v", name, probe)
+		}
 	}
-	if len(cp.Ports) != 1 {
-		t.Fatalf("expected container[1] to have 1 port, got %d", len(cp.Ports))
+	secrets := deploy.Spec.Template.Spec.ImagePullSecrets
+	if len(secrets) != 1 || secrets[0].Name != "my-pull-secret" {
+		t.Fatalf("unexpected image pull secrets: %v", secrets)
 	}
-	if cp.Ports[0].ContainerPort != 9002 {
-		t.Fatalf("expected container[1] port 9002, got %d", cp.Ports[0].ContainerPort)
-	}
-	if cp.LivenessProbe == nil || cp.ReadinessProbe == nil || cp.StartupProbe == nil {
-		t.Fatal("expected container[1] to have all three probes")
-	}
-
-	// Container 2: DNS
-	dns := containers[2]
-	if dns.Name != config.ContainerSidecarDNS {
-		t.Fatalf("expected container[2] name %q, got %q", config.ContainerSidecarDNS, dns.Name)
-	}
-	if dns.Image != image {
-		t.Fatalf("expected container[2] image %q, got %q", image, dns.Image)
-	}
-	if len(dns.Ports) != 1 || dns.Ports[0].ContainerPort != 53 {
-		t.Fatalf("expected container[2] port 53, got %v", dns.Ports)
-	}
-
-	// ImagePullSecrets
-	if len(deploy.Spec.Template.Spec.ImagePullSecrets) != 1 {
-		t.Fatalf("expected 1 imagePullSecret, got %d", len(deploy.Spec.Template.Spec.ImagePullSecrets))
-	}
-	if deploy.Spec.Template.Spec.ImagePullSecrets[0].Name != imagePullSecret {
-		t.Fatalf("expected imagePullSecret %q, got %q", imagePullSecret, deploy.Spec.Template.Spec.ImagePullSecrets[0].Name)
-	}
-
-	// RestartPolicy
 	if deploy.Spec.Template.Spec.RestartPolicy != v1.RestartPolicyAlways {
-		t.Fatalf("expected RestartPolicy %q, got %q", v1.RestartPolicyAlways, deploy.Spec.Template.Spec.RestartPolicy)
+		t.Fatalf("unexpected restart policy %q", deploy.Spec.Template.Spec.RestartPolicy)
 	}
 }
 
 func TestGenDeploySpecNoImagePullSecret(t *testing.T) {
 	deploy := genDeploySpec("ns", "img:latest", "")
-
 	if len(deploy.Spec.Template.Spec.ImagePullSecrets) != 0 {
-		t.Fatalf("expected no imagePullSecrets when name is empty, got %d", len(deploy.Spec.Template.Spec.ImagePullSecrets))
-	}
-}
-
-func TestGenDeploySpec_Probes(t *testing.T) {
-	deploy := genDeploySpec("test-ns", "img:latest", "")
-	containers := deploy.Spec.Template.Spec.Containers
-	if len(containers) != 3 {
-		t.Fatalf("expected 3 containers, got %d", len(containers))
-	}
-
-	// VPN container: TCP probes on port 10802 (PortUDP)
-	vpn := containers[0]
-	if vpn.LivenessProbe == nil || vpn.LivenessProbe.TCPSocket == nil {
-		t.Fatal("VPN container: expected liveness probe with TCPSocket")
-	}
-	if vpn.LivenessProbe.TCPSocket.Port.IntValue() != 10802 {
-		t.Fatalf("VPN container: expected liveness probe port 10802, got %d", vpn.LivenessProbe.TCPSocket.Port.IntValue())
-	}
-	if vpn.LivenessProbe.InitialDelaySeconds != 5 || vpn.LivenessProbe.PeriodSeconds != 15 || vpn.LivenessProbe.FailureThreshold != 3 {
-		t.Fatalf("VPN container: unexpected liveness probe timing: initial=%d period=%d failure=%d",
-			vpn.LivenessProbe.InitialDelaySeconds, vpn.LivenessProbe.PeriodSeconds, vpn.LivenessProbe.FailureThreshold)
-	}
-
-	if vpn.ReadinessProbe == nil || vpn.ReadinessProbe.TCPSocket == nil {
-		t.Fatal("VPN container: expected readiness probe with TCPSocket")
-	}
-	if vpn.ReadinessProbe.TCPSocket.Port.IntValue() != 10802 {
-		t.Fatalf("VPN container: expected readiness probe port 10802, got %d", vpn.ReadinessProbe.TCPSocket.Port.IntValue())
-	}
-	if vpn.ReadinessProbe.InitialDelaySeconds != 3 || vpn.ReadinessProbe.PeriodSeconds != 10 || vpn.ReadinessProbe.FailureThreshold != 3 {
-		t.Fatalf("VPN container: unexpected readiness probe timing: initial=%d period=%d failure=%d",
-			vpn.ReadinessProbe.InitialDelaySeconds, vpn.ReadinessProbe.PeriodSeconds, vpn.ReadinessProbe.FailureThreshold)
-	}
-
-	if vpn.StartupProbe == nil || vpn.StartupProbe.TCPSocket == nil {
-		t.Fatal("VPN container: expected startup probe with TCPSocket")
-	}
-	if vpn.StartupProbe.TCPSocket.Port.IntValue() != 10802 {
-		t.Fatalf("VPN container: expected startup probe port 10802, got %d", vpn.StartupProbe.TCPSocket.Port.IntValue())
-	}
-	if vpn.StartupProbe.InitialDelaySeconds != 1 || vpn.StartupProbe.PeriodSeconds != 2 || vpn.StartupProbe.FailureThreshold != 15 {
-		t.Fatalf("VPN container: unexpected startup probe timing: initial=%d period=%d failure=%d",
-			vpn.StartupProbe.InitialDelaySeconds, vpn.StartupProbe.PeriodSeconds, vpn.StartupProbe.FailureThreshold)
-	}
-
-	// Control Plane container: TCP probes on port 9002
-	cp := containers[1]
-	if cp.LivenessProbe == nil || cp.LivenessProbe.TCPSocket == nil {
-		t.Fatal("XDS container: expected liveness probe with TCPSocket")
-	}
-	if cp.LivenessProbe.TCPSocket.Port.IntValue() != 9002 {
-		t.Fatalf("XDS container: expected liveness probe port 9002, got %d", cp.LivenessProbe.TCPSocket.Port.IntValue())
-	}
-	if cp.LivenessProbe.InitialDelaySeconds != 5 || cp.LivenessProbe.PeriodSeconds != 15 || cp.LivenessProbe.FailureThreshold != 3 {
-		t.Fatalf("XDS container: unexpected liveness probe timing: initial=%d period=%d failure=%d",
-			cp.LivenessProbe.InitialDelaySeconds, cp.LivenessProbe.PeriodSeconds, cp.LivenessProbe.FailureThreshold)
-	}
-
-	if cp.ReadinessProbe == nil || cp.ReadinessProbe.TCPSocket == nil {
-		t.Fatal("XDS container: expected readiness probe with TCPSocket")
-	}
-	if cp.ReadinessProbe.TCPSocket.Port.IntValue() != 9002 {
-		t.Fatalf("XDS container: expected readiness probe port 9002, got %d", cp.ReadinessProbe.TCPSocket.Port.IntValue())
-	}
-
-	if cp.StartupProbe == nil || cp.StartupProbe.TCPSocket == nil {
-		t.Fatal("XDS container: expected startup probe with TCPSocket")
-	}
-	if cp.StartupProbe.TCPSocket.Port.IntValue() != 9002 {
-		t.Fatalf("XDS container: expected startup probe port 9002, got %d", cp.StartupProbe.TCPSocket.Port.IntValue())
-	}
-
-	// DNS container: no probes
-	dns := containers[2]
-	if dns.LivenessProbe != nil || dns.ReadinessProbe != nil || dns.StartupProbe != nil {
-		t.Fatal("DNS container: expected no probes")
+		t.Fatalf("expected no imagePullSecrets, got %v", deploy.Spec.Template.Spec.ImagePullSecrets)
 	}
 }
 
 func TestGenDeploySpec_ContainerPorts(t *testing.T) {
 	deploy := genDeploySpec("test-ns", "img:latest", "")
-	containers := deploy.Spec.Template.Spec.Containers
-	if len(containers) != 3 {
-		t.Fatalf("expected 3 containers, got %d", len(containers))
+	ports := deploy.Spec.Template.Spec.Containers[0].Ports
+	expected := []struct {
+		name     string
+		port     int32
+		protocol v1.Protocol
+	}{
+		{"tunnel-tcp", 10801, v1.ProtocolTCP},
+		{"tunnel-gudp", 10802, v1.ProtocolTCP},
+		{"xds", 9002, v1.ProtocolTCP},
+		{"dns", 53, v1.ProtocolUDP},
 	}
-
-	// VPN container: 1 port named PortNameTCP on 10801/TCP
-	vpn := containers[0]
-	if len(vpn.Ports) != 1 {
-		t.Fatalf("VPN container: expected 1 port, got %d", len(vpn.Ports))
-	}
-	if vpn.Ports[0].Name != config.PortNameTCP {
-		t.Fatalf("VPN container: expected port name %q, got %q", config.PortNameTCP, vpn.Ports[0].Name)
-	}
-	if vpn.Ports[0].ContainerPort != 10801 {
-		t.Fatalf("VPN container: expected containerPort 10801, got %d", vpn.Ports[0].ContainerPort)
-	}
-	if vpn.Ports[0].Protocol != v1.ProtocolTCP {
-		t.Fatalf("VPN container: expected protocol TCP, got %q", vpn.Ports[0].Protocol)
-	}
-
-	// Control Plane container: 1 port (PortNameEnvoy on 9002/TCP)
-	cp := containers[1]
-	if len(cp.Ports) != 1 {
-		t.Fatalf("XDS container: expected 1 port, got %d", len(cp.Ports))
-	}
-	if cp.Ports[0].Name != config.PortNameEnvoy {
-		t.Fatalf("XDS container: expected port name %q, got %q", config.PortNameEnvoy, cp.Ports[0].Name)
-	}
-	if cp.Ports[0].ContainerPort != 9002 {
-		t.Fatalf("XDS container: expected containerPort 9002, got %d", cp.Ports[0].ContainerPort)
-	}
-	if cp.Ports[0].Protocol != v1.ProtocolTCP {
-		t.Fatalf("XDS container: expected protocol TCP, got %q", cp.Ports[0].Protocol)
-	}
-
-	// DNS container: 1 port (PortNameDNS on 53/UDP)
-	dns := containers[2]
-	if len(dns.Ports) != 1 {
-		t.Fatalf("DNS container: expected 1 port, got %d", len(dns.Ports))
-	}
-	if dns.Ports[0].Name != config.PortNameDNS {
-		t.Fatalf("DNS container: expected port name %q, got %q", config.PortNameDNS, dns.Ports[0].Name)
-	}
-	if dns.Ports[0].ContainerPort != 53 {
-		t.Fatalf("DNS container: expected containerPort 53, got %d", dns.Ports[0].ContainerPort)
-	}
-	if dns.Ports[0].Protocol != v1.ProtocolUDP {
-		t.Fatalf("DNS container: expected protocol UDP, got %q", dns.Ports[0].Protocol)
+	for i, want := range expected {
+		if ports[i].Name != want.name || ports[i].ContainerPort != want.port || ports[i].Protocol != want.protocol {
+			t.Errorf("port[%d] = %+v, want %+v", i, ports[i], want)
+		}
 	}
 }
 
 func TestGenDeploySpec_SecurityContext(t *testing.T) {
 	deploy := genDeploySpec("test-ns", "img:latest", "")
-	containers := deploy.Spec.Template.Spec.Containers
-	if len(containers) != 3 {
-		t.Fatalf("expected 3 containers, got %d", len(containers))
+	manager := deploy.Spec.Template.Spec.Containers[0]
+	if manager.SecurityContext == nil || manager.SecurityContext.Privileged == nil || *manager.SecurityContext.Privileged {
+		t.Fatalf("manager must be explicitly unprivileged: %+v", manager.SecurityContext)
 	}
-
-	vpn := containers[0]
-
-	// VPN container must have a SecurityContext
-	if vpn.SecurityContext == nil {
-		t.Fatal("VPN container: expected non-nil SecurityContext")
-	}
-
-	// Privileged must be false
-	if vpn.SecurityContext.Privileged == nil || *vpn.SecurityContext.Privileged != false {
-		t.Fatalf("VPN container: expected Privileged=false, got %v", vpn.SecurityContext.Privileged)
-	}
-
-	// Capabilities must not include NET_ADMIN
-	if vpn.SecurityContext.Capabilities == nil {
-		t.Fatal("VPN container: expected non-nil Capabilities")
-	}
-	for _, cap := range vpn.SecurityContext.Capabilities.Add {
-		if cap == "NET_ADMIN" {
-			t.Fatal("VPN container: must not have NET_ADMIN capability")
-		}
-	}
-
-	// XDS and DNS containers should not have a privileged security context either
-	for _, c := range containers[1:] {
-		if c.SecurityContext != nil && c.SecurityContext.Privileged != nil && *c.SecurityContext.Privileged {
-			t.Fatalf("container %q: expected Privileged to not be true", c.Name)
-		}
+	if manager.SecurityContext.Capabilities == nil || len(manager.SecurityContext.Capabilities.Add) != 0 {
+		t.Fatalf("manager must not add capabilities: %+v", manager.SecurityContext.Capabilities)
 	}
 }
 

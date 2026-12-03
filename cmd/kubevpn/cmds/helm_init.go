@@ -10,11 +10,12 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 )
 
-func CmdOnce(factory cmdutil.Factory) *cobra.Command {
+func CmdHelmInit(factory cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "once",
-		Short: i18n.T("Once generate TLS and restart deployment"),
-		Long:  templates.LongDesc(i18n.T(`Once generate TLS and restart deployment for helm installation.`)),
+		Use:   "helm-init",
+		Args:  cobra.NoArgs,
+		Short: i18n.T("Initialize TLS and restart the deployment for Helm installation"),
+		Long:  templates.LongDesc(i18n.T(`Initialize TLS and restart the deployment for Helm installation.`)),
 		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			return handler.Once(cmd.Context(), factory)
 		},

@@ -17,6 +17,7 @@ import (
 func CmdNodeAgent() *cobra.Command {
 	return &cobra.Command{
 		Use:    "node-agent",
+		Args:   cobra.NoArgs,
 		Short:  "Run the node-boundary traffic agent",
 		Hidden: true,
 		RunE: func(cmd *cobra.Command, args []string) error {

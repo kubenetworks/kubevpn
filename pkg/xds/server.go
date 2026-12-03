@@ -35,7 +35,8 @@ const (
 	grpcKeepaliveMinTime = 15 * time.Second
 )
 
-func runServer(ctx context.Context, server serverv3.Server, tunConfig *TunConfigServer, port uint) error {
+func runServer(ctx context.Context, server serverv3.Server, tunConfig *TunConfigServer,
+	port uint, healthServer *health.Server, ready func()) error {
 	grpcOpts := []grpc.ServerOption{
 		grpc.MaxConcurrentStreams(grpcMaxConcurrentStreams),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
@@ -47,7 +48,10 @@ func runServer(ctx context.Context, server serverv3.Server, tunConfig *TunConfig
 			PermitWithoutStream: true,
 		})}
 	grpcServer := grpc.NewServer(grpcOpts...)
-	grpc_health_v1.RegisterHealthServer(grpcServer, health.NewServer())
+	if healthServer == nil {
+		healthServer = health.NewServer()
+	}
+	grpc_health_v1.RegisterHealthServer(grpcServer, healthServer)
 	var lc net.ListenConfig
 	listener, err := lc.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
@@ -65,6 +69,11 @@ func runServer(ctx context.Context, server serverv3.Server, tunConfig *TunConfig
 	// tunConfig is guaranteed non-nil: Main treats its init failure as fatal, so
 	// the server never comes up without TunConfigService.
 	rpc.RegisterTunConfigServiceServer(grpcServer, tunConfig)
+	if ready != nil {
+		ready()
+	} else {
+		healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	}
 	plog.G(ctx).Infof("TunConfigService registered on port %d", port)
 
 	plog.G(ctx).Infof("Management server listening on %d", port)

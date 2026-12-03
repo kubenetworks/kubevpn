@@ -11,6 +11,7 @@ import (
 	"time"
 
 	miekgdns "github.com/miekg/dns"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 	"k8s.io/apimachinery/pkg/util/cache"
 
@@ -45,19 +46,53 @@ type cacheEntry struct {
 type server struct {
 	dnsCache   *cache.LRUExpireCache
 	forwardDNS *miekgdns.ClientConfig
+	logger     *log.Entry
 	// sf collapses concurrent identical misses (same name+type+class) into a single upstream
 	// resolution — all waiters share the one answer instead of each fanning out.
 	sf singleflight.Group
 }
 
-func ListenAndServe(network, address string, forwardDNS *miekgdns.ClientConfig) error {
+func Listen(network, address string) (net.PacketConn, error) {
+	if network == "" {
+		network = "udp"
+	}
+	return net.ListenPacket(network, address)
+}
+
+func Serve(ctx context.Context, conn net.PacketConn, forwardDNS *miekgdns.ClientConfig, logger *log.Entry) error {
+	if conn == nil {
+		return fmt.Errorf("dns packet connection is required")
+	}
+	if forwardDNS == nil {
+		return fmt.Errorf("dns upstream config is required")
+	}
 	if forwardDNS.Port == "" {
 		forwardDNS.Port = strconv.Itoa(config.PortDNS)
 	}
-	return miekgdns.ListenAndServe(address, network, &server{
+	if logger == nil {
+		logger = log.NewEntry(plog.L)
+	}
+	handler := &server{
 		dnsCache:   cache.NewLRUExpireCache(dnsCacheCapacity),
 		forwardDNS: forwardDNS,
-	})
+		logger:     logger,
+	}
+	srv := &miekgdns.Server{PacketConn: conn, Handler: handler}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	err := srv.ActivateAndServe()
+	_ = srv.Shutdown()
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+func (s *server) log() *log.Entry {
+	if s.logger != nil {
+		return s.logger
+	}
+	return log.NewEntry(plog.L)
 }
 
 // ServeDNS answers from the cache when possible, otherwise resolves upstream (deduplicated by
@@ -75,7 +110,7 @@ func (s *server) ServeDNS(w miekgdns.ResponseWriter, m *miekgdns.Msg) {
 	key := cacheKey(q)
 
 	if e, ok := s.getCache(key); ok {
-		plog.G(context.Background()).Debugf("DNS cache hit: %s (negative=%v)", q.Name, e.negative)
+		s.log().Debugf("DNS cache hit: %s (negative=%v)", q.Name, e.negative)
 		_ = w.WriteMsg(buildFromCache(e, m))
 		return
 	}

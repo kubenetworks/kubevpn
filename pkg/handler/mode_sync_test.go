@@ -54,16 +54,12 @@ func runSyncCommand(t *testing.T, ctx context.Context, clientset kubernetes.Inte
 	}
 }
 
-// kubeVPNSidecars are the container names KubeVPN injects. The xds (xDS) and DNS
-// sidecars are included so a failure dump surfaces the envoy rule generation (the [xDS] rule
-// summaries and empty-TUN-IP warnings live in the xds container) — without it the
-// reason envoy routes to origin_cluster is invisible. On an e2e failure their logs
-// (not just pod status) are what explain why traffic did not route or a pod crash-looped.
+// kubeVPNSidecars includes the unified manager and legacy injected containers so
+// failure dumps retain both current control-plane logs and legacy-sidecar evidence.
 var kubeVPNSidecars = sets.New[string](
+	config.ContainerTrafficManager,
 	config.ContainerSidecarVPN,
 	config.ContainerSidecarEnvoy,
-	config.ContainerSidecarXDS,
-	config.ContainerSidecarDNS,
 	"agent",
 )
 

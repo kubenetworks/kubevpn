@@ -1,11 +1,14 @@
 package cmds
 
 import (
+	"fmt"
 	"math/rand"
 	"os"
 	"runtime"
 	"time"
 
+	"github.com/docker/docker/libnetwork/resolvconf"
+	miekgdns "github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"go.uber.org/automaxprocs/maxprocs"
@@ -15,25 +18,20 @@ import (
 	"k8s.io/kubectl/pkg/util/templates"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/endpoint"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/trafficmanager"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
-func CmdServer(cmdutil.Factory) *cobra.Command {
-	var listeners []string
+func CmdServer(f cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:    "server",
 		Hidden: true,
-		Short:  "Server side, startup traffic manager, forward inbound and outbound traffic",
+		Args:   cobra.NoArgs,
+		Short:  "Run the unified traffic manager",
 		Long: templates.LongDesc(i18n.T(`
-		Server side, startup traffic manager, forward inbound and outbound traffic.
-		`)),
-		Example: templates.Examples(i18n.T(`
-        # server listener
-        kubevpn server -l "gtcp://:10801" -l "tun://?net=198.18.0.123/32"
-		`)),
+			Run the traffic manager VPN, xDS/DHCP, and DNS components in one process.
+			`)),
 		PreRun: func(*cobra.Command, []string) {
 			runtime.GOMAXPROCS(0)
 			go util.StartupPProfForServer(config.PProfPort)
@@ -45,15 +43,15 @@ func CmdServer(cmdutil.Factory) *cobra.Command {
 			ctx := cmd.Context()
 			logger := plog.InitLoggerForServer()
 			logger.SetLevel(util.If(config.Debug, log.DebugLevel, log.InfoLevel))
-			servers, err := endpoint.GenerateServers(listeners, endpoint.NewRouteHub())
+			conf, err := miekgdns.ClientConfigFromFile(resolvconf.Path())
 			if err != nil {
-				plog.G(ctx).Errorf("Parse server failed: %v", err)
-				return err
+				return fmt.Errorf("read dns upstream config: %w", err)
 			}
-			return handler.Run(plog.WithLogger(ctx, logger), servers)
+			return trafficmanager.Run(plog.WithLogger(ctx, logger), trafficmanager.Options{
+				Factory: f, Logger: logger, DNSConfig: conf,
+			})
 		},
 	}
-	cmd.Flags().StringArrayVarP(&listeners, "listener", "l", []string{}, "Startup listener server. eg: tcp://localhost:1080")
 	cmd.Flags().BoolVar(&config.Debug, "debug", false, "Enable debug log or not")
 	return cmd
 }
