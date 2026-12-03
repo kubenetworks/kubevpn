@@ -18,7 +18,12 @@ func ValidateState(s State) error {
 				return fmt.Errorf("dangling owner for %s", key.String())
 			}
 		}
+		seenRequirements := map[ResourceKey]bool{}
 		for _, dep := range r.Requires {
+			if seenRequirements[dep] {
+				return fmt.Errorf("duplicate requirement %s for %s", dep.String(), key.String())
+			}
+			seenRequirements[dep] = true
 			if _, ok := s.Resources[dep]; !ok {
 				return fmt.Errorf("dangling requirement for %s", key.String())
 			}
@@ -35,11 +40,16 @@ func (s State) OwnedDeleteOrder(root ResourceKey) ([]ResourceKey, error) {
 			owned[key] = true
 			continue
 		}
+		visited := map[ResourceKey]bool{}
 		for current, ok := key, true; ok; {
 			if current == root {
 				owned[key] = true
 				break
 			}
+			if visited[current] {
+				return nil, fmt.Errorf("resource owner cycle at %s", current.String())
+			}
+			visited[current] = true
 			r := s.Resources[current]
 			if r == nil || r.Owner == nil {
 				break

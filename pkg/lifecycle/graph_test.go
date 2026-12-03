@@ -28,15 +28,49 @@ func TestOwnedDeleteOrderProtectsSharedDependency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantMembers := []ResourceKey{conn, data, session, clone, route}
+	if len(order) != len(wantMembers) {
+		t.Fatalf("wrong delete order length: got %d (%v), want %d", len(order), order, len(wantMembers))
+	}
 	index := map[ResourceKey]int{}
 	for i, key := range order {
 		index[key] = i
 	}
-	if index[route] > index[clone] || index[route] > index[data] || index[clone] > index[session] || index[session] > index[conn] {
-		t.Fatalf("wrong delete order: %v", order)
+	for _, key := range wantMembers {
+		if _, ok := index[key]; !ok {
+			t.Fatalf("delete order %v is missing %s", order, key)
+		}
 	}
+	assertDeleteBefore(t, order, index, route, clone)
+	assertDeleteBefore(t, order, index, route, data)
+	assertDeleteBefore(t, order, index, clone, session)
+	assertDeleteBefore(t, order, index, session, conn)
 	if _, ok := index[manager]; ok {
 		t.Fatal("shared manager entered owned delete order")
+	}
+	for i := 0; i < 20; i++ {
+		repeated, err := s.OwnedDeleteOrder(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(repeated, order) {
+			t.Fatalf("delete order changed between calls: first %v, repeated %v", order, repeated)
+		}
+	}
+}
+
+func assertDeleteBefore(t *testing.T, order []ResourceKey, index map[ResourceKey]int, beforeKey, afterKey ResourceKey) {
+	t.Helper()
+	before, ok := index[beforeKey]
+	if !ok {
+		t.Fatalf("delete order %v is missing %s", order, beforeKey)
+	}
+	after, ok := index[afterKey]
+	if !ok {
+		t.Fatalf("delete order %v is missing %s", order, afterKey)
+	}
+	if before > after {
+		t.Fatalf("%s must be deleted before %s: %v", beforeKey, afterKey, order)
 	}
 }
 
@@ -48,6 +82,36 @@ func TestValidateStateRejectsCycle(t *testing.T) {
 	s.Resources[b] = &ResourceRecord{Key: b, Requires: []ResourceKey{a}, Phase: PhaseActive}
 	if err := ValidateState(s); err == nil {
 		t.Fatal("cycle accepted")
+	}
+}
+
+func TestValidateStateRejectsDuplicateRequirement(t *testing.T) {
+	dependency := ResourceKey{Kind: KindTrafficManager, ID: "manager"}
+	key := ResourceKey{Kind: KindConnection, ID: "conn-a"}
+	s := NewState()
+	s.Resources[dependency] = &ResourceRecord{Key: dependency, Phase: PhaseActive}
+	s.Resources[key] = &ResourceRecord{Key: key, Requires: []ResourceKey{dependency, dependency}, Phase: PhaseActive}
+
+	err := ValidateState(s)
+	if err == nil {
+		t.Fatal("duplicate requirement accepted")
+	}
+	if got, want := err.Error(), "duplicate requirement TrafficManager/manager for Connection/conn-a"; got != want {
+		t.Fatalf("unexpected validation error: got %q, want %q", got, want)
+	}
+}
+
+func TestOwnedDeleteOrderRejectsDisconnectedOwnerCycle(t *testing.T) {
+	root := ResourceKey{Kind: KindConnection, ID: "root"}
+	a := ResourceKey{Kind: KindDataPlane, ID: "a"}
+	b := ResourceKey{Kind: KindDataPlane, ID: "b"}
+	s := NewState()
+	s.Resources[root] = &ResourceRecord{Key: root, Phase: PhaseActive}
+	s.Resources[a] = &ResourceRecord{Key: a, Owner: &b, Phase: PhaseActive}
+	s.Resources[b] = &ResourceRecord{Key: b, Owner: &a, Phase: PhaseActive}
+
+	if _, err := s.OwnedDeleteOrder(root); err == nil {
+		t.Fatal("disconnected owner cycle accepted")
 	}
 }
 
