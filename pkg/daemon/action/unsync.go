@@ -1,12 +1,19 @@
 package action
 
 import (
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
-// Unsync handles the Unsync RPC, stopping file synchronization for the specified workloads on the current connection.
+// Unsync handles the Unsync RPC, deleting only the selected per-source graphs.
 func (svr *Server) Unsync(resp rpc.Daemon_UnsyncServer) error {
 	req, err := resp.Recv()
 	if err != nil {
@@ -20,12 +27,94 @@ func (svr *Server) Unsync(resp rpc.Daemon_UnsyncServer) error {
 		logger.Infof("No connection found")
 		return config.ErrConnectionNotFound
 	}
-	if pc, ok := conn.(handler.ProxyController); ok {
-		sessionID := conn.GetConnectionID()
-		if sync := pc.GetSyncSessions()[sessionID]; sync != nil {
-			err = sync.Cleanup(ctx, req.Workloads...)
-			pc.RemoveSyncSession(sessionID)
+	controller, ok := conn.(handler.ProxyController)
+	if !ok {
+		return config.ErrConnectionNotFound
+	}
+	resources, err := svr.lifecycleResources()
+	if err != nil {
+		return err
+	}
+	selected, err := selectSyncSessions(resources.Snapshot(), conn.GetConnectionID(), controller.GetSyncSessions(), req.Workloads)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, sessionID := range slices.Sorted(maps.Keys(selected)) {
+		sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+		if err = resources.Delete(ctx, sessionKey); err != nil {
+			errs = append(errs, fmt.Errorf("unsync session %s: %w", sessionID, err))
+			continue
+		}
+		controller.RemoveSyncSession(sessionID)
+		svr.removeSyncRuntime(sessionID)
+	}
+	return errors.Join(errs...)
+}
+
+func selectSyncSessions(snapshot lifecycle.State, connectionID string, options map[string]*handler.SyncOptions, workloads []string) (map[string]struct{}, error) {
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
+	type session struct {
+		payload lifecyclestore.SyncPayload
+		clone   *lifecycle.ResourceRecord
+	}
+	sessions := map[string]session{}
+	for _, key := range snapshot.SortedKeys() {
+		record := snapshot.Resources[key]
+		if key.Kind != lifecycle.KindSyncSession || record.Phase == lifecycle.PhaseRemoved || record.Owner == nil || *record.Owner != connectionKey {
+			continue
+		}
+		payload, err := syncPayload(record)
+		if err != nil {
+			return nil, fmt.Errorf("decode sync session %s: %w", key.ID, err)
+		}
+		sessions[key.ID] = session{payload: payload, clone: snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: key.ID}]}
+	}
+	selected := map[string]struct{}{}
+	if len(workloads) == 0 {
+		for id := range sessions {
+			selected[id] = struct{}{}
+		}
+		return selected, nil
+	}
+	for _, workload := range workloads {
+		var matches []string
+		for id, session := range sessions {
+			if matchesSyncSession(workload, session.payload, session.clone, options[id]) {
+				matches = append(matches, id)
+			}
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("workload %s matches multiple sync sessions: %w", workload, lifecycle.ErrResourceConflict)
+		}
+		if len(matches) == 1 {
+			selected[matches[0]] = struct{}{}
 		}
 	}
-	return err
+	return selected, nil
+}
+
+func matchesSyncSession(workload string, payload lifecyclestore.SyncPayload, clone *lifecycle.ResourceRecord, options *handler.SyncOptions) bool {
+	if workload == payload.Source || slices.Contains(payload.Workloads, workload) || workload == payload.CloneRef.Path || workload == payload.CloneRef.Name {
+		return true
+	}
+	if clone != nil && (workload == clone.ObjectRef.Path || workload == clone.ObjectRef.Name) {
+		return true
+	}
+	if options != nil {
+		if slices.Contains(options.Workloads, workload) {
+			return true
+		}
+		for source, target := range options.TargetWorkloadNames {
+			if workload == source || workload == target {
+				return true
+			}
+		}
+	}
+	for source, target := range payload.TargetWorkloadNames {
+		if workload == source || workload == target {
+			return true
+		}
+	}
+	return false
 }

@@ -23,6 +23,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
 // Process exit codes, grouped by domain. Values are part of the CLI contract; keep
@@ -51,6 +52,7 @@ const (
 	NotFound           = 50
 	ConnectionNotFound = 51
 	AlreadyExists      = 53
+	ResourceConflict   = 54
 
 	// data-plane networking (60-69)
 	TunDeviceFailed  = 60
@@ -150,6 +152,8 @@ var rules = []struct {
 
 	// resource state (kubevpn sentinels first)
 	{is(config.ErrConnectionNotFound), ConnectionNotFound, codes.NotFound, "CONNECTION_NOT_FOUND"},
+	{is(lifecycle.ErrAlreadyExists), AlreadyExists, codes.AlreadyExists, "ALREADY_EXISTS"},
+	{is(lifecycle.ErrResourceConflict), ResourceConflict, codes.FailedPrecondition, "RESOURCE_CONFLICT"},
 	{is(config.ErrNotFound), NotFound, codes.NotFound, "NOT_FOUND"},
 	{is(config.ErrPermissionDenied), PermissionDenied, codes.PermissionDenied, "PERMISSION_DENIED"},
 

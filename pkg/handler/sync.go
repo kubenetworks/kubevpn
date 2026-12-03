@@ -111,6 +111,29 @@ func (d *SyncOptions) Cleanup(ctx context.Context, workloads ...string) error {
 	return err
 }
 
+// DeleteRoutes removes only this session's routes. Session rollback and clone
+// cleanup remain separate lifecycle stages for the resource adapters.
+func (d *SyncOptions) DeleteRoutes(ctx context.Context) error {
+	return d.cleanupRoutes(ctx, d.Workloads)
+}
+
+// DeleteClones deletes only this session's clones without running session rollback.
+func (d *SyncOptions) DeleteClones(ctx context.Context) error {
+	if d.runtime == nil && d.factory == nil {
+		plog.G(ctx).Debug("Skipping workload cleanup: kubernetes client not initialized")
+		return nil
+	}
+	return d.syncRuntime(ctx).Cleanup(ctx)
+}
+
+// StopWorkers stops and joins this session's local workers. Runtime.Stop is
+// idempotent, so this is safe after DeleteClones and on cleanup retries.
+func (d *SyncOptions) StopWorkers() {
+	if d.runtime != nil {
+		d.runtime.Stop()
+	}
+}
+
 func (d *SyncOptions) cleanupRoutes(ctx context.Context, requested []string) error {
 	if d.routeController == nil {
 		return nil

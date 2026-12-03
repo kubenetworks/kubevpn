@@ -10,9 +10,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/grpcutil"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
 // Sync handles the bidirectional file sync RPC, connecting to the cluster and synchronizing local directories with remote workloads.
@@ -86,69 +84,8 @@ func (svr *Server) Sync(resp rpc.Daemon_SyncServer) (err error) {
 	if err != nil {
 		return err
 	}
-
-	options := &handler.SyncOptions{
-		WorkloadNamespace:    req.Namespace,
-		Headers:              req.Headers,
-		Workloads:            req.Workloads,
-		ExtraRouteInfo:       *handler.ParseExtraRouteFromRPC(req.ExtraRoute),
-		OriginKubeconfigPath: req.OriginKubeconfigPath,
-
-		TargetContainer:     req.TargetContainer,
-		TargetImage:         req.TargetImage,
-		TargetWorkloadNames: map[string]string{},
-		LocalDir:            req.LocalDir,
-		RemoteDir:           req.RemoteDir,
+	if connectionID == "" {
+		return fmt.Errorf("cluster connection ID is empty: %w", config.ErrConnectionNotFound)
 	}
-	defer func() {
-		if err != nil {
-			_ = options.Cleanup(session.Ctx)
-			session.Cancel()
-		}
-	}()
-	options.AddRollbackFunc(func() error {
-		session.Teardown()
-		return nil
-	})
-	kubeconfigBytes, err := resolveKubeconfigBytes(session.Ctx, req.SshJump, req.KubeconfigBytes, false)
-	if err != nil {
-		plog.G(resp.Context()).Errorf("Failed to resolve kubeconfig: %v", err)
-		return err
-	}
-	f := util.InitFactoryByBytes(kubeconfigBytes, req.Namespace)
-	err = options.InitClient(f)
-	if err != nil {
-		plog.G(resp.Context()).Errorf("Failed to init client: %v", err)
-		return err
-	}
-	logger.Debugf("Syncing workloads")
-	options.SetContext(session.Ctx)
-	err = options.DoSync(plog.WithLogger(session.Ctx, logger), req.Image)
-	if err != nil {
-		plog.G(resp.Context()).Errorf("Sync workloads failed: %v", err)
-		return err
-	}
-	opt, _ := svr.registry.find(connectionID)
-	if opt == nil {
-		return fmt.Errorf("cluster %s not found: %w", connectionID, config.ErrConnectionNotFound)
-	}
-	if pc, ok := opt.(handler.ProxyController); ok {
-		options.SetRouteController(pc)
-		routes := make([]handler.SyncRoute, 0, len(options.Workloads))
-		for _, workload := range options.Workloads {
-			target := options.TargetWorkloadNames[workload]
-			if target == "" {
-				return fmt.Errorf("sync clone for workload %s not found", workload)
-			}
-			routes = append(routes, handler.SyncRoute{Workload: workload, TargetWorkload: target})
-		}
-		if err = pc.CreateRemoteSyncRoutes(plog.WithLogger(session.Ctx, logger), req.Namespace, req.Headers, routes, req.Image); err != nil {
-			return err
-		}
-		if err = pc.RefreshConfigMapCache(resp.Context()); err != nil {
-			plog.G(resp.Context()).Debugf("Failed to refresh ConfigMap cache after sync: %v", err)
-		}
-		pc.SetSyncSession(connectionID, options)
-	}
-	return nil
+	return svr.syncWorkloads(session, req, connectionID)
 }

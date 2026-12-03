@@ -226,6 +226,29 @@ func TestSyncOptions_Cleanup_PreInitLogOrder(t *testing.T) {
 	}
 }
 
+func TestSyncOptions_AdapterStagesDoNotRunSessionRollback(t *testing.T) {
+	var events []string
+	opts := &SyncOptions{
+		WorkloadNamespace: "test-ns", Workloads: []string{"deployments/authors"},
+		TargetWorkloadNames: map[string]string{"deployments/authors": "deployments/authors-sync-a"},
+	}
+	opts.SetRouteController(&fakeSyncRouteController{owner: "owner-a", record: func(event string) { events = append(events, event) }})
+	opts.AddRollbackFunc(func() error {
+		events = append(events, "rollback")
+		return nil
+	})
+	if err := opts.DeleteRoutes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := opts.DeleteClones(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	opts.StopWorkers()
+	if len(events) != 1 || events[0] != "leave:deployments/authors" {
+		t.Fatalf("adapter stages must not run rollback or unrelated cleanup: %v", events)
+	}
+}
+
 func writeJSON(w http.ResponseWriter, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)

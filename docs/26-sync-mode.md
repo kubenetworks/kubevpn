@@ -53,7 +53,7 @@ type SyncOptions struct {
 }
 ```
 
-`SyncOptions` adapts the daemon session to `internal/syncworkload.Runtime`. The runtime owns cloned workloads, local Syncthing clients, and Pod IP trackers. The outer `ProxyController` owns manager route creation/removal. `TargetWorkloadNames` is copied back after `DoSync`, including on failure, and `GetSyncthingGUIAddr` reads runtime status.
+`SyncOptions` adapts one daemon-managed source session to `internal/syncworkload.Runtime`. Each session has exactly one canonical source workload; the `Workloads` slice retains the existing runtime/CLI shape but contains only that source. The runtime owns the cloned workload, local Syncthing client, and Pod IP tracker. The outer `ProxyController` owns manager route creation/removal. `TargetWorkloadNames` is copied back after `DoSync`, including on failure, and `GetSyncthingGUIAddr` reads runtime status.
 
 The manager namespace is already resolved by the outer Connect. Sync does not start another connection and therefore does not propagate a separate manager namespace into the clone.
 
@@ -110,7 +110,7 @@ After the clone pod is ready, the runtime:
 
 ## 6. Cleanup
 
-Cleanup is deliberately ordered:
+Cleanup is deliberately ordered. The daemon `ResourceManager` selects only the requested `SyncSession` graphs (by canonical source or clone name), and the separate route, clone, and session adapters execute the same domain stages without invoking the old all-in-one cleanup once per resource:
 
 1. Map requested clone names back to their source workloads (or select all sources).
 2. Remove the source sync rules through the outer `ProxyController` and OwnerID.
@@ -123,12 +123,12 @@ If route removal fails, the clone is preserved for retry and no stale route is d
 ## 7. Daemon RPC Flow
 
 1. Receive `SyncRequest` and establish the normal outer Connect.
-2. Initialize `SyncOptions` and create/wait for clones and local Syncthing clients.
-3. Build `handler.SyncRoute` values from `Workloads` and `TargetWorkloadNames`.
-4. Call `ProxyController.CreateRemoteSyncRoutes`; the manager resolves workload selectors and writes declarative sync rules.
-5. Refresh the ConfigMap cache and attach `SyncOptions` to the control session for status and cleanup.
+2. For each requested workload independently, resolve its canonical source and UID and derive `StableID(ConnectionID, canonicalSource)`. An active duplicate returns `AlreadyExists` (exit code 53); the same name with a different UID returns `ResourceConflict` (54).
+3. Build a per-source graph: daemon `SyncSession`, cluster `SyncClone`, and cluster `SyncRoute`. The route requires the data plane, resolved traffic manager, and clone. `EnsureGraph` creates the clone and local workers, publishes the route, and finally activates the session.
+4. Register that source's `SyncOptions` only after the whole graph succeeds. Continue processing later sources and join errors. If A succeeds and B fails, A remains active; B retains `CleanupPending` and any real clone `ObjectRef` for selective retry/cleanup.
+5. `Unsync` resolves source or clone selectors to session IDs, calls `Delete` only for those graphs, and removes runtime/session metadata only after successful deletion. Unselected sessions and their workers are untouched.
 
-The public `SyncRequest` and CLI flags are unchanged. `InjectRequest.SyncRoutes` is an internal manager API and cannot be mixed with ordinary `Workloads` in one request.
+The public `SyncRequest` and CLI flags are unchanged. `InjectRequest.SyncRoutes` is an internal manager API and cannot be mixed with ordinary `Workloads` in one request. Runtime/Kubernetes restart observation and Syncthing worker recovery remain a separate recovery phase; this RPC wiring does not start recovery during daemon replay.
 
 ## 8. Related Files
 
@@ -142,6 +142,8 @@ The public `SyncRequest` and CLI flags are unchanged. `InjectRequest.SyncRoutes`
 | `pkg/controlplane/virtual.go` | Declarative `SyncTarget` model |
 | `pkg/xds/attachment_publisher.go` | Clone endpoint resolution in derived Virtuals |
 | `pkg/xds/inject_service.go` | Internal SyncRoute admission |
-| `pkg/daemon/action/sync.go` | Outer Connect → clone → route orchestration |
+| `pkg/daemon/action/sync.go` | Outer Connect and per-source Sync RPC iteration |
+| `pkg/daemon/action/sync_resources.go` | Sync admission, graph construction, domain hooks, and runtime ownership |
+| `pkg/daemon/resourceadapter/sync.go` | Independent SyncSession, SyncClone, and SyncRoute lifecycle adapters |
 | `docs/23-syncthing-file-sync.md` | Syncthing library integration |
 | `docs/55-node-hosted-agent.md` | Node-boundary attachment architecture |

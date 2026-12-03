@@ -8,6 +8,7 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
 // Server implements the gRPC Daemon service. Session membership belongs to registry;
@@ -31,6 +32,15 @@ type Server struct {
 	persistMu sync.Mutex
 	// newDataSession substitutes privileged setup in daemon integration tests.
 	newDataSession func(*handler.DataSession) handler.DataPlane
+
+	// User-daemon lifecycle coordination. Runtime sync entries also retain
+	// partially-created sessions until their graph cleanup succeeds.
+	resourcesMu       sync.Mutex
+	resources         *lifecycle.Manager
+	resourceStore     lifecycle.Store
+	resolveSyncSource func(context.Context, *handler.ConnectOptions, string) (string, string, error)
+	syncRuntimeMu     sync.Mutex
+	syncRuntimes      map[string]*syncRuntime
 
 	// SSH server state is independent of DNS and connection membership.
 	sshMu         sync.Mutex

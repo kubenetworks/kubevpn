@@ -32,6 +32,7 @@ The single source of truth is `pkg/util/exitcode` (constants + `Classify`/`AsSta
 | 50 | NotFound | workload/namespace/resource not found |
 | 51 | ConnectionNotFound | no active VPN connection/session |
 | 53 | AlreadyExists | resource/connection already exists |
+| 54 | ResourceConflict | lifecycle identity conflict, such as a same-name sync source with a different UID |
 | 60 | TunDeviceFailed | TUN device create/configure failed |
 | 61 | RouteSetupFailed | route could not be added |
 | 62 | DNSSetupFailed | DNS configuration failed |
