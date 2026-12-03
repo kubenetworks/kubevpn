@@ -2,6 +2,7 @@ package util
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -46,12 +47,22 @@ func nameHasToken(name, token string) bool {
 	return false
 }
 
-// GetManifest fetches the latest GitHub release manifest and returns the version tag and download URL for the given OS/arch.
+// GetManifest fetches the latest GitHub release manifest for compatibility.
 func GetManifest(httpCli *http.Client, goos string, arch string) (version string, downloadURL string, err error) {
+	return GetManifestContext(context.Background(), httpCli, goos, arch)
+}
+
+// GetManifestContext fetches the latest GitHub release manifest for the given OS/arch.
+func GetManifestContext(ctx context.Context, httpCli *http.Client, goos string, arch string) (version string, downloadURL string, err error) {
 	var resp *http.Response
 	var errs []error
 	for _, a := range address {
-		resp, err = httpCli.Get(a)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, a, nil)
+		if reqErr != nil {
+			errs = append(errs, reqErr)
+			continue
+		}
+		resp, err = httpCli.Do(req)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -103,9 +114,18 @@ func GetManifest(httpCli *http.Client, goos string, arch string) (version string
 	return
 }
 
-// Download fetches the file at the given URL, writing it to filename with a progress bar.
+// Download fetches the file at the given URL using a background operation for compatibility.
 func Download(client *http.Client, url string, filename string, stdout, stderr io.Writer) error {
-	get, err := client.Get(url)
+	return DownloadContext(context.Background(), client, url, filename, stdout, stderr)
+}
+
+// DownloadContext fetches the file at the given URL, writing it to filename with a progress bar.
+func DownloadContext(ctx context.Context, client *http.Client, url string, filename string, stdout, stderr io.Writer) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	get, err := client.Do(req)
 	if err != nil {
 		return err
 	}

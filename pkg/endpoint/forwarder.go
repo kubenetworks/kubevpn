@@ -93,7 +93,7 @@ func (f *Forwarder) TunnelConfig() *tunnel.DialConfig {
 		return nil
 	}
 	return &tunnel.DialConfig{Addr: f.Addr, DialContext: func(ctx context.Context) (*wire.Conn, error) {
-		conn, err := f.DialContext(ctx)
+		conn, err := f.dial(ctx)
 		if err != nil {
 			return nil, err
 		}

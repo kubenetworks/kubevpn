@@ -158,3 +158,40 @@ func TestPumpTun_CtxCancelQuietExit(t *testing.T) {
 	default:
 	}
 }
+
+type failingSingleTUN struct {
+	net.Conn
+	firstRead chan struct{}
+}
+
+func (t *failingSingleTUN) Read([]byte) (int, error) {
+	select {
+	case <-t.firstRead:
+	default:
+		close(t.firstRead)
+	}
+	return 0, errors.New("transient TUN read")
+}
+
+func TestPumpTunSingle_CancelDuringReadBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	tun := &failingSingleTUN{Conn: newMockTUN(), firstRead: make(chan struct{})}
+	d := &tunDevice{tun: tun, errChan: make(chan error, 1)}
+	done := make(chan struct{})
+	go func() {
+		d.pumpTunSingle(ctx, "[Test]", func(packet *packet) { packet.release() })
+		close(done)
+	}()
+	<-tun.firstRead
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(50 * time.Millisecond):
+		t.Fatal("single-read retry did not respond to cancellation")
+	}
+	select {
+	case err := <-d.errChan:
+		t.Fatalf("cancellation reported a fatal TUN error: %v", err)
+	default:
+	}
+}

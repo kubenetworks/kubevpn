@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 )
 
 // execStreamRetryBackoff bounds retries of a pod-exec stream: ~5 attempts over a
@@ -23,11 +22,9 @@ var execStreamRetryBackoff = wait.Backoff{
 	Jitter:   0.2,
 }
 
-// isTransientExecStreamErr reports whether err is a transient pod-exec stream
-// failure worth retrying. Context cancellation/deadline is never transient (the
-// caller asked to stop). Matches the known mid-stream drop signatures observed
-// from client-go remotecommand and the SPDY/websocket stream copy.
-func isTransientExecStreamErr(err error) bool {
+// IsTransientExecStreamErr reports whether a pod exec or copy stream error is
+// safe to retry. Context cancellation/deadline is never transient.
+func IsTransientExecStreamErr(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -55,9 +52,34 @@ func isTransientExecStreamErr(err error) bool {
 	return false
 }
 
+func isTransientExecStreamErr(err error) bool {
+	return IsTransientExecStreamErr(err)
+}
+
 // retryTransientExec runs fn, retrying with a bounded backoff only while it returns
 // a transient exec-stream error (see isTransientExecStreamErr). It returns the last
 // error on exhaustion, or fn's non-transient error immediately.
-func retryTransientExec(fn func() error) error {
-	return retry.OnError(execStreamRetryBackoff, isTransientExecStreamErr, fn)
+func retryTransientExec(ctx context.Context, fn func() error) error {
+	var lastErr error
+	err := wait.ExponentialBackoffWithContext(ctx, execStreamRetryBackoff, func(context.Context) (bool, error) {
+		err := fn()
+		if err == nil {
+			return true, nil
+		}
+		if !IsTransientExecStreamErr(err) {
+			return false, err
+		}
+		lastErr = err
+		return false, nil
+	})
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if wait.Interrupted(err) && lastErr != nil {
+		return lastErr
+	}
+	return err
 }

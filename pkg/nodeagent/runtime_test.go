@@ -100,6 +100,22 @@ func TestAttachmentSignature_ChangesWithConfig(t *testing.T) {
 	}
 }
 
+func TestTunnelRestartDelay_SequenceAndStableReset(t *testing.T) {
+	current := time.Second
+	wantWaits := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 10 * time.Second, 10 * time.Second}
+	for i, want := range wantWaits {
+		wait, next := tunnelRestartDelay(current, false)
+		if wait != want {
+			t.Fatalf("step %d wait=%v want=%v", i, wait, want)
+		}
+		current = next
+	}
+	wait, next := tunnelRestartDelay(current, true)
+	if wait != time.Second || next != 2*time.Second {
+		t.Fatalf("stable reset wait=%v next=%v", wait, next)
+	}
+}
+
 func TestNodeAgentSourceIPs_IncludesOnlyRunningAgents(t *testing.T) {
 	running := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "agent-b", Namespace: "kubevpn", Labels: map[string]string{"app": "kubevpn-nodeagent"}},

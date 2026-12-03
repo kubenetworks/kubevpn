@@ -33,6 +33,8 @@ func (nm *Runtime) LocalTunIPv4() *net.IPNet { return nm.addresses.localTunIPv4 
 // LocalTunIPv6 returns the IPv6 TUN address.
 func (nm *Runtime) LocalTunIPv6() *net.IPNet { return nm.addresses.localTunIPv6 }
 
+var rentIPMaxRetries = 15
+
 // rentIP allocates a TUN IP from the xds's TunConfigService via the
 // already-established port-forward. Passes local interface IPs as ExcludeIPs
 // so the server avoids conflicts. Retries on the rare race where a new
@@ -46,8 +48,8 @@ func (nm *Runtime) rentIP(ctx context.Context) error {
 
 	client := rpc.NewTunConfigServiceClient(conn)
 
-	const maxRetries = 15
-	for i := 0; i < maxRetries; i++ {
+	var lastErr error
+	for i := 0; i < rentIPMaxRetries; i++ {
 		generation, err := nm.transport.waitTransport(ctx)
 		if err != nil {
 			return err
@@ -62,6 +64,7 @@ func (nm *Runtime) rentIP(ctx context.Context) error {
 		}, grpc.WaitForReady(true))
 		callCancel()
 		if err != nil {
+			lastErr = err
 			// A black-holed or not-yet-ready port-forward makes the call time out or the conn
 			// unavailable; retry (the watchdog reconnects the session underneath us) until the
 			// parent ctx is cancelled or retries are exhausted.
@@ -74,6 +77,9 @@ func (nm *Runtime) rentIP(ctx context.Context) error {
 			}
 			if status.Code(err) == codes.DeadlineExceeded || status.Code(err) == codes.Unavailable {
 				nm.transport.signalTransportFailure(generation.id, err)
+				if i+1 >= rentIPMaxRetries {
+					break
+				}
 				select {
 				case <-generation.ctx.Done():
 				case <-ctx.Done():
@@ -82,7 +88,7 @@ func (nm *Runtime) rentIP(ctx context.Context) error {
 			} else {
 				return err
 			}
-			plog.G(ctx).Debugf("GetTunIP attempt %d/%d failed: %v; retrying", i+1, maxRetries, err)
+			plog.G(ctx).Debugf("GetTunIP attempt %d/%d failed: %v; retrying", i+1, rentIPMaxRetries, err)
 			continue
 		}
 
@@ -93,7 +99,8 @@ func (nm *Runtime) rentIP(ctx context.Context) error {
 		v4 := &net.IPNet{IP: ip4, Mask: cidr4.Mask}
 
 		if isLocalIPConflict(v4.IP) {
-			plog.G(ctx).Debugf("TUN IP %s conflicts with local interface (race), retrying (%d/%d)", v4.IP, i+1, maxRetries)
+			lastErr = fmt.Errorf("allocated TUN IP %s conflicts with a local interface: %w", v4.IP, config.ErrTunIPConflict)
+			plog.G(ctx).Debugf("TUN IP %s conflicts with local interface (race), retrying (%d/%d)", v4.IP, i+1, rentIPMaxRetries)
 			continue
 		}
 
@@ -111,7 +118,10 @@ func (nm *Runtime) rentIP(ctx context.Context) error {
 		return nil
 	}
 
-	return fmt.Errorf("failed to allocate a non-conflicting TUN IP after %d attempts: %w", maxRetries, config.ErrTunIPConflict)
+	if lastErr != nil {
+		return fmt.Errorf("get TUN IP from xds after %d attempts: %w", rentIPMaxRetries, lastErr)
+	}
+	return fmt.Errorf("failed to allocate a non-conflicting TUN IP after %d attempts: %w", rentIPMaxRetries, config.ErrTunIPConflict)
 }
 
 // buildExcludeIPs returns the IPs the TUN allocator must avoid: this host's

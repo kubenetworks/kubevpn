@@ -60,7 +60,7 @@ func Main(ctx context.Context, quit func(ctx context.Context, isSudo bool) error
 		plog.G(ctx).Debugf("Failed to quit user daemon before upgrade: %v", err)
 	}
 
-	err = downloadAndInstall(client, url)
+	err = downloadAndInstall(ctx, client, url)
 	if err != nil {
 		return err
 	}
@@ -71,7 +71,7 @@ func Main(ctx context.Context, quit func(ctx context.Context, isSudo bool) error
 	return nil
 }
 
-func downloadAndInstall(client *http.Client, url string) error {
+func downloadAndInstall(ctx context.Context, client *http.Client, url string) error {
 	temp, err := os.CreateTemp("", "*.zip")
 	if err != nil {
 		return err
@@ -81,7 +81,7 @@ func downloadAndInstall(client *http.Client, url string) error {
 	if err != nil {
 		return err
 	}
-	err = util.Download(client, url, temp.Name(), os.Stdout, os.Stderr)
+	err = util.DownloadContext(ctx, client, url, temp.Name(), os.Stdout, os.Stderr)
 	if err != nil {
 		return fmt.Errorf("download release: %w: %w", err, config.ErrUpgradeNetwork)
 	}
@@ -165,14 +165,14 @@ func elevatePermission() error {
 }
 
 func needsUpgrade(ctx context.Context, client *http.Client, version string) (url string, latestVersion string, upgrade bool, err error) {
-	latestVersion, url, err = util.GetManifest(client, runtime.GOOS, runtime.GOARCH)
+	latestVersion, url, err = util.GetManifestContext(ctx, client, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		// Fallback: read the pinned latest version from stable.txt and build the
 		// release URL by convention. Surface the fallback's own error immediately
 		// instead of letting it shadow into a confusing version-parse failure.
 		v := "https://github.com/kubenetworks/kubevpn/raw/master/plugins/stable.txt"
 		var stream []byte
-		stream, err = util.DownloadFileStream(v)
+		stream, err = util.DownloadFileStreamContext(ctx, v)
 		if err != nil {
 			err = fmt.Errorf("determine latest version: %w: %w", err, config.ErrUpgradeNetwork)
 			return
