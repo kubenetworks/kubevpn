@@ -48,10 +48,11 @@ func (svr *Server) ConnectionList(ctx context.Context, req *rpc.ConnectionListRe
 	return &rpc.ConnectionListResponse{List: list, CurrentConnectionID: currentID}, nil
 }
 
-func cleanupConnection(ctx context.Context, conn handler.Connection) {
+func cleanupConnection(ctx context.Context, conn handler.Connection) error {
 	if conn == nil {
-		return
+		return nil
 	}
+	var syncCleanupErr error
 	if pc, ok := conn.(handler.ProxyController); ok {
 		// Temporary Phase B bridge: Phase C replaces this all-session loop with
 		// connection-graph deletion. Until then, preserve every failed session and
@@ -70,11 +71,12 @@ func cleanupConnection(ctx context.Context, conn handler.Connection) {
 			}
 			pc.RemoveSyncSession(id)
 		}
-		if err := errors.Join(errs...); err != nil {
-			plog.G(ctx).Errorf("Failed to clean up sync sessions: %v", err)
+		syncCleanupErr = errors.Join(errs...)
+		if syncCleanupErr != nil {
+			plog.G(ctx).Errorf("Failed to clean up sync sessions: %v", syncCleanupErr)
 		}
 	}
-	conn.Cleanup(ctx)
+	return errors.Join(syncCleanupErr, conn.Cleanup(ctx))
 }
 
 func (svr *Server) ConnectionUse(ctx context.Context, req *rpc.ConnectionUseRequest) (*rpc.ConnectionUseResponse, error) {

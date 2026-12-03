@@ -130,11 +130,11 @@ func (ds *DataSession) DoConnect(ctx context.Context) (err error) {
 // Cleanup releases DHCP leases, stops the network stack, and runs rollback functions.
 // DataSession is always the data-plane (root daemon) session type; Cleanup always
 // runs cleanupDataPlane. Uses the shared SessionBase.cleanup for mutex gating.
-func (ds *DataSession) Cleanup(logCtx context.Context) {
+func (ds *DataSession) Cleanup(logCtx context.Context) error {
 	if ds == nil {
-		return
+		return nil
 	}
-	ds.SessionBase.cleanup(logCtx, func(ctx context.Context) error {
+	return ds.SessionBase.cleanup(logCtx, func(ctx context.Context) error {
 		ds.cleanupDataPlane(logCtx)
 		return nil
 	})

@@ -15,7 +15,7 @@ import (
 // Kubernetes clients, initialization, and proxy/sync mutation belong to their
 // concrete sessions or role interfaces, not the daemon's membership registry.
 type Connection interface {
-	Cleanup(context.Context)
+	Cleanup(context.Context) error
 	Context() context.Context
 	GetConnectionID() string
 	GetOwnerID() string

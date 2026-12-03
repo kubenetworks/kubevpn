@@ -13,11 +13,11 @@ import (
 // Cleanup releases DHCP leases, leaves proxy resources, and runs rollback functions.
 // ConnectOptions is always the control-plane (user daemon) session type; Cleanup always
 // runs cleanupControlPlane. Uses the shared SessionBase.cleanup for mutex gating.
-func (c *ConnectOptions) Cleanup(logCtx context.Context) {
+func (c *ConnectOptions) Cleanup(logCtx context.Context) error {
 	if c == nil {
-		return
+		return nil
 	}
-	c.SessionBase.cleanup(logCtx, func(ctx context.Context) error {
+	return c.SessionBase.cleanup(logCtx, func(ctx context.Context) error {
 		return c.cleanupControlPlane(logCtx, ctx)
 	})
 }

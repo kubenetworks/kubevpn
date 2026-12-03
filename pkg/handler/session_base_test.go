@@ -13,20 +13,25 @@ import (
 func TestCleanup_RetriesWhenCleanupFnFails(t *testing.T) {
 	sb := &SessionBase{}
 	calls := 0
+	cleanupErr := errors.New("boom")
 	fn := func(context.Context) error {
 		calls++
 		if calls == 1 {
-			return errors.New("boom")
+			return cleanupErr
 		}
 		return nil
 	}
 
-	sb.cleanup(context.Background(), fn)
+	if err := sb.cleanup(context.Background(), fn); !errors.Is(err, cleanupErr) {
+		t.Fatalf("first cleanup error = %v, want %v", err, cleanupErr)
+	}
 	if sb.cleanedUp {
 		t.Fatal("cleanedUp must be false after a failed cleanupFn (retry required)")
 	}
 
-	sb.cleanup(context.Background(), fn)
+	if err := sb.cleanup(context.Background(), fn); err != nil {
+		t.Fatalf("successful retry returned %v", err)
+	}
 	if !sb.cleanedUp {
 		t.Fatal("cleanedUp must be true after a successful retry")
 	}
@@ -34,8 +39,10 @@ func TestCleanup_RetriesWhenCleanupFnFails(t *testing.T) {
 		t.Fatalf("cleanupFn should have run twice (fail then succeed), got %d", calls)
 	}
 
-	// Once cleaned, further calls are gated out.
-	sb.cleanup(context.Background(), fn)
+	// Once cleaned, further calls are gated out and report idempotent success.
+	if err := sb.cleanup(context.Background(), fn); err != nil {
+		t.Fatalf("idempotent cleanup returned %v", err)
+	}
 	if calls != 2 {
 		t.Fatalf("cleanupFn must not run again after success, got %d calls", calls)
 	}

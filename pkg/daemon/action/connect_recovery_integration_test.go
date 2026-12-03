@@ -334,14 +334,15 @@ func (s *recoveryDataSession) GetLocalTunIP() (string, string)     { return "127
 func (s *recoveryDataSession) StatusSnapshot(context.Context) (handler.SessionStatus, error) {
 	return handler.SessionStatus{}, s.configMapErr
 }
-func (s *recoveryDataSession) Cleanup(ctx context.Context) {
+func (s *recoveryDataSession) Cleanup(ctx context.Context) error {
 	s.once.Do(func() {
 		if s.cleanupStarted != nil {
 			close(s.cleanupStarted)
 			<-s.cleanupRelease
 		}
-		s.DataSession.Cleanup(ctx)
+		_ = s.DataSession.Cleanup(ctx)
 	})
+	return nil
 }
 
 func TestConnectRecovery_RootSerializedReplacement(t *testing.T) {

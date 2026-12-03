@@ -93,3 +93,49 @@ func TestCleanupConnection_RetainsOnlyFailedSyncSession(t *testing.T) {
 		t.Fatalf("cleanup bridge retained the wrong sessions: %v", sessions)
 	}
 }
+
+type cleanupErrorRouteController struct{ err error }
+
+func (c *cleanupErrorRouteController) GetOwnerID() string { return "owner" }
+func (c *cleanupErrorRouteController) LeaveResource(context.Context, []handler.Resources, string) error {
+	return c.err
+}
+
+type cleanupErrorProxyController struct {
+	*handler.ConnectOptions
+	sessions   map[string]*handler.SyncOptions
+	controlErr error
+}
+
+func newFakeProxyController(syncErr, controlErr error) *cleanupErrorProxyController {
+	sync := &handler.SyncOptions{Workloads: []string{"deployments/a"}}
+	sync.SetRouteController(&cleanupErrorRouteController{err: syncErr})
+	return &cleanupErrorProxyController{
+		ConnectOptions: &handler.ConnectOptions{},
+		sessions:       map[string]*handler.SyncOptions{"session-a": sync},
+		controlErr:     controlErr,
+	}
+}
+
+func (c *cleanupErrorProxyController) GetSyncSessions() map[string]*handler.SyncOptions {
+	return c.sessions
+}
+
+func (c *cleanupErrorProxyController) RemoveSyncSession(id string) { delete(c.sessions, id) }
+func (c *cleanupErrorProxyController) Cleanup(context.Context) error {
+	return c.controlErr
+}
+
+func TestCleanupConnectionReturnsSyncAndControlErrors(t *testing.T) {
+	syncErr := errors.New("sync cleanup")
+	controlErr := errors.New("control cleanup")
+	conn := newFakeProxyController(syncErr, controlErr)
+
+	err := cleanupConnection(context.Background(), conn)
+	if !errors.Is(err, syncErr) || !errors.Is(err, controlErr) {
+		t.Fatalf("joined error = %v, want sync and control errors", err)
+	}
+	if len(conn.sessions) != 1 {
+		t.Fatal("failed sync session must remain available for retry")
+	}
+}

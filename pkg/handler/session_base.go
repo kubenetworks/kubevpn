@@ -57,11 +57,11 @@ func (sb *SessionBase) GetRunningPodList(ctx context.Context, managerNamespace s
 // cleanup holds the common cleanup mechanics: mutex gate, configMapStore stop, and timeout.
 // The passed cleanupFn is the role-specific logic (control-plane or data-plane).
 // Uses mutex + flag instead of sync.Once so cleanup can be retried if the cleanupFn fails.
-func (sb *SessionBase) cleanup(logCtx context.Context, cleanupFn func(ctx context.Context) error) {
+func (sb *SessionBase) cleanup(logCtx context.Context, cleanupFn func(ctx context.Context) error) error {
 	sb.cleanupMu.Lock()
+	defer sb.cleanupMu.Unlock()
 	if sb.cleanedUp {
-		sb.cleanupMu.Unlock()
-		return
+		return nil
 	}
 
 	sb.configMapStoreMu.Lock()
@@ -76,10 +76,9 @@ func (sb *SessionBase) cleanup(logCtx context.Context, cleanupFn func(ctx contex
 	defer cancel()
 
 	if err := cleanupFn(ctx); err != nil {
-		sb.cleanupMu.Unlock()
 		plog.G(logCtx).Warnf("Cleanup incomplete, will retry on next call: %v", err)
-		return
+		return err
 	}
 	sb.cleanedUp = true
-	sb.cleanupMu.Unlock()
+	return nil
 }

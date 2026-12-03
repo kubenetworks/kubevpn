@@ -956,10 +956,11 @@ func TestC1_Connects_Sort_WithAPIServerIPs(t *testing.T) {
 
 func (m *mockConnection) InitClient(f cmdutil.Factory) error  { return nil }
 func (m *mockConnection) DoConnect(ctx context.Context) error { return nil }
-func (m *mockConnection) Cleanup(ctx context.Context) {
+func (m *mockConnection) Cleanup(ctx context.Context) error {
 	if m.ConnectOptions != nil {
-		m.ConnectOptions.Cleanup(ctx)
+		return m.ConnectOptions.Cleanup(ctx)
 	}
+	return nil
 }
 func (m *mockConnection) Context() context.Context { return context.Background() }
 func (m *mockConnection) AddRollbackFunc(f func() error) {
