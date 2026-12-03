@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
@@ -224,18 +226,20 @@ type readOnlyRPCClient struct {
 	rpc.DaemonClient
 	statusResponse *rpc.StatusResponse
 	listResponse   *rpc.ConnectionListResponse
+	statusErr      error
+	listErr        error
 	statusCalls    int
 	listCalls      int
 }
 
 func (c *readOnlyRPCClient) Status(context.Context, *rpc.StatusRequest, ...grpc.CallOption) (*rpc.StatusResponse, error) {
 	c.statusCalls++
-	return c.statusResponse, nil
+	return c.statusResponse, c.statusErr
 }
 
 func (c *readOnlyRPCClient) ConnectionList(context.Context, *rpc.ConnectionListRequest, ...grpc.CallOption) (*rpc.ConnectionListResponse, error) {
 	c.listCalls++
-	return c.listResponse, nil
+	return c.listResponse, c.listErr
 }
 
 func TestReadOnlyCommandsPreferRunningDaemon(t *testing.T) {
@@ -279,5 +283,84 @@ func TestReadOnlyCommandsPreferRunningDaemon(t *testing.T) {
 	}
 	if client.statusCalls != 1 || client.listCalls != 1 {
 		t.Fatalf("RPC calls status=%d list=%d, want one each", client.statusCalls, client.listCalls)
+	}
+}
+
+func TestReadOnlyCommandsClassifyAcquisitionErrors(t *testing.T) {
+	commands := []struct {
+		name string
+		run  func(*testing.T) (string, error)
+	}{
+		{name: "status", run: func(t *testing.T) (string, error) { return runReadOnlyStatus(t, FormatJson) }},
+		{name: "connection-list", run: runReadOnlyConnectionList},
+	}
+	acquisitionErrors := []struct {
+		name    string
+		err     error
+		offline bool
+	}{
+		{name: "daemon-not-running", err: config.ErrDaemonNotRunning, offline: true},
+		{name: "unavailable", err: status.Error(codes.Unavailable, "daemon socket unavailable"), offline: true},
+		{name: "version-mismatch", err: config.ErrDaemonVersionMismatch},
+		{name: "upgrade-internal", err: status.Error(codes.Internal, "upgrade probe failed")},
+		{name: "unexpected-health-error", err: errors.New("health probe failed")},
+	}
+	for _, command := range commands {
+		for _, acquisition := range acquisitionErrors {
+			t.Run(command.name+"/"+acquisition.name, func(t *testing.T) {
+				oldClient, oldSnapshot := readOnlyDaemonClient, readOnlySnapshot
+				snapshotCalls := 0
+				readOnlyDaemonClient = func(bool) (rpc.DaemonClient, error) { return nil, acquisition.err }
+				readOnlySnapshot = func() (lifecycle.State, error) {
+					snapshotCalls++
+					return lifecycle.NewState(), nil
+				}
+				t.Cleanup(func() {
+					readOnlyDaemonClient, readOnlySnapshot = oldClient, oldSnapshot
+				})
+
+				_, err := command.run(t)
+				if acquisition.offline {
+					if err != nil {
+						t.Fatalf("unavailable acquisition returned error: %v", err)
+					}
+					if snapshotCalls != 1 {
+						t.Fatalf("offline snapshot calls=%d, want 1", snapshotCalls)
+					}
+					return
+				}
+				if !errors.Is(err, acquisition.err) {
+					t.Fatalf("acquisition error=%v, want %v", err, acquisition.err)
+				}
+				if snapshotCalls != 0 {
+					t.Fatalf("unexpected acquisition error read offline Store %d times", snapshotCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestReadOnlyCommandsPropagateRPCError(t *testing.T) {
+	rpcErr := status.Error(codes.Unavailable, "status RPC failed after acquisition")
+	client := &readOnlyRPCClient{statusErr: rpcErr, listErr: rpcErr}
+	oldClient, oldSnapshot := readOnlyDaemonClient, readOnlySnapshot
+	snapshotCalls := 0
+	readOnlyDaemonClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+	readOnlySnapshot = func() (lifecycle.State, error) {
+		snapshotCalls++
+		return lifecycle.NewState(), nil
+	}
+	t.Cleanup(func() {
+		readOnlyDaemonClient, readOnlySnapshot = oldClient, oldSnapshot
+	})
+
+	if _, err := runReadOnlyStatus(t, FormatJson); !errors.Is(err, rpcErr) {
+		t.Fatalf("Status RPC error=%v, want %v", err, rpcErr)
+	}
+	if _, err := runReadOnlyConnectionList(t); !errors.Is(err, rpcErr) {
+		t.Fatalf("ConnectionList RPC error=%v, want %v", err, rpcErr)
+	}
+	if snapshotCalls != 0 {
+		t.Fatalf("post-acquisition RPC errors read offline Store %d times", snapshotCalls)
 	}
 }

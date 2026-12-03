@@ -13,8 +13,8 @@ The *responsibility split* (which RPC runs where) is in
 this doc is the process/transport layer beneath them.
 
 Server side: `SvrOption` (`pkg/daemon/daemon.go`), launched by `CmdDaemon`
-(`cmd/kubevpn/cmds/daemon.go`). Client side: `GetClient` / `StartupDaemon` / `runDaemon`
-(`pkg/daemon/client.go`).
+(`cmd/kubevpn/cmds/daemon.go`). Client side: `GetClient` / `GetReadOnlyClient` /
+`StartupDaemon` / `runDaemon` (`pkg/daemon/client.go`).
 
 ## 2. Two Processes, Fixed Paths
 
@@ -96,7 +96,7 @@ The `ID` is a 32-byte random base64 string generated per process in `CmdDaemon.P
 why `SetUnlinkOnClose(false)` is used — the file's presence/identity is a liveness signal, not just
 a socket artifact.
 
-## 6. Client Side (`GetClient`)
+## 6. Client Side (`GetClient` / `GetReadOnlyClient`)
 
 `GetClient(isSudo)` returns a **cached** `rpc.DaemonClient` (`daemonClient` / `sudoDaemonClient`
 guarded by `clientMu`):
@@ -109,6 +109,13 @@ guarded by `clientMu`):
    `NeedUpgrade`, send `Quit` with the separate, longer `DaemonQuitTimeout`; **do not cache**, and
    return `ErrDaemonVersionMismatch` so the caller spawns a fresh daemon.
 6. Cache and return.
+
+`GetReadOnlyClient` uses the same socket, cache, health, and version negotiation path, but never
+starts, stops, or retires a daemon. When `Upgrade` returns `NeedUpgrade`, it closes the probe
+connection and returns `ErrDaemonVersionMismatch` without calling `Quit`. Status and connection
+list use this acquisition mode. Only explicit daemon-not-running or gRPC Unavailable acquisition
+failures fall back to the local read-only Store; version mismatches, health/Upgrade Internal or
+other unexpected errors, and all post-acquisition RPC errors are returned to the caller.
 
 `getClientWithoutCache` is the uncached variant used by the watchdog (it must not poison the
 cache).

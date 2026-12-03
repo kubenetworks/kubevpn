@@ -12,6 +12,8 @@ import (
 	"github.com/liggitt/tabwriter"
 	"github.com/spf13/cobra"
 	flag "github.com/spf13/pflag"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/printers"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
@@ -103,7 +105,7 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 	return cmd
 }
 
-var readOnlyDaemonClient = daemon.GetClient
+var readOnlyDaemonClient = daemon.GetReadOnlyClient
 
 var readOnlySnapshot = func() (lifecycle.State, error) {
 	provider := lifecyclestore.ReadOnlySnapshotProvider{
@@ -115,14 +117,21 @@ var readOnlySnapshot = func() (lifecycle.State, error) {
 
 func queryReadOnlyStatus(cmd *cobra.Command, connectionIDs []string) (*rpc.StatusResponse, error) {
 	cli, err := readOnlyDaemonClient(false)
-	if err == nil {
-		resp, rpcErr := cli.Status(cmd.Context(), &rpc.StatusRequest{ConnectionIDs: connectionIDs})
-		if rpcErr != nil {
-			return nil, rpcErr
+	if err != nil {
+		if !isReadOnlyOfflineAcquisition(err) {
+			return nil, err
 		}
-		return resp, nil
+		return readOnlyStatusResponse(connectionIDs)
 	}
-	return readOnlyStatusResponse(connectionIDs)
+	resp, rpcErr := cli.Status(cmd.Context(), &rpc.StatusRequest{ConnectionIDs: connectionIDs})
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	return resp, nil
+}
+
+func isReadOnlyOfflineAcquisition(err error) bool {
+	return errors.Is(err, config.ErrDaemonNotRunning) || status.Code(err) == codes.Unavailable
 }
 
 func readOnlyStatusResponse(connectionIDs []string) (*rpc.StatusResponse, error) {

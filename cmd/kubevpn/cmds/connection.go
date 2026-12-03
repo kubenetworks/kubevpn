@@ -55,7 +55,11 @@ func cmdConnectionList(f cmdutil.Factory) *cobra.Command {
 
 func queryReadOnlyConnectionList(cmd *cobra.Command) (*rpc.ConnectionListResponse, error) {
 	cli, err := readOnlyDaemonClient(false)
-	if err == nil {
+	if err != nil {
+		if !isReadOnlyOfflineAcquisition(err) {
+			return nil, err
+		}
+	} else {
 		resp, rpcErr := cli.ConnectionList(cmd.Context(), &rpc.ConnectionListRequest{})
 		if rpcErr != nil {
 			return nil, rpcErr
