@@ -73,8 +73,7 @@ func (a ConnectionAdapter) Ensure(ctx context.Context, record *lifecycle.Resourc
 		Health:    lifecycle.HealthUnknown,
 	}
 	publishErr := publish(ctx, operation)
-	selectCurrent := publishErr == nil && (operation.resp == nil || !isConnectionRestore(operation.resp.Context()))
-	graphErr := a.server.publishConnectionGraph(operation.connect, selectCurrent)
+	graphErr := a.server.publishConnectionGraph(operation.connect)
 	if err := errors.Join(publishErr, graphErr); err != nil {
 		return base, err
 	}
@@ -173,7 +172,7 @@ func (svr *Server) prepareConnectionResource(control *handler.ConnectOptions) (l
 // publishConnectionGraph retains the root and optional SOCKS references created
 // by the existing connect flow. TrafficManager is a shared requirement and is
 // deliberately neither owned nor deleted here.
-func (svr *Server) publishConnectionGraph(control *handler.ConnectOptions, selectCurrent bool) error {
+func (svr *Server) publishConnectionGraph(control *handler.ConnectOptions) error {
 	if svr.resourceStore == nil {
 		return errors.New("connection lifecycle store is not initialized")
 	}
@@ -199,9 +198,6 @@ func (svr *Server) publishConnectionGraph(control *handler.ConnectOptions, selec
 		}
 		if state.Resources[managerKey] == nil {
 			return fmt.Errorf("required resource %s not found", managerKey.String())
-		}
-		if selectCurrent {
-			state.CurrentConnectionID = connectionID
 		}
 		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{
 			Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: connectionResourceKeyPointer(connectionKey),

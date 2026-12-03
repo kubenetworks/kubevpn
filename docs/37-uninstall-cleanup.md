@@ -39,8 +39,9 @@ Uninstall(ctx, clientset, ns)                          pkg/daemon/action/uninsta
 ```
 
 - Kubernetes `NotFound` responses are successful idempotent deletion. Every other deletion error
-  is joined and returned; a Connection failure never skips shared-manager deletion, and a manager
-  success is not printed as overall success when either stage failed. Partial cleanup is wrapped
+  is joined and returned; a Connection or identity-resolution failure never skips shared-manager
+  deletion, and manager success is not printed as overall success when any stage failed. Identity
+  resolution errors enter the same partial-result aggregate and suppress `StepDone`. Partial cleanup is wrapped
   with `config.ErrCleanupFailed` (exit code 92), while the original causes remain available through
   `errors.Is`/`errors.As`. A failed Connection remains `CleanupPending` for retry. If the Store
   cannot open, the exact runtime target is still cleaned directly, the shared-manager deletion is

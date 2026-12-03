@@ -81,28 +81,43 @@ func cleanupConnection(ctx context.Context, conn handler.Connection) error {
 }
 
 func (svr *Server) ConnectionUse(ctx context.Context, req *rpc.ConnectionUseRequest) (*rpc.ConnectionUseResponse, error) {
-	svr.selectionMu.Lock()
-	defer svr.selectionMu.Unlock()
-	if svr.IsSudo {
-		if !svr.registry.use(req.ConnectionID) {
-			return nil, config.ErrConnectionNotFound
-		}
-		return &rpc.ConnectionUseResponse{}, nil
-	}
-	if connection, _ := svr.registry.find(req.ConnectionID); connection == nil {
-		return nil, config.ErrConnectionNotFound
-	}
-	resources, err := svr.lifecycleResources()
-	if err != nil {
+	connection, _ := svr.registry.find(req.ConnectionID)
+	if err := svr.selectConnection(connection); err != nil {
 		return nil, err
-	}
-	if err = resources.SetCurrentConnection(req.ConnectionID); err != nil {
-		return nil, err
-	}
-	if !svr.registry.use(req.ConnectionID) {
-		return nil, config.ErrConnectionNotFound
 	}
 	return &rpc.ConnectionUseResponse{}, nil
+}
+
+// selectConnection is the sole persistent runtime-selection entry point. The
+// exact instance is revalidated after acquiring the gate and checked again when
+// published. No adapter or peer-daemon RPC runs under selectionMu.
+func (svr *Server) selectConnection(connection handler.Connection) error {
+	svr.selectionMu.Lock()
+	defer svr.selectionMu.Unlock()
+	return svr.selectConnectionLocked(connection)
+}
+
+func (svr *Server) selectConnectionLocked(connection handler.Connection) error {
+	if connection == nil {
+		return config.ErrConnectionNotFound
+	}
+	connectionID := connection.GetConnectionID()
+	if !svr.registry.containsInstance(connection) {
+		return fmt.Errorf("connection %s: %w", connectionID, config.ErrConnectionNotFound)
+	}
+	if !svr.IsSudo {
+		resources, err := svr.lifecycleResources()
+		if err != nil {
+			return err
+		}
+		if err = resources.SetCurrentConnection(connectionID); err != nil {
+			return err
+		}
+	}
+	if !svr.registry.useInstance(connection) {
+		return fmt.Errorf("connection %s: %w", connectionID, config.ErrConnectionNotFound)
+	}
+	return nil
 }
 
 // selectCurrentAfterDelete persists and publishes a deterministic replacement
@@ -130,17 +145,15 @@ func (svr *Server) selectCurrentAfterDeleteLocked(deletedID string) error {
 			break
 		}
 	}
-	if err := svr.resources.SetCurrentConnection(next); err != nil {
-		return err
-	}
 	if next == "" {
+		if err := svr.resources.SetCurrentConnection(""); err != nil {
+			return err
+		}
 		svr.registry.clearCurrent()
 		return nil
 	}
-	if !svr.registry.use(next) {
-		return fmt.Errorf("connection %s: %w", next, config.ErrConnectionNotFound)
-	}
-	return nil
+	connection, _ := svr.registry.find(next)
+	return svr.selectConnectionLocked(connection)
 }
 
 // restoreCurrentConnection reapplies the persisted selection after connection
@@ -159,8 +172,6 @@ func (svr *Server) restoreCurrentConnection() error {
 	if record == nil || record.Phase != lifecycle.PhaseActive {
 		return svr.selectCurrentAfterDeleteLocked(current)
 	}
-	if !svr.registry.use(current) {
-		return fmt.Errorf("restore current connection %s: %w", current, config.ErrConnectionNotFound)
-	}
-	return nil
+	connection, _ := svr.registry.find(current)
+	return svr.selectConnectionLocked(connection)
 }

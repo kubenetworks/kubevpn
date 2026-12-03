@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 	"gopkg.in/natefinch/lumberjack.v2"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -144,11 +147,219 @@ func TestConnectionUseSerializesWithGraphRemoval(t *testing.T) {
 	}
 }
 
+func TestConnectionPublicationDoesNotSelectRemovedRuntime(t *testing.T) {
+	store := &actionSyncStore{state: lifecycle.NewState()}
+	managerKey := lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager}
+	connectionA := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: "conn-a"}
+	connectionB := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: "conn-b"}
+	dataPlaneB := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionB.ID}
+	if err := store.Update(func(state *lifecycle.State) error {
+		state.CurrentConnectionID = connectionA.ID
+		state.Resources[managerKey] = &lifecycle.ResourceRecord{Key: managerKey, Scope: lifecycle.ScopeCluster, Phase: lifecycle.PhaseActive}
+		state.Resources[connectionA] = &lifecycle.ResourceRecord{Key: connectionA, Scope: lifecycle.ScopeDaemon, Phase: lifecycle.PhaseActive}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	controlA := &handler.ConnectOptions{ConnectionID: connectionA.ID, ManagerNamespace: "manager"}
+	controlB := &handler.ConnectOptions{ConnectionID: connectionB.ID, ManagerNamespace: "manager"}
+	svr := &Server{
+		registry:   connectionRegistry{list: []handler.Connection{controlA}, currentID: connectionA.ID},
+		sudoHealth: map[string]tunIP{},
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	blocking := &selectionBlockingStore{Store: store, started: started, release: release, when: func(state lifecycle.State) bool {
+		return state.Resources[dataPlaneB] != nil
+	}}
+	svr.resourceStore = blocking
+	adapter := ConnectionAdapter{server: svr, publish: func(context.Context, *controlSessionOperation) error {
+		svr.registry.add(controlB, false)
+		return nil
+	}}
+	svr.resources = lifecycle.NewManager(blocking, map[lifecycle.Kind]lifecycle.Adapter{lifecycle.KindConnection: adapter})
+	operation := &controlSessionOperation{connect: controlB}
+	ensureDone := make(chan error, 1)
+	go func() {
+		_, err := svr.resources.Ensure(withControlSessionOperation(context.Background(), operation), lifecycle.ResourceRecord{
+			Key: connectionB, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, RecoveryPolicy: lifecycle.Recreate,
+		})
+		ensureDone <- err
+	}()
+	<-started
+	if err := svr.finishConnectionGraphRemoval(connectionB.ID); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-ensureDone; err == nil {
+		t.Fatal("publication unexpectedly observed a removed runtime connection")
+	}
+	if got := store.Snapshot().CurrentConnectionID; got != connectionA.ID {
+		t.Fatalf("stored current=%q after publication/removal race, want conn-a", got)
+	}
+	if _, current := svr.registry.snapshot(); current != connectionA.ID {
+		t.Fatalf("runtime current=%q after publication/removal race, want conn-a", current)
+	}
+}
+
+func TestProxyDoesNotOverwriteConcurrentConnectionUse(t *testing.T) {
+	controlA := &handler.ConnectOptions{ConnectionID: "conn-a", ManagerNamespace: "manager"}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	controlB := &proxySelectionConnection{ConnectOptions: &handler.ConnectOptions{ConnectionID: "conn-b", ManagerNamespace: "manager"}, started: started, release: release}
+	store := selectionTestStore(controlA, controlB)
+	peer := &proxySelectionPeer{connectionID: controlB.ConnectionID}
+	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "proxy-selection.log")}
+	t.Cleanup(func() { _ = logFile.Close() })
+	svr := &Server{
+		LogFile: logFile, resourceStore: store,
+		registry:  connectionRegistry{list: []handler.Connection{controlA, controlB}},
+		GetClient: func(bool) (rpc.DaemonClient, error) { return recoveryGRPCClient(t, peer), nil },
+	}
+	if _, err := svr.ConnectionUse(context.Background(), &rpc.ConnectionUseRequest{ConnectionID: controlB.ConnectionID}); err != nil {
+		t.Fatal(err)
+	}
+	req := &rpc.ProxyRequest{Namespace: "manager", KubeconfigBytes: uninstallIdentityKubeconfig("http://127.0.0.1:1")}
+	proxyDone := make(chan error, 1)
+	go func() { proxyDone <- svr.Proxy(&proxySelectionStream{ctx: context.Background(), req: req}) }()
+	<-started
+	if _, err := svr.ConnectionUse(context.Background(), &rpc.ConnectionUseRequest{ConnectionID: controlA.ConnectionID}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-proxyDone; err != nil {
+		t.Fatal(err)
+	}
+	if _, current := svr.registry.snapshot(); current != controlA.ConnectionID {
+		t.Fatalf("Proxy overwrote newer runtime selection: current=%q, want conn-a", current)
+	}
+	if got := store.Snapshot().CurrentConnectionID; got != controlA.ConnectionID {
+		t.Fatalf("Proxy left Store/runtime selection mismatch: stored=%q", got)
+	}
+}
+
+func TestUninstallResolveFailureIsPartialCleanupAndAttemptsManager(t *testing.T) {
+	managerDeleted := &atomic.Bool{}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			if strings.HasSuffix(r.URL.Path, "/apis/apps/v1/namespaces/manager/deployments/"+config.ConfigMapPodTrafficManager) {
+				managerDeleted.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(&metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: metav1.StatusSuccess})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(&metav1.Status{
+			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: metav1.StatusFailure,
+			Reason: metav1.StatusReasonBadRequest, Message: "injected resolve failure", Code: http.StatusBadRequest,
+		})
+	}))
+	t.Cleanup(api.Close)
+	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "uninstall-resolve.log")}
+	t.Cleanup(func() { _ = logFile.Close() })
+	svr := &Server{LogFile: logFile, resourceStore: &actionSyncStore{state: lifecycle.NewState()}}
+	stream := &uninstallIdentityStream{ctx: context.Background(), req: &rpc.UninstallRequest{
+		Namespace: "manager", KubeconfigBytes: uninstallIdentityKubeconfig(api.URL),
+	}}
+
+	err := svr.Uninstall(stream)
+	if !errors.Is(err, config.ErrCleanupFailed) || !strings.Contains(err.Error(), "injected resolve failure") {
+		t.Fatalf("Uninstall error=%v, want cleanup classification and original resolve cause", err)
+	}
+	if !managerDeleted.Load() {
+		t.Fatal("manager deletion was not attempted after resolve failure")
+	}
+	for _, response := range stream.sent {
+		if strings.Contains(response.GetMessage(), "Uninstalled traffic manager") {
+			t.Fatalf("partial uninstall emitted overall success: %q", response.GetMessage())
+		}
+	}
+}
+
+func TestReconnectRevalidatesRetainedInstance(t *testing.T) {
+	peer := &recoveryPeer{state: StatusOk}
+	svr, old, req := recoveryUserFixture(t, recoveryGRPCClient(t, peer))
+	other, _ := svr.registry.find("other")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	store := &selectionBlockingStore{Store: selectionTestStore(old, other), target: old.ConnectionID, started: started, release: release}
+	svr.resourceStore = store
+	done := make(chan error, 1)
+	go func() {
+		done <- svr.redirectConnectToSudoDaemon(proto.Clone(req).(*rpc.ConnectRequest), &fakeConnectServer{ctx: context.Background(), req: req}, logrus.New())
+	}()
+	<-started
+	// Simulate the Store/runtime mismatch at the exact persistence boundary. The
+	// retained Store record remains Active while this runtime instance is gone.
+	svr.registry.removeInstance(old)
+	close(release)
+	if err := <-done; !errors.Is(err, config.ErrConnectionNotFound) {
+		t.Fatalf("reconnect error=%v, want ErrConnectionNotFound for stale retained instance", err)
+	}
+}
+
+type proxySelectionConnection struct {
+	*handler.ConnectOptions
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *proxySelectionConnection) GetRunningPodList(context.Context) ([]v1.Pod, error) {
+	return []v1.Pod{{Spec: v1.PodSpec{Containers: []v1.Container{{Image: "test-image"}}}}}, nil
+}
+
+func (c *proxySelectionConnection) CreateRemoteInboundPod(context.Context, string, []string, map[string]string, []string, string, string, string) error {
+	close(c.started)
+	<-c.release
+	return nil
+}
+
+type proxySelectionPeer struct {
+	rpc.UnimplementedDaemonServer
+	connectionID string
+}
+
+func (p *proxySelectionPeer) Connect(stream rpc.Daemon_ConnectServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	return stream.Send(&rpc.ConnectResponse{ConnectionID: p.connectionID})
+}
+
+func (p *proxySelectionPeer) Status(context.Context, *rpc.StatusRequest) (*rpc.StatusResponse, error) {
+	return &rpc.StatusResponse{List: []*rpc.Status{{ConnectionID: p.connectionID, Status: StatusOk, IPv4: "198.18.0.2"}}}, nil
+}
+
+type proxySelectionStream struct {
+	grpc.ServerStream
+	ctx context.Context
+	req *rpc.ProxyRequest
+}
+
+func (s *proxySelectionStream) Context() context.Context { return s.ctx }
+func (s *proxySelectionStream) Recv() (*rpc.ProxyRequest, error) {
+	return s.req, nil
+}
+func (s *proxySelectionStream) RecvMsg(any) error             { return io.EOF }
+func (s *proxySelectionStream) Send(*rpc.ProxyResponse) error { return nil }
+func (s *proxySelectionStream) SendMsg(message any) error {
+	switch typed := message.(type) {
+	case *rpc.ConnectResponse:
+		return nil
+	case *rpc.ProxyResponse:
+		return s.Send(typed)
+	default:
+		return errors.New("unexpected proxy stream message")
+	}
+}
+
 type selectionBlockingStore struct {
 	lifecycle.Store
 	target  string
 	started chan struct{}
 	release chan struct{}
+	when    func(lifecycle.State) bool
 	once    sync.Once
 }
 
@@ -157,7 +368,11 @@ func (s *selectionBlockingStore) Update(fn func(*lifecycle.State) error) error {
 	if err := fn(&next); err != nil {
 		return err
 	}
-	if next.CurrentConnectionID == s.target {
+	blocked := next.CurrentConnectionID == s.target
+	if s.when != nil {
+		blocked = s.when(next)
+	}
+	if blocked {
 		s.once.Do(func() { close(s.started) })
 		<-s.release
 	}
@@ -166,15 +381,19 @@ func (s *selectionBlockingStore) Update(fn func(*lifecycle.State) error) error {
 
 type uninstallIdentityStream struct {
 	grpc.ServerStream
-	ctx context.Context
-	req *rpc.UninstallRequest
+	ctx  context.Context
+	req  *rpc.UninstallRequest
+	sent []*rpc.UninstallResponse
 }
 
 func (s *uninstallIdentityStream) Context() context.Context { return s.ctx }
 func (s *uninstallIdentityStream) Recv() (*rpc.UninstallRequest, error) {
 	return s.req, nil
 }
-func (s *uninstallIdentityStream) Send(*rpc.UninstallResponse) error { return nil }
+func (s *uninstallIdentityStream) Send(response *rpc.UninstallResponse) error {
+	s.sent = append(s.sent, response)
+	return nil
+}
 
 func newUninstallIdentityAPI(t *testing.T, namespaceUID string) (*httptest.Server, *atomic.Bool) {
 	t.Helper()

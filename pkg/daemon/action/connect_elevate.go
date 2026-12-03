@@ -57,20 +57,9 @@ func (svr *Server) redirectConnectToSudoDaemon(req *rpc.ConnectRequest, resp rpc
 		if err = reconcileManagedSocksProxy(socksCtx, existing, req, isConnectionRestore(resp.Context())); err != nil {
 			return err
 		}
-		svr.selectionMu.Lock()
-		if svr.resources != nil || svr.resourceStore != nil {
-			resources, resourceErr := svr.lifecycleResources()
-			if resourceErr != nil {
-				svr.selectionMu.Unlock()
-				return resourceErr
-			}
-			if resourceErr = resources.SetCurrentConnection(connect.ConnectionID); resourceErr != nil {
-				svr.selectionMu.Unlock()
-				return resourceErr
-			}
+		if err = svr.selectConnection(existing); err != nil {
+			return err
 		}
-		svr.registry.use(connect.ConnectionID)
-		svr.selectionMu.Unlock()
 		logger.Infof("Connected with cluster")
 		return resp.Send(&rpc.ConnectResponse{ConnectionID: connect.ConnectionID})
 	}
@@ -84,7 +73,10 @@ func (svr *Server) redirectConnectToSudoDaemon(req *rpc.ConnectRequest, resp rpc
 		return err
 	}
 	_, err = resources.Ensure(withControlSessionOperation(session.Ctx, operation), record)
-	return err
+	if err != nil || isConnectionRestore(resp.Context()) {
+		return err
+	}
+	return svr.selectConnection(connect)
 }
 
 // ensureControlSession performs SSH/kubeconfig resolution, control-client setup,
@@ -319,7 +311,9 @@ func (svr *Server) forwardConnectToSudo(
 	if resp.Context().Err() != nil {
 		return resp.Context().Err()
 	}
-	svr.registry.add(connect, true)
+	// Publish membership without selecting. The outer connect path persists and
+	// publishes selection only after graph Ensure succeeds.
+	svr.registry.add(connect, false)
 
 	// The listener was bound before any cluster/TUN changes. Publish it only
 	// after the data plane is live; cleanup owns cancellation and listener close.

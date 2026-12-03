@@ -140,7 +140,6 @@ func (svr *Server) Proxy(resp rpc.Daemon_ProxyServer) (err error) {
 		plog.G(ctx).Errorf("Failed to inject inbound sidecar: %v", err)
 		return err
 	}
-	svr.registry.use(connectionID)
 	return nil
 }
 

@@ -37,16 +37,19 @@ func (svr *Server) Uninstall(resp rpc.Daemon_UninstallServer) (err error) {
 	connectionID, resolveErr := resolveConnectionIDByFactory(ctx, factory, req.Namespace)
 	// Even when identity resolution fails, still attempt the independent shared
 	// manager deletion. An empty ID never falls back to namespace-based selection.
-	return errors.Join(resolveErr, svr.uninstall(ctx, connectionID, clientset, req.Namespace))
+	return svr.uninstall(ctx, connectionID, clientset, req.Namespace, resolveErr)
 }
 
 // uninstall attempts both teardown stages even when the first one fails. The
 // optional clientset is request-scoped in production; lifecycle integration
 // tests pass nil to use their fully wired adapter registry.
-func (svr *Server) uninstall(ctx context.Context, connectionID string, clientset kubernetes.Interface, namespace string) error {
+func (svr *Server) uninstall(ctx context.Context, connectionID string, clientset kubernetes.Interface, namespace string, resolveErr error) error {
 	plog.StepStart(ctx, "Uninstalling traffic manager")
 	resources, resourceErr := svr.lifecycleResources()
 	var errs []error
+	if resolveErr != nil {
+		errs = append(errs, fmt.Errorf("resolve connection identity: %w", resolveErr))
+	}
 	if resourceErr != nil {
 		errs = append(errs, resourceErr)
 		if connectionID != "" {

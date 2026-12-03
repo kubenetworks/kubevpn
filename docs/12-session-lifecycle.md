@@ -125,11 +125,15 @@ session status reads. `connectMu` still serializes connect decisions through joi
 cleanup and replacement publication. Retirement by instance cannot erase a newer
 session sharing the same ConnectionID. These boundaries do not merge
 `SessionLifecycle` logging/context teardown with the handler rollback registry.
-A separate Server-level `selectionMu` serializes Store selection persistence plus runtime
-`registry.use` with graph finalization (`registry.removeByID` plus deterministic replacement
-selection). Adapter side effects and peer-daemon RPCs run outside this gate. If the user Store
-cannot open, quit still enumerates and independently cleans every runtime connection; successful
-runtime-only removals use the same gate, while failed cleanup handles remain registered.
+A separate Server-level `selectionMu` serializes Store selection persistence plus exact-instance
+runtime selection with graph finalization (`registry.removeByID` plus deterministic replacement
+selection). ConnectionUse, reconnect, new connection publication, startup restore, and replacement
+selection all use the shared `selectConnection` helper. New connection setup first publishes
+membership with `selectCurrent=false`, completes graph Ensure, then selects outside the Manager lock;
+Proxy performs no redundant selection write. Adapter side effects and peer-daemon RPCs run outside
+this gate. If the user Store cannot open, quit still enumerates and independently cleans every
+runtime connection; successful runtime-only removals use the same gate, while failed cleanup
+handles remain registered.
 
 ## Cleanup Two-Path Design
 

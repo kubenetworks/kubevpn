@@ -193,7 +193,7 @@ users:
 	var publishCalls atomic.Int32
 	adapter := ConnectionAdapter{server: svr, publish: func(_ context.Context, operation *controlSessionOperation) error {
 		publishCalls.Add(1)
-		svr.registry.add(operation.connect, true)
+		svr.registry.add(operation.connect, false)
 		return operation.resp.Send(&rpc.ConnectResponse{ConnectionID: operation.connect.GetConnectionID()})
 	}}
 	svr.resources = lifecycle.NewManager(store, map[lifecycle.Kind]lifecycle.Adapter{lifecycle.KindConnection: adapter})
@@ -245,7 +245,7 @@ func TestConnectionAdapterEnsurePublishesGraphAndObservation(t *testing.T) {
 		server: svr,
 		publish: func(context.Context, *controlSessionOperation) error {
 			publishCalls.Add(1)
-			svr.registry.add(control, true)
+			svr.registry.add(control, false)
 			return nil
 		},
 	}
@@ -256,6 +256,9 @@ func TestConnectionAdapterEnsurePublishesGraphAndObservation(t *testing.T) {
 	}
 	observation, err := manager.Ensure(withControlSessionOperation(context.Background(), operation), record)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err = svr.selectConnection(control); err != nil {
 		t.Fatal(err)
 	}
 	if publishCalls.Load() != 1 {

@@ -84,7 +84,11 @@ users:
 	old.SetSyncSession("test", &handler.SyncOptions{Workloads: []string{"deployment/web"}})
 	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "daemon.log")}
 	t.Cleanup(func() { _ = logFile.Close() })
-	svr := &Server{LogFile: logFile, GetClient: func(bool) (rpc.DaemonClient, error) { return cli, nil }, registry: connectionRegistry{list: []handler.Connection{old, &handler.ConnectOptions{ConnectionID: "other"}}}}
+	other := &handler.ConnectOptions{ConnectionID: "other"}
+	svr := &Server{
+		LogFile: logFile, GetClient: func(bool) (rpc.DaemonClient, error) { return cli, nil },
+		registry: connectionRegistry{list: []handler.Connection{old, other}}, resourceStore: selectionTestStore(old, other),
+	}
 	// A cached healthy result must never mask the fresh root verdict.
 	svr.sudoHealth = map[string]tunIP{old.ConnectionID: {status: StatusOk}}
 	return svr, old, req

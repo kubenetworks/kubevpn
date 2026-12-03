@@ -71,7 +71,7 @@ func TestConnectionReplayPreservesPreviouslySelectedConnection(t *testing.T) {
 		sudoHealth:    map[string]tunIP{},
 	}
 	adapter := ConnectionAdapter{server: svr, publish: func(context.Context, *controlSessionOperation) error {
-		svr.registry.add(controlB, true)
+		svr.registry.add(controlB, false)
 		return nil
 	}}
 	svr.resources = lifecycle.NewManager(store, map[lifecycle.Kind]lifecycle.Adapter{lifecycle.KindConnection: adapter})
@@ -208,7 +208,7 @@ func TestUninstallStoreFailureStillDeletesTrafficManager(t *testing.T) {
 		Namespace: "manager", Name: config.ConfigMapPodTrafficManager,
 	}})
 
-	err := env.svr.uninstall(context.Background(), "conn-a", clientset, "manager")
+	err := env.svr.uninstall(context.Background(), "conn-a", clientset, "manager", nil)
 	if !errors.Is(err, config.ErrCleanupFailed) || !errors.Is(err, storeErr) {
 		t.Fatalf("error=%v, want cleanup classification and Store cause", err)
 	}
@@ -377,7 +377,7 @@ func (e *disconnectGraphEnv) RestartUserDaemonWithoutRunningSyncthing() {
 }
 
 func (e *disconnectGraphEnv) Uninstall(connectionID string) error {
-	return e.svr.uninstall(context.Background(), connectionID, nil, "manager")
+	return e.svr.uninstall(context.Background(), connectionID, nil, "manager", nil)
 }
 
 func (e *disconnectGraphEnv) TrafficManagerDeleted() bool {
