@@ -9,18 +9,19 @@ import (
 )
 
 type fakeAdapter struct {
-	ensure       Observation
-	ensureErr    error
-	deleteErr    error
-	observed     Observation
-	observeErr   error
-	ensureCalls  int
-	deleteCalls  int
-	observeCalls int
-	name         string
-	calls        *callLog
-	onEnsure     func(*ResourceRecord)
-	onDelete     func(*ResourceRecord)
+	ensure        Observation
+	ensureErr     error
+	ensureErrOnce error
+	deleteErr     error
+	observed      Observation
+	observeErr    error
+	ensureCalls   int
+	deleteCalls   int
+	observeCalls  int
+	name          string
+	calls         *callLog
+	onEnsure      func(*ResourceRecord)
+	onDelete      func(*ResourceRecord)
 }
 
 func (f *fakeAdapter) Ensure(_ context.Context, record *ResourceRecord) (Observation, error) {
@@ -31,7 +32,12 @@ func (f *fakeAdapter) Ensure(_ context.Context, record *ResourceRecord) (Observa
 	if f.onEnsure != nil {
 		f.onEnsure(record)
 	}
-	return f.ensure, f.ensureErr
+	ensureErr := f.ensureErr
+	if f.ensureErrOnce != nil {
+		ensureErr = f.ensureErrOnce
+		f.ensureErrOnce = nil
+	}
+	return f.ensure, ensureErr
 }
 
 func (f *fakeAdapter) Delete(_ context.Context, record *ResourceRecord) error {
@@ -231,7 +237,7 @@ func TestEnsureWritesCreatingBeforeSideEffects(t *testing.T) {
 }
 
 func TestEnsureRejectsDeletingParent(t *testing.T) {
-	for _, phase := range []Phase{PhaseDeleting, PhaseCleanupPending} {
+	for _, phase := range []Phase{PhaseDeleting, PhaseCleanupPending, PhaseRemoved} {
 		t.Run(string(phase), func(t *testing.T) {
 			store := newMemoryStore()
 			parent := ResourceKey{Kind: KindSyncSession, ID: "s"}
@@ -332,6 +338,110 @@ func TestEnsureGraphMarksRootCleanupPendingOnPartialFailure(t *testing.T) {
 	}
 }
 
+func TestEnsureGraphRetainsRootWhenSharedRequirementPartiallyFails(t *testing.T) {
+	store := newMemoryStore()
+	root := ResourceKey{Kind: KindConnection, ID: "c"}
+	shared := ResourceKey{Kind: KindTrafficManager, ID: "m"}
+	waitErr := errors.New("shared manager wait failed")
+	sharedAdapter := &fakeAdapter{
+		ensure:    Observation{ObjectRef: ObjectRef{Namespace: "kubevpn", Name: "manager"}},
+		ensureErr: waitErr,
+	}
+	rootAdapter := &fakeAdapter{}
+	manager := NewManager(store, map[Kind]Adapter{
+		KindConnection:     rootAdapter,
+		KindTrafficManager: sharedAdapter,
+	})
+	records := []ResourceRecord{
+		{Key: root, Requires: []ResourceKey{shared}, OperationID: "op-root"},
+		{Key: shared, OperationID: "op-shared"},
+	}
+
+	err := manager.EnsureGraph(context.Background(), records)
+	if !errors.Is(err, waitErr) {
+		t.Fatalf("EnsureGraph error=%v", err)
+	}
+	got := store.state.Resources[root]
+	if got == nil {
+		t.Fatal("root was lost after partial shared dependency creation")
+	}
+	if got.Phase != PhaseCleanupPending || got.Health != HealthUnknown || got.LastError != waitErr.Error() {
+		t.Fatalf("root=%+v", got)
+	}
+	if got.OperationID != "op-root" {
+		t.Fatalf("root operation ID=%q", got.OperationID)
+	}
+	if shared := store.state.Resources[shared]; shared == nil || shared.Phase != PhaseCleanupPending || shared.ObjectRef.Name != "manager" {
+		t.Fatalf("shared requirement=%+v", shared)
+	}
+	if rootAdapter.ensureCalls != 0 {
+		t.Fatalf("root Ensure calls=%d, want 0", rootAdapter.ensureCalls)
+	}
+}
+
+func TestEnsureGraphRetryKeepsIdentityAndDeduplicatesSideEffects(t *testing.T) {
+	store := newMemoryStore()
+	root := ResourceKey{Kind: KindConnection, ID: "c"}
+	shared := ResourceKey{Kind: KindTrafficManager, ID: "m"}
+	waitErr := errors.New("wait failed after create")
+	operations := map[ResourceKey][]string{}
+	creations := map[ResourceKey]int{}
+	seenObjects := map[ResourceKey]bool{}
+	recordSideEffect := func(record *ResourceRecord) {
+		operations[record.Key] = append(operations[record.Key], record.OperationID)
+		// Model the Adapter idempotency contract: retrying a stable resource
+		// identity returns the existing object instead of creating another.
+		if !seenObjects[record.Key] {
+			seenObjects[record.Key] = true
+			creations[record.Key]++
+		}
+	}
+	sharedAdapter := &fakeAdapter{
+		ensure:        Observation{ObjectRef: ObjectRef{Namespace: "kubevpn", Name: "manager"}, Health: HealthHealthy},
+		ensureErrOnce: waitErr,
+		onEnsure:      recordSideEffect,
+	}
+	rootAdapter := &fakeAdapter{
+		ensure:   Observation{ObjectRef: ObjectRef{Name: "connection"}, Health: HealthHealthy},
+		onEnsure: recordSideEffect,
+	}
+	manager := NewManager(store, map[Kind]Adapter{
+		KindConnection:     rootAdapter,
+		KindTrafficManager: sharedAdapter,
+	})
+	records := []ResourceRecord{
+		{Key: root, Requires: []ResourceKey{shared}, OperationID: "op-root"},
+		{Key: shared, OperationID: "op-shared"},
+	}
+
+	if err := manager.EnsureGraph(context.Background(), records); !errors.Is(err, waitErr) {
+		t.Fatalf("first EnsureGraph error=%v", err)
+	}
+	if got := store.state.Resources[root]; got == nil || got.Phase != PhaseCleanupPending {
+		t.Fatalf("root after partial attempt=%+v", got)
+	}
+	if err := manager.EnsureGraph(context.Background(), records); err != nil {
+		t.Fatalf("EnsureGraph retry failed: %v", err)
+	}
+	for _, key := range []ResourceKey{root, shared} {
+		if got := store.state.Resources[key]; got == nil || got.Phase != PhaseActive {
+			t.Fatalf("resource %s after retry=%+v", key, got)
+		}
+		if creations[key] != 1 {
+			t.Fatalf("resource %s real creations=%d, want 1", key, creations[key])
+		}
+	}
+	if sharedAdapter.ensureCalls != 2 || rootAdapter.ensureCalls != 1 {
+		t.Fatalf("Ensure calls shared=%d root=%d", sharedAdapter.ensureCalls, rootAdapter.ensureCalls)
+	}
+	if !reflect.DeepEqual(operations[shared], []string{"op-shared", "op-shared"}) {
+		t.Fatalf("shared operation IDs=%v", operations[shared])
+	}
+	if !reflect.DeepEqual(operations[root], []string{"op-root"}) {
+		t.Fatalf("root operation IDs=%v", operations[root])
+	}
+}
+
 func TestDeleteSkipsRemovedAndContinuesIndependentCleanup(t *testing.T) {
 	store := newMemoryStore()
 	root := ResourceKey{Kind: KindConnection, ID: "c"}
@@ -368,6 +478,41 @@ func TestDeleteSkipsRemovedAndContinuesIndependentCleanup(t *testing.T) {
 	}
 	if independentAdapter.deleteCalls != 1 || removedAdapter.deleteCalls != 0 {
 		t.Fatalf("independent calls=%d removed calls=%d", independentAdapter.deleteCalls, removedAdapter.deleteCalls)
+	}
+}
+
+func TestDeleteAggregatesIndependentFailures(t *testing.T) {
+	store := newMemoryStore()
+	root := ResourceKey{Kind: KindConnection, ID: "c"}
+	failedRoute := ResourceKey{Kind: KindSyncRoute, ID: "route"}
+	failedClone := ResourceKey{Kind: KindSyncClone, ID: "clone"}
+	independent := ResourceKey{Kind: KindManagedSOCKS, ID: "socks"}
+	store.put(ResourceRecord{Key: root, Phase: PhaseActive})
+	store.put(ResourceRecord{Key: failedRoute, Owner: &root, Phase: PhaseActive})
+	store.put(ResourceRecord{Key: failedClone, Owner: &root, Phase: PhaseActive})
+	store.put(ResourceRecord{Key: independent, Owner: &root, Phase: PhaseActive})
+	routeErr := errors.New("route cleanup failed")
+	cloneErr := errors.New("clone cleanup failed")
+	independentAdapter := &fakeAdapter{}
+	manager := NewManager(store, map[Kind]Adapter{
+		KindConnection:   &fakeAdapter{},
+		KindSyncRoute:    &fakeAdapter{deleteErr: routeErr},
+		KindSyncClone:    &fakeAdapter{deleteErr: cloneErr},
+		KindManagedSOCKS: independentAdapter,
+	})
+
+	err := manager.Delete(context.Background(), root)
+	if !errors.Is(err, routeErr) || !errors.Is(err, cloneErr) {
+		t.Fatalf("Delete error=%v, want both route and clone failures", err)
+	}
+	if got := store.state.Resources[independent].Phase; got != PhaseRemoved {
+		t.Fatalf("independent child phase=%s", got)
+	}
+	if independentAdapter.deleteCalls != 1 {
+		t.Fatalf("independent delete calls=%d", independentAdapter.deleteCalls)
+	}
+	if got := store.state.Resources[root].Phase; got != PhaseCleanupPending {
+		t.Fatalf("root phase=%s", got)
 	}
 }
 
@@ -439,6 +584,41 @@ func TestObserveIsPure(t *testing.T) {
 	}
 	if !reflect.DeepEqual(*store.state.Resources[key], original) {
 		t.Fatalf("Observe changed record: got %+v want %+v", *store.state.Resources[key], original)
+	}
+}
+
+func TestRecoverDoesNotRecreateResourcesRemovedDuringRecovery(t *testing.T) {
+	store := newMemoryStore()
+	connection := ResourceKey{Kind: KindConnection, ID: "c"}
+	dataPlane := ResourceKey{Kind: KindDataPlane, ID: "c"}
+	store.put(ResourceRecord{Key: connection, Phase: PhaseCleanupPending, LastError: "previous cleanup failure"})
+	store.put(ResourceRecord{
+		Key:            dataPlane,
+		Owner:          &connection,
+		Phase:          PhaseActive,
+		RecoveryPolicy: Recreate,
+		OperationID:    "op-data",
+	})
+	dataAdapter := &fakeAdapter{ensure: Observation{ObjectRef: ObjectRef{Name: "recreated-tun"}, Health: HealthHealthy}}
+	manager := NewManager(store, map[Kind]Adapter{
+		KindConnection: &fakeAdapter{},
+		KindDataPlane:  dataAdapter,
+	})
+
+	if err := manager.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.state.Resources[connection]; got.Phase != PhaseRemoved {
+		t.Fatalf("connection phase=%s", got.Phase)
+	}
+	if got := store.state.Resources[dataPlane]; got.Phase != PhaseRemoved {
+		t.Fatalf("data plane was resurrected: %+v", got)
+	}
+	if dataAdapter.ensureCalls != 0 {
+		t.Fatalf("data plane Ensure calls=%d, want 0", dataAdapter.ensureCalls)
+	}
+	if dataAdapter.deleteCalls != 1 {
+		t.Fatalf("data plane Delete calls=%d, want 1", dataAdapter.deleteCalls)
 	}
 }
 

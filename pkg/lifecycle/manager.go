@@ -48,7 +48,7 @@ func (m *Manager) Ensure(ctx context.Context, record ResourceRecord) (Observatio
 
 	if record.Owner != nil {
 		parent := m.store.Snapshot().Resources[*record.Owner]
-		if parent != nil && (parent.Phase == PhaseDeleting || parent.Phase == PhaseCleanupPending) {
+		if parent != nil && (parent.Phase == PhaseDeleting || parent.Phase == PhaseCleanupPending || parent.Phase == PhaseRemoved) {
 			return Observation{}, ErrParentDeleting
 		}
 	}
@@ -98,6 +98,8 @@ func (m *Manager) Ensure(ctx context.Context, record ResourceRecord) (Observatio
 
 // EnsureGraph creates every supplied resource in Owner/Requires dependency
 // order, including shared requirements outside the root's ownership subtree.
+// Adapters must deduplicate retries by stable ResourceKey and OperationID,
+// adopting or returning the existing object instead of creating a duplicate.
 func (m *Manager) EnsureGraph(ctx context.Context, records []ResourceRecord) error {
 	if len(records) == 0 {
 		return nil
@@ -123,17 +125,44 @@ func (m *Manager) EnsureGraph(ctx context.Context, records []ResourceRecord) err
 		order[left], order[right] = order[right], order[left]
 	}
 
-	root := records[0].Key
+	root := records[0]
+	hasPartialObjects := false
 	for _, key := range order {
 		record, ok := byKey[key]
 		if !ok {
 			continue
 		}
-		if _, err := m.Ensure(ctx, record); err != nil {
-			return errors.Join(err, m.mark(root, PhaseCleanupPending, err))
+		observation, ensureErr := m.Ensure(ctx, record)
+		if !observation.ObjectRef.IsZero() {
+			hasPartialObjects = true
+		}
+		if ensureErr != nil {
+			return errors.Join(ensureErr, m.markGraphRoot(root, ensureErr, hasPartialObjects))
 		}
 	}
 	return nil
+}
+
+// markGraphRoot retains graph intent when a dependency created a real object
+// before the root itself was reached. A no-side-effect failure still leaves an
+// absent root absent, matching single-resource Ensure crash semantics.
+func (m *Manager) markGraphRoot(root ResourceRecord, cause error, hasPartialObjects bool) error {
+	return m.store.Update(func(s *State) error {
+		record := s.Resources[root.Key]
+		if record == nil {
+			if !hasPartialObjects {
+				return nil
+			}
+			rootCopy := root
+			record = &rootCopy
+			s.Resources[root.Key] = record
+		}
+		record.Phase = PhaseCleanupPending
+		record.Health = HealthUnknown
+		record.Revision++
+		record.LastError = cause.Error()
+		return nil
+	})
 }
 
 // Delete removes an owned graph while preserving every Owner/Requires
@@ -255,7 +284,12 @@ func (m *Manager) Recover(ctx context.Context) error {
 	snapshot := m.store.Snapshot()
 	var errs []error
 	for _, key := range snapshot.SortedKeys() {
-		record := snapshot.Resources[key]
+		// An earlier graph cleanup can remove later keys from this initial
+		// snapshot. Re-read immediately before dispatch to avoid resurrection.
+		record := m.store.Snapshot().Resources[key]
+		if record == nil {
+			continue
+		}
 		switch {
 		case record.Phase == PhaseCleanupPending:
 			errs = append(errs, m.Delete(ctx, key))
