@@ -17,6 +17,7 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
@@ -448,7 +449,10 @@ func TestEnsureSyncCloneObservesTransientUIDAndReadinessBeforeAdoption(t *testin
 			return
 		}
 		writeActionSyncJSON(w, &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{
-			Namespace: "work", Name: "a-sync-a", UID: types.UID(cloneUID), Labels: map[string]string{"owner-ref": "a-sync-a"},
+			Namespace: "work", Name: "a-sync-a", UID: types.UID(cloneUID), Labels: map[string]string{
+				config.ManageBy: config.ConfigMapPodTrafficManager,
+				"owner-ref":     "a-sync-a", "origin-workload": "a", "source-only": "must-not-be-selected",
+			},
 		}})
 	})
 	server := httptest.NewServer(mux)
@@ -471,8 +475,10 @@ current-context: context
 		t.Fatal(err)
 	}
 	waitCalls := 0
-	runtime := &syncRuntime{options: options, waitReady: func(context.Context, string) error {
+	observedSelector := ""
+	runtime := &syncRuntime{options: options, waitReady: func(_ context.Context, selector string) error {
 		waitCalls++
+		observedSelector = selector
 		if waitCalls == 1 {
 			return errors.New("readiness temporarily unavailable")
 		}
@@ -507,6 +513,17 @@ current-context: context
 	}
 	if observation.Health != lifecycle.HealthHealthy || observation.ObjectRef.UID != "clone-uid" || !runtime.cloneReady {
 		t.Fatalf("adoption observation=%+v runtime=%+v", observation, runtime)
+	}
+	expectedSelector := labels.SelectorFromSet(map[string]string{
+		config.ManageBy: config.ConfigMapPodTrafficManager,
+		"owner-ref":     "a-sync-a", "origin-workload": "a",
+	}).String()
+	parsedSelector, err := labels.Parse(observedSelector)
+	if err != nil {
+		t.Fatalf("parse observation selector %q: %v", observedSelector, err)
+	}
+	if parsedSelector.String() != expectedSelector {
+		t.Fatalf("observation selector=%q, want generated pod labels only %q", observedSelector, expectedSelector)
 	}
 	if postCalls != 0 || waitCalls != 2 {
 		t.Fatalf("adoption created/mutated clone or skipped retries: mutations=%d waits=%d", postCalls, waitCalls)

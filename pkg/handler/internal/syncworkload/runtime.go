@@ -24,7 +24,6 @@ import (
 	"k8s.io/utils/ptr"
 
 	clusterworkload "github.com/wencaiwulue/kubevpn/v2/pkg/cluster/workload"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/inject"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
@@ -123,11 +122,7 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 		originName := u.GetName()
 		u.SetName(fmt.Sprintf("%s-sync-%s", u.GetName(), newUUID.String()[:5]))
 		d.targetWorkloadNames[workload] = fmt.Sprintf("%s/%s", controller.Mapping.Resource.GroupResource().Resource, u.GetName())
-		labelsMap := map[string]string{
-			config.ManageBy:   config.ConfigMapPodTrafficManager,
-			"owner-ref":       u.GetName(),
-			"origin-workload": originName,
-		}
+		labelsMap := GeneratedPodLabels(originName, u.GetName())
 		u.SetLabels(labels.Merge(u.GetLabels(), labelsMap))
 		u.SetDeletionGracePeriodSeconds(ptr.To[int64](60))
 		var path []string

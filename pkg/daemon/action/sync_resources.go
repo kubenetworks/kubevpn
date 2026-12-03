@@ -442,8 +442,10 @@ func observeExistingSyncClone(ctx context.Context, runtime *syncRuntime, record 
 	}
 	observation.ObjectRef.Name = info.Name
 	observation.ObjectRef.UID = uid
-	if len(object.GetLabels()) == 0 {
-		return observation, errors.New("sync clone labels are empty")
+	labelsMap := object.GetLabels()
+	originName, cloneName := labelsMap["origin-workload"], labelsMap["owner-ref"]
+	if originName == "" || cloneName == "" || labelsMap[config.ManageBy] != config.ConfigMapPodTrafficManager {
+		return observation, errors.New("sync clone generated labels are incomplete")
 	}
 	waitReady := runtime.waitReady
 	if waitReady == nil {
@@ -455,7 +457,7 @@ func observeExistingSyncClone(ctx context.Context, runtime *syncRuntime, record 
 			return clusterworkload.WaitPodReady(ctx, clientset.CoreV1(), namespace, selector, "")
 		}
 	}
-	if err = waitReady(ctx, fields.SelectorFromSet(object.GetLabels()).String()); err != nil {
+	if err = waitReady(ctx, fields.SelectorFromSet(handler.SyncPodSelectorLabels(originName, cloneName)).String()); err != nil {
 		return observation, err
 	}
 	observation.Health = lifecycle.HealthHealthy

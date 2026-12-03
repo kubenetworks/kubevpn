@@ -73,6 +73,7 @@ The manager namespace is already resolved by the outer Connect. Sync does not st
 - Optionally replace the target image.
 - When `LocalDir` is set, mount the shared directory, replace the application command with `tail -f /dev/null`, and remove health probes.
 - Add only `genSyncthingContainer`. Do not add VPN/Envoy containers, kubeconfig annotations, DownwardAPI kubeconfig volumes, or lifecycle networking hooks.
+- Pod selectors use only the generated labels `config.ManageBy`, `owner-ref`, and `origin-workload`, constructed by `syncworkload.GeneratedPodLabels`. Source-only labels may remain on the cloned controller but are never included in Runtime readiness/IP tracking or adoption observation selectors.
 
 ### 4.3 Declarative sync routes
 

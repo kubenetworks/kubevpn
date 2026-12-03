@@ -12,6 +12,16 @@ import (
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
+// GeneratedPodLabels returns the complete label set applied to sync pods and
+// used by readiness/IP-tracker selectors. Source controller labels are excluded.
+func GeneratedPodLabels(originName, cloneName string) map[string]string {
+	return map[string]string{
+		config.ManageBy:   config.ConfigMapPodTrafficManager,
+		"owner-ref":       cloneName,
+		"origin-workload": originName,
+	}
+}
+
 // syncPodSpec bundles the parameters needed by prepareSyncPodSpec to modify
 // a pod template for syncthing-based file sync.
 type syncPodSpec struct {

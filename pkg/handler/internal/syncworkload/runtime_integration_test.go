@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,7 +48,7 @@ func TestRuntime_CloneReadyCancelCleanup(t *testing.T) {
 			client := fake.NewSimpleClientset()
 			original := appsv1.Deployment{
 				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
-				ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "test", Generation: 1, ResourceVersion: "1", UID: "original"},
+				ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "test", Generation: 1, ResourceVersion: "1", UID: "original", Labels: map[string]string{"source-only": "controller-label"}},
 				Spec: appsv1.DeploymentSpec{Replicas: ptr.To[int32](1), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "app"}},
 					Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "app"}}, Spec: v1.PodSpec{Containers: []v1.Container{{Name: "app", Image: "original:v1"}}}}},
 				Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1},
@@ -144,6 +145,12 @@ func TestRuntime_CloneReadyCancelCleanup(t *testing.T) {
 			spec, _, err := clusterworkload.GetPodTemplateSpecPath(created)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if created.GetLabels()["source-only"] != "controller-label" {
+				t.Fatal("source controller labels should remain on the cloned controller")
+			}
+			if !maps.Equal(spec.Labels, GeneratedPodLabels("app", created.GetName())) {
+				t.Fatalf("pod labels=%v, want generated sync labels only", spec.Labels)
 			}
 			if created.GetUID() != "" || created.GetName() == original.Name || len(spec.Spec.Containers) != 2 {
 				t.Fatalf("invalid clone: %v", created)

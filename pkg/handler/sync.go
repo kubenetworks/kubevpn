@@ -54,6 +54,12 @@ func (d *SyncOptions) SetRouteController(controller syncRouteController) {
 	d.routeController = controller
 }
 
+// SyncPodSelectorLabels exposes the runtime's generated pod-label contract to
+// daemon observation without allowing source-only controller labels into selectors.
+func SyncPodSelectorLabels(originName, cloneName string) map[string]string {
+	return syncworkload.GeneratedPodLabels(originName, cloneName)
+}
+
 func (d *SyncOptions) syncRuntime(ctx context.Context) *syncworkload.Runtime {
 	if d.runtime == nil {
 		if d.ctx != nil {
