@@ -87,6 +87,17 @@ func TestRetryTransientExec_ContextCanceledNotRetried(t *testing.T) {
 	}
 }
 
+func TestRetryTransientExec_SuccessWinsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	err := retryTransientExec(ctx, func() error {
+		cancel()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("successful exec was overwritten by cancellation: %v", err)
+	}
+}
+
 func TestRetryTransientExec_CancelDuringBackoff(t *testing.T) {
 	old := execStreamRetryBackoff
 	execStreamRetryBackoff = wait.Backoff{Steps: 2, Duration: time.Hour, Factor: 1}

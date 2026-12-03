@@ -72,6 +72,9 @@ func retryTransientExec(ctx context.Context, fn func() error) error {
 		lastErr = err
 		return false, nil
 	})
+	if err == nil {
+		return nil
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

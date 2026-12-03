@@ -122,6 +122,17 @@ func TestDetectPodExists_NoRetryOnForbidden(t *testing.T) {
 	}
 }
 
+func TestRetryAPIRead_SuccessWinsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	err := retryAPIRead(ctx, func() error {
+		cancel()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("successful API read was overwritten by cancellation: %v", err)
+	}
+}
+
 func TestRetryAPIRead_CancelDuringBackoff(t *testing.T) {
 	old := connectReadRetryBackoff
 	connectReadRetryBackoff = wait.Backoff{Steps: 2, Duration: time.Hour, Factor: 1}
