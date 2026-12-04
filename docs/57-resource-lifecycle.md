@@ -149,7 +149,10 @@ existing backup is preserved and migration fails.
 ## 7. Restart, recovery, and local reaping
 
 Startup validates/opens Store v2 first, replays non-Removed Connections through the normal user/root
-connect path with their persisted OwnerID and RequestRaw, restores CurrentConnectionID, and rebuilds
+connect path with their persisted OwnerID and RequestRaw, restores CurrentConnectionID, then replays
+active dynamic Routes through `RestoreAndReconcile`. Route recovery resolves the current TUN device
+from the owning Connection and fresh root health rather than trusting a stored name that may have
+changed, and persists the refreshed device before deletion. Startup then rebuilds
 sync runtime deletion ownership from DomainRefs and ObjectRefs. Recovered sync clients serialize the
 retained control Factory first because it carries the SSH-rewritten endpoint; original RequestRaw is
 only a fallback. It does not start Syncthing. Active

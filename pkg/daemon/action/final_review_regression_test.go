@@ -153,8 +153,9 @@ type finalReviewRouteCall struct {
 
 type finalReviewRouteClient struct {
 	rpc.DaemonClient
-	mu    sync.Mutex
-	calls []finalReviewRouteCall
+	mu             sync.Mutex
+	calls          []finalReviewRouteCall
+	statusResponse *rpc.StatusResponse
 }
 
 func (c *finalReviewRouteClient) Route(_ context.Context, req *rpc.RouteRequest, _ ...grpc.CallOption) (*rpc.RouteResponse, error) {
@@ -165,6 +166,9 @@ func (c *finalReviewRouteClient) Route(_ context.Context, req *rpc.RouteRequest,
 }
 
 func (c *finalReviewRouteClient) Status(context.Context, *rpc.StatusRequest, ...grpc.CallOption) (*rpc.StatusResponse, error) {
+	if c.statusResponse != nil {
+		return c.statusResponse, nil
+	}
 	return &rpc.StatusResponse{List: []*rpc.Status{{ConnectionID: "route-connection", IPv4: "127.0.0.1", Status: StatusOk}}}, nil
 }
 
@@ -479,6 +483,63 @@ func TestFinalReviewRouteAddRestartAndDeleteUseCanonicalRecords(t *testing.T) {
 	}
 	if got := store.Snapshot().Resources[routeKey]; got == nil || got.Phase != lifecycle.PhaseRemoved {
 		t.Fatalf("deleted route record = %+v, want Removed", got)
+	}
+}
+
+func TestFinalReviewRestoreAndReconcileRecoversRouteWithCurrentDevice(t *testing.T) {
+	env := newProductionAdmissionEnv(t)
+	defer env.rootRPC.Close()
+	ctx := context.Background()
+	connectionID := env.connect(ctx, "work-a", "manager-a")
+	rootClient := &finalReviewRouteClient{statusResponse: &rpc.StatusResponse{List: []*rpc.Status{{
+		ConnectionID: connectionID, IPv4: "127.0.0.1", Status: StatusOk,
+	}}}}
+	originalGetClient := env.svr.GetClient
+	env.svr.GetClient = func(isSudo bool) (rpc.DaemonClient, error) {
+		if isSudo {
+			return rootClient, nil
+		}
+		return originalGetClient(false)
+	}
+	if _, err := env.svr.Route(ctx, &rpc.RouteRequest{Cidr: "192.0.2.0/24", Type: rpc.RouteType_ROUTE_ADD}); err != nil {
+		t.Fatal(err)
+	}
+	routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindRoute, ID: lifecycle.StableID(connectionID, "192.0.2.0/24")}
+	if err := env.store.Update(func(state *lifecycle.State) error {
+		record := state.Resources[routeKey]
+		var payload lifecyclestore.RouteRulePayload
+		if err := json.Unmarshal(record.DomainRef.Payload, &payload); err != nil {
+			return err
+		}
+		payload.Device = "stale-tun-name"
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		record.DomainRef.Payload = raw
+		record.ObjectRef.Name = payload.Device
+		record.Revision++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drive the real startup entry point; do not call Manager.Recover directly.
+	env.svr.RestoreAndReconcile(ctx)
+	requests := rootClient.requests()
+	if len(requests) != 2 || requests[1].Type != rpc.RouteType_ROUTE_ADD {
+		t.Fatalf("RestoreAndReconcile route requests = %+v, want replayed add", requests)
+	}
+	currentDevice := requests[0].Device
+	if currentDevice == "stale-tun-name" || requests[1].Device != currentDevice {
+		t.Fatalf("route replay device = %q, want current %q instead of stale name", requests[1].Device, currentDevice)
+	}
+	if _, err := env.svr.Route(ctx, &rpc.RouteRequest{Cidr: "192.0.2.0/24", Type: rpc.RouteType_ROUTE_DELETE}); err != nil {
+		t.Fatal(err)
+	}
+	requests = rootClient.requests()
+	if len(requests) != 3 || requests[2].Type != rpc.RouteType_ROUTE_DELETE || requests[2].Device != currentDevice {
+		t.Fatalf("route delete after recovery = %+v", requests)
 	}
 }
 

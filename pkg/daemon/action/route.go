@@ -3,6 +3,7 @@ package action
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/tun"
 	netutil "github.com/wencaiwulue/kubevpn/v2/pkg/util/netutil"
@@ -25,22 +27,10 @@ func (svr *Server) Route(ctx context.Context, req *rpc.RouteRequest) (*rpc.Route
 		}
 
 		ips := svr.getSudoTunIPs(ctx)
-		v4, v6 := resolveTunIP(conn, ips)
-		var tunIPs []net.IP
-		if v4 != "" {
-			tunIPs = append(tunIPs, net.ParseIP(v4))
-		}
-		if v6 != "" {
-			tunIPs = append(tunIPs, net.ParseIP(v6))
-		}
-		if len(tunIPs) == 0 {
-			return nil, fmt.Errorf("no TUN IP available")
-		}
-		dev, err := netutil.GetTunDevice(tunIPs...)
+		tunName, err := currentRouteDevice(conn, ips)
 		if err != nil {
 			return nil, err
 		}
-		tunName := dev.Name
 		_, ipNet, err := net.ParseCIDR(req.Cidr)
 		if err != nil {
 			return nil, err
@@ -95,6 +85,79 @@ func (svr *Server) Route(ctx context.Context, req *rpc.RouteRequest) (*rpc.Route
 		return nil, err
 	}
 	return &rpc.RouteResponse{}, nil
+}
+
+func currentRouteDevice(connection handler.Connection, ips map[string]tunIP) (string, error) {
+	v4, v6 := resolveTunIP(connection, ips)
+	var tunIPs []net.IP
+	if v4 != "" {
+		tunIPs = append(tunIPs, net.ParseIP(v4))
+	}
+	if v6 != "" {
+		tunIPs = append(tunIPs, net.ParseIP(v6))
+	}
+	if len(tunIPs) == 0 {
+		return "", fmt.Errorf("no TUN IP available")
+	}
+	device, err := netutil.GetTunDevice(tunIPs...)
+	if err != nil {
+		return "", err
+	}
+	return device.Name, nil
+}
+
+// recoverRouteResources replays only persisted dynamic routes, after their root
+// DataPlane has been restored. Device identity is refreshed from current root
+// health because a recreated TUN is not required to retain its old name.
+func (svr *Server) recoverRouteResources(ctx context.Context) error {
+	resources := svr.resources
+	if resources == nil {
+		return errors.New("route recovery lifecycle manager is not initialized")
+	}
+	snapshot := resources.Snapshot()
+	var ips map[string]tunIP
+	probed := false
+	var errs []error
+	for _, key := range snapshot.SortedKeys() {
+		record := snapshot.Resources[key]
+		if key.Kind != lifecycle.KindRoute || record == nil || record.Phase != lifecycle.PhaseActive || record.RecoveryPolicy != lifecycle.Recreate {
+			continue
+		}
+		if record.Owner == nil || record.Owner.Kind != lifecycle.KindConnection {
+			errs = append(errs, fmt.Errorf("route %s has no Connection owner", key.String()))
+			continue
+		}
+		connection, _ := svr.registry.find(record.Owner.ID)
+		if connection == nil {
+			errs = append(errs, fmt.Errorf("route %s owner is unavailable: %w", key.String(), config.ErrConnectionNotFound))
+			continue
+		}
+		if !probed {
+			ips = svr.getSudoTunIPs(ctx)
+			probed = true
+		}
+		device, err := currentRouteDevice(connection, ips)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("resolve current device for route %s: %w", key.String(), err))
+			continue
+		}
+		var payload lifecyclestore.RouteRulePayload
+		if err = json.Unmarshal(record.DomainRef.Payload, &payload); err != nil {
+			errs = append(errs, fmt.Errorf("decode route %s: %w", key.String(), err))
+			continue
+		}
+		domain, err := marshalRouteDomain(payload.CIDR, device)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		record.DomainRef = domain
+		record.ObjectRef.Name = device
+		if _, err = resources.Ensure(ctx, *record); err != nil {
+			errs = append(errs, fmt.Errorf("recover route %s: %w", key.String(), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func marshalRouteDomain(cidr, device string) (lifecycle.DomainRef, error) {
