@@ -20,7 +20,7 @@ remain to prevent immediate listener-port reuse.
 
 ```
 RPC Leave (action/leave.go)
-  └── findConnection(currentConnectionID)
+  └── registry.find(selected CurrentConnectionID)
       └── conn.LeaveResource(ctx, resources, conn.OwnerID)
             └── manager LeaveInject
                   for each workload:

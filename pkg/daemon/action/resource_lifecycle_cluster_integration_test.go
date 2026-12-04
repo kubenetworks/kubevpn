@@ -5,6 +5,7 @@ package action
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,10 +21,15 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/yaml"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/controlplane"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/elevate"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/resourceadapter"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
@@ -35,59 +41,103 @@ import (
 
 const documentedClusterContext = "kubernetes-admin-cf2096c3e67fb41a0b0cfc3de9a72f027"
 
-// TestResourceLifecycleClusterAcceptance exercises the lifecycle graph against
-// a real API server without modifying pre-existing namespaces or workloads.
-// Privileged host networking is replaced at DataSession.DoConnect; Kubernetes
-// objects, FileStore, Manager, recovery, SyncAdapters and root RPCs are real.
-func TestResourceLifecycleClusterAcceptance(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	clientset, kubeconfig := clusterAcceptanceClient(t, ctx)
-	env := newClusterLifecycleEnv(t, clientset, kubeconfig)
+func TestClusterAcceptanceContextRewrite(t *testing.T) {
+	original := []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: orbstack
+  cluster: {server: "https://orbstack.invalid"}
+- name: ack
+  cluster: {server: "https://ack.example.invalid"}
+contexts:
+- name: orbstack
+  context: {cluster: orbstack, user: orbstack}
+- name: remote
+  context: {cluster: ack, user: remote}
+current-context: orbstack
+users:
+- name: orbstack
+  user: {token: orbstack-token}
+- name: remote
+  user: {token: remote-token}
+`)
+	rewritten, restConfig, err := rewriteClusterAcceptanceKubeconfig(original, "remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restConfig.Host != "https://ack.example.invalid" || restConfig.BearerToken != "remote-token" {
+		t.Fatalf("selected REST config=%+v", restConfig)
+	}
+	parsed, err := clientcmd.Load(rewritten)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.CurrentContext != "remote" {
+		t.Fatalf("serialized current context=%q", parsed.CurrentContext)
+	}
+	factoryConfig, err := util.InitFactoryByBytes(rewritten, "test").ToRESTConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if factoryConfig.Host != restConfig.Host || string(rewritten) == string(original) {
+		t.Fatalf("factory did not consume the serialized selected context: host=%q", factoryConfig.Host)
+	}
+}
 
-	for _, id := range []string{fullStoryConnectionA, fullStoryConnectionB} {
-		if err := env.connect(id); err != nil {
-			t.Fatalf("connect %s: %v", id, err)
-		}
+// TestResourceLifecycleClusterAcceptance uses production connection and sync
+// admission, recovery, and Uninstall paths against an isolated real API server.
+// It requires privileges for the real root data plane. The only domain fault
+// injection is one SyncClone delete error; no clone/route implementation is replaced.
+func TestResourceLifecycleClusterAcceptance(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+	clientset, kubeconfig, expectedHost, expectedContext := clusterAcceptanceClient(t)
+	if !elevate.IsAdmin() {
+		t.Skip("real-cluster production data-plane acceptance requires elevated TUN/route/DNS privileges")
+	}
+	env := newClusterLifecycleEnv(t, clientset, kubeconfig, expectedHost, expectedContext)
+
+	connectionA := env.connect(ctx, "work-a")
+	connectionB := env.connect(ctx, "work-b")
+	if connectionA == connectionB {
+		t.Fatalf("two manager namespaces produced the same ConnectionID %q", connectionA)
+	}
+	for _, id := range []string{connectionA, connectionB} {
 		env.assertPhase(lifecycle.KindConnection, id, lifecycle.PhaseActive)
+		env.assertControlFactory(id)
 	}
-	if err := env.sync(fullStoryConnectionA); err != nil {
-		t.Fatal(err)
-	}
-	if err := env.sync(fullStoryConnectionB); err != nil {
-		t.Fatal(err)
-	}
-	sessionA := lifecycle.StableID(fullStoryConnectionA, fullStorySource)
-	sessionB := lifecycle.StableID(fullStoryConnectionB, fullStorySource)
+	env.sync(ctx, "work-a")
+	env.sync(ctx, "work-b")
+	sessionA := lifecycle.StableID(connectionA, fullStorySource)
+	sessionB := lifecycle.StableID(connectionB, fullStorySource)
 	for _, id := range []string{sessionA, sessionB} {
 		for _, kind := range []lifecycle.Kind{lifecycle.KindSyncSession, lifecycle.KindSyncClone, lifecycle.KindSyncRoute} {
 			env.assertPhase(kind, id, lifecycle.PhaseActive)
 		}
 	}
+	if !env.syncRoutePresent(ctx, "work-a") || !env.syncRoutePresent(ctx, "work-b") {
+		t.Fatal("production SyncRoutes were not published")
+	}
 
-	// Partial unsync must delete only A's real clone and route marker.
-	if err := env.use(fullStoryConnectionA); err != nil {
+	if err := env.use(ctx, connectionA); err != nil {
 		t.Fatal(err)
 	}
-	if err := env.svr.Unsync(&actionUnsyncServer{ctx: ctx, req: &rpc.UnsyncRequest{Workloads: []string{fullStorySource}}}); err != nil {
+	if err := env.unsync(ctx); err != nil {
 		t.Fatal(err)
 	}
 	env.assertPhase(lifecycle.KindSyncSession, sessionA, lifecycle.PhaseRemoved)
 	env.assertPhase(lifecycle.KindSyncSession, sessionB, lifecycle.PhaseActive)
-	env.assertCloneAbsent("work-a", "web-sync-a")
-	env.assertClonePresent("work-b", "web-sync-b")
-	if _, exists := env.managerConfigMap(ctx).Annotations[sessionA]; exists {
-		t.Fatal("partial unsync retained route A")
-	}
-	if _, exists := env.managerConfigMap(ctx).Annotations[sessionB]; !exists {
-		t.Fatal("partial unsync deleted route B")
+	env.assertCloneAbsent(sessionA)
+	env.assertClonePresent(sessionB)
+	if env.syncRoutePresent(ctx, "work-a") || !env.syncRoutePresent(ctx, "work-b") {
+		t.Fatal("partial unsync did not preserve exactly route B")
 	}
 
-	// Simulate a root crash, then restart the user process. Store replay must
-	// recreate both root references and recover B without starting Syncthing.
-	env.restartRoot()
+	// Restart root cleanly so no privileged objects are abandoned, then restart
+	// the user process. Store replay must recreate the missing root data planes.
+	env.restartRoot(ctx)
 	env.restartUser(ctx)
-	if got := env.current(); got != fullStoryConnectionA {
+	if got := env.current(); got != connectionA {
 		t.Fatalf("current after user/root restart=%q, want A", got)
 	}
 	for _, kind := range []lifecycle.Kind{lifecycle.KindSyncSession, lifecycle.KindSyncClone, lifecycle.KindSyncRoute} {
@@ -102,62 +152,91 @@ func TestResourceLifecycleClusterAcceptance(t *testing.T) {
 
 	cloneErr := errors.New("injected cluster clone delete failure")
 	env.cloneFailures[sessionB] = 1
-	err := env.svr.Disconnect(&disconnectGraphStream{ctx: ctx, req: &rpc.DisconnectRequest{ConnectionID: ptr.To(fullStoryConnectionB)}})
+	err := env.disconnect(ctx, connectionB)
 	if err == nil || !strings.Contains(err.Error(), cloneErr.Error()) {
 		t.Fatalf("disconnect B error=%v", err)
 	}
-	if got := exitcode.FromError(exitcode.AsStatusError(err)); got != exitcode.CleanupFailed {
-		t.Fatalf("disconnect B exit code=%d, want %d", got, exitcode.CleanupFailed)
+	if got := exitcode.FromError(err); got != exitcode.CleanupFailed {
+		t.Fatalf("disconnect B exit code=%d, want %d: %v", got, exitcode.CleanupFailed, err)
 	}
 	env.assertPhase(lifecycle.KindSyncRoute, sessionB, lifecycle.PhaseRemoved)
 	env.assertPhase(lifecycle.KindSyncClone, sessionB, lifecycle.PhaseCleanupPending)
-	env.assertPhase(lifecycle.KindConnection, fullStoryConnectionB, lifecycle.PhaseCleanupPending)
-	env.assertClonePresent("work-b", "web-sync-b")
-	if got := env.current(); got != fullStoryConnectionA {
+	env.assertPhase(lifecycle.KindConnection, connectionB, lifecycle.PhaseCleanupPending)
+	env.assertClonePresent(sessionB)
+	if got := env.current(); got != connectionA {
 		t.Fatalf("failed cleanup changed current=%q", got)
 	}
 
-	// Retry is idempotent and does not disturb A or the shared manager.
-	if err = env.svr.Disconnect(&disconnectGraphStream{ctx: ctx, req: &rpc.DisconnectRequest{ConnectionID: ptr.To(fullStoryConnectionB)}}); err != nil {
-		t.Fatal(err)
+	if err = env.disconnect(ctx, connectionB); err != nil {
+		t.Fatalf("retry disconnect B: %v", err)
 	}
-	env.assertCloneAbsent("work-b", "web-sync-b")
-	env.assertPhase(lifecycle.KindConnection, fullStoryConnectionB, lifecycle.PhaseRemoved)
-	if got := env.current(); got != fullStoryConnectionA {
+	env.assertCloneAbsent(sessionB)
+	env.assertPhase(lifecycle.KindConnection, connectionB, lifecycle.PhaseRemoved)
+	if got := env.current(); got != connectionA {
 		t.Fatalf("current after retry=%q, want A", got)
 	}
-	env.assertPhase(lifecycle.KindTrafficManager, env.managerKey.ID, lifecycle.PhaseActive)
-	env.assertManagerPresent(ctx)
+	env.assertManagerPresent(ctx, "work-a")
+	env.assertManagerPresent(ctx, "work-b")
 
-	if err = env.svr.Disconnect(&disconnectGraphStream{ctx: ctx, req: &rpc.DisconnectRequest{ConnectionID: ptr.To(fullStoryConnectionA)}}); err != nil {
+	if err = env.disconnect(ctx, connectionA); err != nil {
 		t.Fatal(err)
 	}
-	env.assertPhase(lifecycle.KindConnection, fullStoryConnectionA, lifecycle.PhaseRemoved)
-	env.assertPhase(lifecycle.KindTrafficManager, env.managerKey.ID, lifecycle.PhaseActive)
-	env.assertManagerPresent(ctx)
+	env.assertPhase(lifecycle.KindConnection, connectionA, lifecycle.PhaseRemoved)
+	env.assertManagerPresent(ctx, "work-a")
+	env.assertManagerPresent(ctx, "work-b")
 	if got := env.root.registryList(); len(got) != 0 {
 		t.Fatalf("root sessions after disconnect=%v", got)
 	}
-	for _, namespace := range []string{"work-a", "work-b"} {
-		if _, err = env.clientset.AppsV1().Deployments(env.namespaces[namespace]).Get(ctx, "web", metav1.GetOptions{}); err != nil {
-			t.Fatalf("disconnect deleted source %s/web: %v", namespace, err)
+	for _, workload := range []string{"work-a", "work-b"} {
+		if _, err = env.clientset.AppsV1().Deployments(env.namespaces[workload]).Get(ctx, "web", metav1.GetOptions{}); err != nil {
+			t.Fatalf("disconnect deleted source %s/web: %v", workload, err)
 		}
 	}
-	env.assertNoOrphans(ctx)
+	env.assertNoOrphans(ctx, sessionA, sessionB)
 
-	// Only the explicit shared-manager deletion may remove the manager. The
-	// adapter targets this test's unique namespace, never central/shared RBAC.
-	if err = env.svr.resources.Delete(ctx, env.managerKey); err != nil {
-		t.Fatalf("explicit manager uninstall: %v", err)
-	}
-	env.assertPhase(lifecycle.KindTrafficManager, env.managerKey.ID, lifecycle.PhaseRemoved)
-	_, err = env.clientset.AppsV1().Deployments(env.managerNamespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
-	if !apierrors.IsNotFound(err) {
-		t.Fatalf("manager still exists after explicit uninstall: %v", err)
+	// Only production Uninstall may remove either shared manager. It receives
+	// the same selected-context bytes used by discovery, Connect and Sync.
+	for _, workload := range []string{"work-a", "work-b"} {
+		if err = env.uninstall(ctx, workload); err != nil {
+			t.Fatalf("uninstall %s: %v", workload, err)
+		}
+		_, err = env.clientset.AppsV1().Deployments(env.managerNamespaces[workload]).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("manager %s still exists after explicit uninstall: %v", workload, err)
+		}
 	}
 }
 
-func clusterAcceptanceClient(t *testing.T, ctx context.Context) (kubernetes.Interface, []byte) {
+func rewriteClusterAcceptanceKubeconfig(content []byte, contextName string) ([]byte, *rest.Config, error) {
+	raw, err := clientcmd.Load(content)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse acceptance kubeconfig: %w", err)
+	}
+	if contextName == "" {
+		return nil, nil, errors.New("acceptance context is empty")
+	}
+	if raw.Contexts[contextName] == nil {
+		return nil, nil, fmt.Errorf("acceptance context %q not found", contextName)
+	}
+	// Rewrite and serialize the selection once. All discovery clients, control
+	// sessions, root requests, and sync factories consume only these bytes.
+	raw.CurrentContext = contextName
+	rewritten, err := clientcmd.Write(*raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("serialize selected acceptance context: %w", err)
+	}
+	clientConfig, err := clientcmd.NewClientConfigFromBytes(rewritten)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load selected acceptance bytes: %w", err)
+	}
+	restConfig, err := clientConfig.ClientConfig()
+	if err != nil {
+		return nil, nil, fmt.Errorf("build REST config from selected bytes: %w", err)
+	}
+	return rewritten, restConfig, nil
+}
+
+func clusterAcceptanceClient(t *testing.T) (kubernetes.Interface, []byte, string, string) {
 	t.Helper()
 	path := os.Getenv("KUBEVPN_TEST_KUBECONFIG")
 	if path == "" {
@@ -167,20 +246,14 @@ func clusterAcceptanceClient(t *testing.T, ctx context.Context) (kubernetes.Inte
 	if err != nil {
 		t.Skipf("real-cluster acceptance unavailable: read explicit kubeconfig %s: %v", path, err)
 	}
-	overrides := &clientcmd.ConfigOverrides{}
-	if path == "/data/.kube/config" {
+	contextName := os.Getenv("KUBEVPN_TEST_CONTEXT")
+	if contextName == "" && path == "/data/.kube/config" {
 		// Never use the documented file's unreachable orbstack default.
-		overrides.CurrentContext = documentedClusterContext
+		contextName = documentedClusterContext
 	}
-	if contextName := os.Getenv("KUBEVPN_TEST_CONTEXT"); contextName != "" {
-		overrides.CurrentContext = contextName
-	}
-	clientConfig := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
-		&clientcmd.ClientConfigLoadingRules{ExplicitPath: path}, overrides,
-	)
-	restConfig, err := clientConfig.ClientConfig()
+	kubeconfig, restConfig, err := rewriteClusterAcceptanceKubeconfig(content, contextName)
 	if err != nil {
-		t.Fatalf("load explicit acceptance kubeconfig: %v", err)
+		t.Fatalf("rewrite acceptance kubeconfig %s to context %q: %v", path, contextName, err)
 	}
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
@@ -189,105 +262,74 @@ func clusterAcceptanceClient(t *testing.T, ctx context.Context) (kubernetes.Inte
 	if _, err = clientset.Discovery().ServerVersion(); err != nil {
 		t.Fatalf("acceptance API server %s is unavailable: %v", restConfig.Host, err)
 	}
-	return clientset, content
+	return clientset, kubeconfig, restConfig.Host, contextName
 }
 
 type clusterLifecycleEnv struct {
-	t                *testing.T
-	clientset        kubernetes.Interface
-	kubeconfig       string
-	storePath        string
-	store            *lifecyclestore.FileStore
-	managerNamespace string
-	managerKey       lifecycle.ResourceKey
-	namespaces       map[string]string
-	logFile          *lumberjack.Logger
-	svr              *Server
-	root             *Server
-	rootRPC          *resourceLifecycleRPC
-	rootClient       rpc.DaemonClient
-	userRPC          *resourceLifecycleRPC
-	userClient       rpc.DaemonClient
-	controls         map[string]*handler.ConnectOptions
-	cloneFailures    map[string]int
+	t                 *testing.T
+	clientset         kubernetes.Interface
+	kubeconfig        string
+	expectedHost      string
+	expectedContext   string
+	storePath         string
+	store             *lifecyclestore.FileStore
+	namespaces        map[string]string
+	managerNamespaces map[string]string
+	managerKeys       map[string]lifecycle.ResourceKey
+	ids               map[string]string
+	ownerIDs          map[string]string
+	logFile           *lumberjack.Logger
+	svr               *Server
+	root              *Server
+	rootRPC           *resourceLifecycleRPC
+	rootClient        rpc.DaemonClient
+	userRPC           *resourceLifecycleRPC
+	userClient        rpc.DaemonClient
+	cloneFailures     map[string]int
 }
 
-type clusterLifecycleUser struct {
-	rpc.UnimplementedDaemonServer
-	env *clusterLifecycleEnv
-}
-
-func (u *clusterLifecycleUser) Connect(stream rpc.Daemon_ConnectServer) error {
-	req, err := stream.Recv()
-	if err != nil {
-		return err
-	}
-	if !isConnectionRestore(stream.Context()) {
-		return errors.New("cluster acceptance user transport only accepts recovery")
-	}
-	if err = u.env.restoreControl(req); err != nil {
-		return err
-	}
-	return stream.Send(&rpc.ConnectResponse{ConnectionID: req.ConnectionID})
-}
-
-type clusterLifecycleDataSession struct {
-	*handler.DataSession
-	ctx       context.Context
-	heartbeat time.Time
-}
-
-func (s *clusterLifecycleDataSession) DoConnect(ctx context.Context) error {
-	s.ctx, s.heartbeat = ctx, time.Now()
-	return nil
-}
-func (s *clusterLifecycleDataSession) Context() context.Context        { return s.ctx }
-func (s *clusterLifecycleDataSession) GetLastHeartbeat() time.Time     { return s.heartbeat }
-func (s *clusterLifecycleDataSession) GetLocalTunIP() (string, string) { return "198.18.0.2", "" }
-func (s *clusterLifecycleDataSession) StatusSnapshot(context.Context) (handler.SessionStatus, error) {
-	return handler.SessionStatus{}, nil
-}
-
-func newClusterLifecycleEnv(t *testing.T, clientset kubernetes.Interface, kubeconfig []byte) *clusterLifecycleEnv {
+func newClusterLifecycleEnv(t *testing.T, clientset kubernetes.Interface, kubeconfig []byte, expectedHost, expectedContext string) *clusterLifecycleEnv {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("KUBECONFIG", filepath.Join(home, "ambient-must-not-be-used"))
+	originalProcessAlive := sudoProcessAlive
+	sudoProcessAlive = func() bool { return true }
+	t.Cleanup(func() { sudoProcessAlive = originalProcessAlive })
+
 	prefix := "kubevpn-lc-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	env := &clusterLifecycleEnv{
-		t: t, clientset: clientset, kubeconfig: string(kubeconfig), storePath: filepath.Join(home, "resources.yaml"),
-		managerNamespace: prefix + "-manager", namespaces: map[string]string{"work-a": prefix + "-work-a", "work-b": prefix + "-work-b"},
-		logFile: &lumberjack.Logger{Filename: filepath.Join(home, "user.log")}, controls: map[string]*handler.ConnectOptions{}, cloneFailures: map[string]int{},
+		t: t, clientset: clientset, kubeconfig: string(kubeconfig), expectedHost: expectedHost, expectedContext: expectedContext,
+		storePath: filepath.Join(home, "resources.yaml"), logFile: &lumberjack.Logger{Filename: filepath.Join(home, "user.log")},
+		namespaces:        map[string]string{"work-a": prefix + "-work-a", "work-b": prefix + "-work-b"},
+		managerNamespaces: map[string]string{"work-a": prefix + "-manager-a", "work-b": prefix + "-manager-b"},
+		managerKeys:       map[string]lifecycle.ResourceKey{}, ids: map[string]string{}, ownerIDs: map[string]string{}, cloneFailures: map[string]int{},
 	}
-	env.managerKey = lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: env.managerNamespace + "/" + config.ConfigMapPodTrafficManager}
+	for _, workload := range []string{"work-a", "work-b"} {
+		env.managerKeys[workload] = lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: env.managerNamespaces[workload] + "/" + config.ConfigMapPodTrafficManager}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	// Register cleanup before the first create so a partial setup failure cannot
-	// strand a namespace that this test did create.
 	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cleanupCancel()
-		for _, namespace := range []string{env.namespaces["work-a"], env.namespaces["work-b"], env.managerNamespace} {
-			if err := clientset.CoreV1().Namespaces().Delete(cleanupCtx, namespace, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-				t.Errorf("delete test namespace %s: %v", namespace, err)
+		for _, workload := range []string{"work-b", "work-a"} {
+			for _, namespace := range []string{env.namespaces[workload], env.managerNamespaces[workload]} {
+				if err := clientset.CoreV1().Namespaces().Delete(cleanupCtx, namespace, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+					t.Errorf("delete test namespace %s: %v", namespace, err)
+				}
 			}
 		}
 		_ = env.logFile.Close()
 	})
-	for _, namespace := range []string{env.managerNamespace, env.namespaces["work-a"], env.namespaces["work-b"]} {
-		if _, err := clientset.CoreV1().Namespaces().Create(ctx, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}, metav1.CreateOptions{}); err != nil {
-			t.Fatalf("create test namespace %s: %v", namespace, err)
+	for _, workload := range []string{"work-a", "work-b"} {
+		for _, namespace := range []string{env.namespaces[workload], env.managerNamespaces[workload]} {
+			if _, err := clientset.CoreV1().Namespaces().Create(ctx, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("create test namespace %s: %v", namespace, err)
+			}
 		}
-	}
-	if _, err := clientset.AppsV1().Deployments(env.managerNamespace).Create(ctx, clusterDeployment(env.managerNamespace, config.ConfigMapPodTrafficManager, "manager"), metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := clientset.CoreV1().ConfigMaps(env.managerNamespace).Create(ctx, &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: env.managerNamespace, Name: config.ConfigMapPodTrafficManager}, Data: map[string]string{config.KeyEnvoy: ""}}, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range []string{"work-a", "work-b"} {
-		if _, err := clientset.AppsV1().Deployments(env.namespaces[key]).Create(ctx, clusterDeployment(env.namespaces[key], "web", "source"), metav1.CreateOptions{}); err != nil {
+		if _, err := clientset.AppsV1().Deployments(env.namespaces[workload]).Create(ctx, clusterSourceDeployment(env.namespaces[workload]), metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -298,29 +340,56 @@ func newClusterLifecycleEnv(t *testing.T, clientset kubernetes.Interface, kubeco
 	}
 	env.store = store
 	env.svr = env.newUser(store)
+	env.startUser()
 	return env
 }
 
-func clusterDeployment(namespace, name, role string) *appsv1.Deployment {
-	labels := map[string]string{"app": name, "kubevpn-lifecycle-test": role}
+func clusterSourceDeployment(namespace string) *appsv1.Deployment {
+	labels := map[string]string{"app": "web"}
 	return &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "web", Labels: labels},
 		Spec: appsv1.DeploymentSpec{
-			Replicas: ptr.To[int32](0), Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Replicas: ptr.To[int32](1), Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: v1.PodSpec{Containers: []v1.Container{{Name: "pause", Image: "busybox:1.36", Command: []string{"sh", "-c", "sleep 3600"}}}}},
 		},
 	}
 }
 
 func (e *clusterLifecycleEnv) startRoot() {
-	e.root = &Server{IsSudo: true, LogFile: &lumberjack.Logger{Filename: filepath.Join(e.t.TempDir(), "root.log")}}
-	e.root.newDataSession = func(ds *handler.DataSession) handler.DataPlane { return &clusterLifecycleDataSession{DataSession: ds} }
-	e.rootRPC, e.rootClient = startResourceLifecycleRPC(e.t, &resourceLifecycleRoot{Server: e.root})
+	logFile := &lumberjack.Logger{Filename: filepath.Join(e.t.TempDir(), "root.log")}
+	e.root = &Server{IsSudo: true, LogFile: logFile}
+	e.t.Cleanup(func() { _ = logFile.Close() })
+	e.rootRPC, e.rootClient = startResourceLifecycleRPC(e.t, &clusterRootTransport{Server: e.root, env: e})
 }
 
-func (e *clusterLifecycleEnv) restartRoot() {
-	e.rootRPC.Close()
-	e.startRoot()
+type clusterRootTransport struct {
+	*Server
+	env *clusterLifecycleEnv
+}
+
+func (r *clusterRootTransport) Connect(stream rpc.Daemon_ConnectServer) error {
+	request, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if request.KubeconfigBytes != r.env.kubeconfig {
+		return errors.New("root RPC kubeconfig differs from serialized selected context")
+	}
+	return r.Server.Connect(&clusterCapturedConnectStream{Daemon_ConnectServer: stream, first: request})
+}
+
+type clusterCapturedConnectStream struct {
+	rpc.Daemon_ConnectServer
+	first *rpc.ConnectRequest
+}
+
+func (s *clusterCapturedConnectStream) Recv() (*rpc.ConnectRequest, error) {
+	if s.first != nil {
+		request := s.first
+		s.first = nil
+		return request, nil
+	}
+	return s.Daemon_ConnectServer.Recv()
 }
 
 func (e *clusterLifecycleEnv) newUser(store lifecycle.Store) *Server {
@@ -330,103 +399,115 @@ func (e *clusterLifecycleEnv) newUser(store lifecycle.Store) *Server {
 			return e.rootClient, nil
 		}
 		if e.userClient == nil {
-			return nil, errors.New("user recovery transport is stopped")
+			return nil, errors.New("user RPC is stopped")
 		}
 		return e.userClient, nil
 	}
-	svr.resolveSyncSource = func(ctx context.Context, _ *handler.ConnectOptions, namespace, source string) (string, string, error) {
-		deployment, err := e.clientset.AppsV1().Deployments(e.namespaces[namespace]).Get(ctx, "web", metav1.GetOptions{})
-		if err != nil {
-			return "", "", err
-		}
-		return source, string(deployment.UID), nil
-	}
-	svr.resources = lifecycle.NewManager(store, e.adapters(svr))
-	return svr
-}
-
-func (e *clusterLifecycleEnv) adapters(svr *Server) map[lifecycle.Kind]lifecycle.Adapter {
 	hooks := resourceadapter.SyncHooks{
-		EnsureClone: func(ctx context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
-			payload := resourceLifecycleSyncPayload(record)
-			name := "web-sync-a"
-			if payload.WorkloadNamespace == "work-b" {
-				name = "web-sync-b"
-			}
-			namespace := e.namespaces[payload.WorkloadNamespace]
-			clone := clusterDeployment(namespace, name, "clone")
-			clone.Labels[config.ManageBy] = config.ConfigMapPodTrafficManager
-			clone.Labels["owner-ref"] = name
-			clone.Labels["origin-workload"] = "web"
-			created, err := e.clientset.AppsV1().Deployments(namespace).Create(ctx, clone, metav1.CreateOptions{})
-			if apierrors.IsAlreadyExists(err) {
-				created, err = e.clientset.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-			}
+		EnsureClone: svr.ensureSyncClone, EnsureRoute: svr.ensureSyncRoute,
+		DeleteRoute: svr.deleteSyncRoute, DeleteClone: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
+			payload, err := syncPayload(record)
 			if err != nil {
-				return lifecycle.Observation{}, err
+				return err
 			}
-			return lifecycle.Observation{ObjectRef: lifecycle.ObjectRef{Namespace: namespace, Name: name, UID: string(created.UID), Path: "deployments/" + name}, Health: lifecycle.HealthHealthy}, nil
-		},
-		EnsureRoute: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
-			payload := resourceLifecycleSyncPayload(record)
-			return e.updateManagerConfigMap(ctx, func(cm *v1.ConfigMap) { cm.Annotations[payload.SessionID] = payload.Source })
-		},
-		DeleteRoute: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
-			payload := resourceLifecycleSyncPayload(record)
-			return e.updateManagerConfigMap(ctx, func(cm *v1.ConfigMap) { delete(cm.Annotations, payload.SessionID) })
-		},
-		DeleteClone: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
-			payload := resourceLifecycleSyncPayload(record)
 			if e.cloneFailures[payload.SessionID] > 0 {
 				e.cloneFailures[payload.SessionID]--
 				return errors.New("injected cluster clone delete failure")
 			}
-			err := e.clientset.AppsV1().Deployments(record.ObjectRef.Namespace).Delete(ctx, record.ObjectRef.Name, metav1.DeleteOptions{})
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return err
+			return svr.deleteSyncClone(ctx, record)
 		},
-		StopWorkers: svr.stopSyncWorkers,
-		Observe: func(ctx context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
-			observation := lifecycle.Observation{ObjectRef: record.ObjectRef, Health: lifecycle.HealthHealthy, Revision: record.Revision}
-			if record.Key.Kind != lifecycle.KindSyncClone || record.ObjectRef.IsZero() {
-				return observation, nil
-			}
-			clone, err := e.clientset.AppsV1().Deployments(record.ObjectRef.Namespace).Get(ctx, record.ObjectRef.Name, metav1.GetOptions{})
-			if err != nil {
-				return observation, err
-			}
-			observation.ObjectRef.UID = string(clone.UID)
-			return observation, nil
-		},
+		StopWorkers: svr.stopSyncWorkers, Observe: svr.observeSyncResource,
 	}
-	return map[lifecycle.Kind]lifecycle.Adapter{
-		lifecycle.KindConnection: ConnectionAdapter{server: svr, publish: func(_ context.Context, operation *controlSessionOperation) error {
-			if err := e.rootConnect(operation.connect); err != nil {
-				return err
-			}
-			svr.registry.add(operation.connect, false)
-			return nil
-		}},
-		lifecycle.KindDataPlane: resourceadapter.RootDataPlane{Client: rootDataPlaneClient{server: svr}},
-		lifecycle.KindProxyAttachment: resourceadapter.ProxyAttachment{
-			Leave: func(context.Context, *lifecycle.ResourceRecord) error { return nil }, ObserveFunc: storedDisconnectObservation,
-		},
-		lifecycle.KindManagedSOCKS:   resourceadapter.ManagedSOCKS{Stop: func(context.Context, *lifecycle.ResourceRecord) error { return nil }, ObserveFunc: storedDisconnectObservation},
-		lifecycle.KindSyncSession:    resourceadapter.SyncAdapter{Hooks: hooks},
-		lifecycle.KindSyncClone:      resourceadapter.SyncCloneAdapter{Hooks: hooks},
-		lifecycle.KindSyncRoute:      resourceadapter.SyncRouteAdapter{Hooks: hooks},
-		lifecycle.KindTrafficManager: resourceadapter.TrafficManagerAdapter{Clientset: e.clientset},
+	adapters := svr.lifecycleAdapters()
+	adapters[lifecycle.KindSyncClone] = resourceadapter.SyncCloneAdapter{Hooks: hooks}
+	svr.resources = lifecycle.NewManager(store, adapters)
+	return svr
+}
+
+func (e *clusterLifecycleEnv) startUser() {
+	e.userRPC, e.userClient = startResourceLifecycleRPC(e.t, e.svr)
+}
+
+func (e *clusterLifecycleEnv) connect(ctx context.Context, workload string) string {
+	e.t.Helper()
+	stream, err := e.userClient.Connect(ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	request := &rpc.ConnectRequest{Namespace: e.namespaces[workload], ManagerNamespace: e.managerNamespaces[workload], KubeconfigBytes: e.kubeconfig, Image: config.Image}
+	if err = stream.Send(request); err != nil {
+		e.t.Fatal(err)
+	}
+	_ = stream.CloseSend()
+	var id string
+	for {
+		response, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			e.t.Fatalf("production Connect %s: %v", workload, recvErr)
+		}
+		if response.GetConnectionID() != "" {
+			id = response.GetConnectionID()
+		}
+	}
+	if id == "" {
+		e.t.Fatal("production Connect returned empty ConnectionID")
+	}
+	e.ids[workload] = id
+	connection, _ := e.svr.registry.find(id)
+	control, ok := connection.(*handler.ConnectOptions)
+	if !ok {
+		e.t.Fatalf("production connection %s has type %T", id, connection)
+	}
+	e.ownerIDs[workload] = control.GetOwnerID()
+	var retained rpc.ConnectRequest
+	if err = proto.Unmarshal(control.GetRequestRaw(), &retained); err != nil {
+		e.t.Fatal(err)
+	}
+	if retained.KubeconfigBytes != e.kubeconfig {
+		e.t.Fatal("retained control request lost serialized selected context")
+	}
+	return id
+}
+
+func (e *clusterLifecycleEnv) sync(ctx context.Context, workload string) {
+	e.t.Helper()
+	stream, err := e.userClient.Sync(ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	request := &rpc.SyncRequest{Namespace: e.namespaces[workload], Workloads: []string{fullStorySource}, KubeconfigBytes: e.kubeconfig, Image: config.Image, LocalDir: e.t.TempDir(), RemoteDir: "/tmp/kubevpn-lifecycle", TargetContainer: "pause"}
+	if err = stream.Send(request); err != nil {
+		e.t.Fatal(err)
+	}
+	_ = stream.CloseSend()
+	for {
+		_, err = stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			e.t.Fatalf("production Sync %s: %v", workload, err)
+		}
+	}
+	sessionID := lifecycle.StableID(e.ids[workload], fullStorySource)
+	runtime := e.svr.getSyncRuntime(sessionID)
+	if runtime == nil {
+		e.t.Fatalf("sync runtime %s is missing", sessionID)
+	}
+	if err = e.assertFactory(runtime.options.GetFactory(), "sync "+sessionID); err != nil {
+		e.t.Fatal(err)
 	}
 }
 
-func (e *clusterLifecycleEnv) rootConnect(control *handler.ConnectOptions) error {
-	stream, err := e.rootClient.Connect(context.Background())
+func (e *clusterLifecycleEnv) unsync(ctx context.Context) error {
+	stream, err := e.userClient.Unsync(ctx)
 	if err != nil {
 		return err
 	}
-	if err = stream.Send(&rpc.ConnectRequest{ConnectionID: control.ConnectionID, OwnerID: control.OwnerID, Namespace: control.WorkloadNamespace, ManagerNamespace: control.ManagerNamespace, KubeconfigBytes: e.kubeconfig}); err != nil {
+	if err = stream.Send(&rpc.UnsyncRequest{Workloads: []string{fullStorySource}}); err != nil {
 		return err
 	}
 	_ = stream.CloseSend()
@@ -441,106 +522,137 @@ func (e *clusterLifecycleEnv) rootConnect(control *handler.ConnectOptions) error
 	}
 }
 
-func (e *clusterLifecycleEnv) connect(id string) error {
-	namespace := "work-a"
-	if id == fullStoryConnectionB {
-		namespace = "work-b"
-	}
-	control := &handler.ConnectOptions{ConnectionID: id, OwnerID: "owner-" + id, ManagerNamespace: e.managerNamespace, WorkloadNamespace: namespace}
-	rawRequest, err := proto.Marshal(&rpc.ConnectRequest{ConnectionID: id, OwnerID: control.OwnerID, Namespace: namespace, ManagerNamespace: e.managerNamespace, KubeconfigBytes: e.kubeconfig})
-	if err != nil {
-		return err
-	}
-	control.RequestRaw = rawRequest
-	if err = control.InitClient(util.InitFactoryByBytes([]byte(e.kubeconfig), namespace)); err != nil {
-		return err
-	}
-	control.ManagerNamespace = e.managerNamespace
-	if err = control.EnsureConfigMapSynced(context.Background()); err != nil {
-		return err
-	}
-	record, err := e.svr.prepareConnectionResource(control)
-	if err != nil {
-		return err
-	}
-	if _, err = e.svr.resources.Ensure(withControlSessionOperation(context.Background(), &controlSessionOperation{connect: control}), record); err != nil {
-		return err
-	}
-	e.controls[id] = control
-	return e.svr.selectConnection(control)
-}
-
-func (e *clusterLifecycleEnv) sync(id string) error {
-	namespace := "work-a"
-	if id == fullStoryConnectionB {
-		namespace = "work-b"
-	}
-	session := NewSessionLifecycle(nil)
-	return e.svr.syncWorkloads(session, &rpc.SyncRequest{Namespace: namespace, Workloads: []string{fullStorySource}, KubeconfigBytes: e.kubeconfig, LocalDir: "/local", RemoteDir: "/remote"}, id)
-}
-
-func (e *clusterLifecycleEnv) use(id string) error {
-	_, err := e.svr.ConnectionUse(context.Background(), &rpc.ConnectionUseRequest{ConnectionID: id})
+func (e *clusterLifecycleEnv) use(ctx context.Context, id string) error {
+	_, err := e.userClient.ConnectionUse(ctx, &rpc.ConnectionUseRequest{ConnectionID: id})
 	return err
 }
 
-func (e *clusterLifecycleEnv) restoreControl(req *rpc.ConnectRequest) error {
-	control := &handler.ConnectOptions{ConnectionID: req.ConnectionID, OwnerID: req.OwnerID, ManagerNamespace: req.ManagerNamespace, WorkloadNamespace: req.Namespace}
-	if err := e.rootConnect(control); err != nil {
-		return err
-	}
-	if err := control.InitClient(util.InitFactoryByBytes([]byte(req.KubeconfigBytes), req.Namespace)); err != nil {
-		return err
-	}
-	control.ManagerNamespace = req.ManagerNamespace
-	if err := control.EnsureConfigMapSynced(context.Background()); err != nil {
-		return err
-	}
-	raw, err := proto.Marshal(req)
+func (e *clusterLifecycleEnv) disconnect(ctx context.Context, id string) error {
+	stream, err := e.userClient.Disconnect(ctx)
 	if err != nil {
 		return err
 	}
-	control.RequestRaw = raw
-	e.svr.registry.add(control, false)
-	e.controls[req.ConnectionID] = control
-	return nil
+	if err = stream.Send(&rpc.DisconnectRequest{ConnectionID: &id}); err != nil {
+		return err
+	}
+	_ = stream.CloseSend()
+	for {
+		_, err = stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (e *clusterLifecycleEnv) uninstall(ctx context.Context, workload string) error {
+	stream, err := e.userClient.Uninstall(ctx)
+	if err != nil {
+		return err
+	}
+	request := &rpc.UninstallRequest{Namespace: e.managerNamespaces[workload], KubeconfigBytes: e.kubeconfig}
+	if err = stream.Send(request); err != nil {
+		return err
+	}
+	_ = stream.CloseSend()
+	for {
+		_, err = stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (e *clusterLifecycleEnv) restartRoot(ctx context.Context) {
+	stream, err := e.rootClient.Disconnect(ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	all := true
+	if err = stream.Send(&rpc.DisconnectRequest{All: &all}); err != nil {
+		e.t.Fatal(err)
+	}
+	_ = stream.CloseSend()
+	for {
+		_, err = stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			e.t.Fatalf("clean root restart: %v", err)
+		}
+	}
+	e.rootRPC.Close()
+	e.startRoot()
 }
 
 func (e *clusterLifecycleEnv) restartUser(ctx context.Context) {
 	for _, runtime := range e.svr.syncRuntimes {
-		if runtime != nil && runtime.session != nil {
-			runtime.session.Teardown()
+		if runtime != nil {
+			if runtime.options != nil {
+				runtime.options.StopWorkers()
+			}
+			if runtime.session != nil {
+				runtime.session.Teardown()
+			}
 		}
 	}
+	e.userRPC.Close()
+	e.userClient = nil
 	store, err := lifecyclestore.Open(e.storePath)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	e.store = store
 	e.svr = e.newUser(store)
-	e.userRPC, e.userClient = startResourceLifecycleRPC(e.t, &clusterLifecycleUser{env: e})
+	e.startUser()
 	e.svr.RestoreAndReconcile(ctx)
 }
 
-func (e *clusterLifecycleEnv) updateManagerConfigMap(ctx context.Context, update func(*v1.ConfigMap)) error {
-	cm, err := e.clientset.CoreV1().ConfigMaps(e.managerNamespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+func (e *clusterLifecycleEnv) assertFactory(factory cmdutil.Factory, owner string) error {
+	if factory == nil {
+		return fmt.Errorf("%s factory is nil", owner)
+	}
+	config, err := factory.ToRESTConfig()
 	if err != nil {
-		return err
+		return fmt.Errorf("%s REST config: %w", owner, err)
 	}
-	if cm.Annotations == nil {
-		cm.Annotations = map[string]string{}
+	if config.Host != e.expectedHost {
+		return fmt.Errorf("%s REST host %q, want selected context host %q", owner, config.Host, e.expectedHost)
 	}
-	update(cm)
-	_, err = e.clientset.CoreV1().ConfigMaps(e.managerNamespace).Update(ctx, cm, metav1.UpdateOptions{})
-	return err
+	raw, err := clientcmd.Load([]byte(e.kubeconfig))
+	if err != nil {
+		return fmt.Errorf("%s selected kubeconfig: %w", owner, err)
+	}
+	if raw.CurrentContext != e.expectedContext {
+		return fmt.Errorf("%s current context %q, want %q", owner, raw.CurrentContext, e.expectedContext)
+	}
+	return nil
 }
 
-func (e *clusterLifecycleEnv) managerConfigMap(ctx context.Context) *v1.ConfigMap {
-	cm, err := e.clientset.CoreV1().ConfigMaps(e.managerNamespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
-	if err != nil {
+func (e *clusterLifecycleEnv) assertControlFactory(id string) {
+	e.t.Helper()
+	connection, _ := e.svr.registry.find(id)
+	control, ok := connection.(*handler.ConnectOptions)
+	if !ok {
+		e.t.Fatalf("control %s has type %T", id, connection)
+	}
+	if err := e.assertFactory(control.GetFactory(), "control "+id); err != nil {
 		e.t.Fatal(err)
 	}
-	return cm
+	rootConnection, _ := e.root.registry.find(id)
+	dataPlane, ok := rootConnection.(*handler.DataSession)
+	if !ok {
+		e.t.Fatalf("root connection %s has type %T", id, rootConnection)
+	}
+	if err := e.assertFactory(dataPlane.GetFactory(), "root "+id); err != nil {
+		e.t.Fatal(err)
+	}
 }
 
 func (e *clusterLifecycleEnv) record(kind lifecycle.Kind, id string) *lifecycle.ResourceRecord {
@@ -554,47 +666,62 @@ func (e *clusterLifecycleEnv) assertPhase(kind lifecycle.Kind, id string, phase 
 	}
 }
 
-func (e *clusterLifecycleEnv) assertClonePresent(workload, name string) {
+func (e *clusterLifecycleEnv) assertClonePresent(sessionID string) {
 	e.t.Helper()
-	if _, err := e.clientset.AppsV1().Deployments(e.namespaces[workload]).Get(context.Background(), name, metav1.GetOptions{}); err != nil {
-		e.t.Fatalf("clone %s/%s absent: %v", workload, name, err)
+	ref := e.record(lifecycle.KindSyncClone, sessionID).ObjectRef
+	if _, err := e.clientset.AppsV1().Deployments(ref.Namespace).Get(context.Background(), ref.Name, metav1.GetOptions{}); err != nil {
+		e.t.Fatalf("clone %s/%s absent: %v", ref.Namespace, ref.Name, err)
 	}
 }
 
-func (e *clusterLifecycleEnv) assertCloneAbsent(workload, name string) {
+func (e *clusterLifecycleEnv) assertCloneAbsent(sessionID string) {
 	e.t.Helper()
-	if _, err := e.clientset.AppsV1().Deployments(e.namespaces[workload]).Get(context.Background(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		e.t.Fatalf("clone %s/%s still exists: %v", workload, name, err)
+	ref := e.record(lifecycle.KindSyncClone, sessionID).ObjectRef
+	if _, err := e.clientset.AppsV1().Deployments(ref.Namespace).Get(context.Background(), ref.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		e.t.Fatalf("clone %s/%s still exists: %v", ref.Namespace, ref.Name, err)
 	}
 }
 
-func (e *clusterLifecycleEnv) assertManagerPresent(ctx context.Context) {
+func (e *clusterLifecycleEnv) assertManagerPresent(ctx context.Context, workload string) {
 	e.t.Helper()
-	if _, err := e.clientset.AppsV1().Deployments(e.managerNamespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{}); err != nil {
-		e.t.Fatalf("shared manager missing before explicit uninstall: %v", err)
+	if _, err := e.clientset.AppsV1().Deployments(e.managerNamespaces[workload]).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{}); err != nil {
+		e.t.Fatalf("shared manager %s missing before explicit uninstall: %v", workload, err)
 	}
+	e.assertPhase(lifecycle.KindTrafficManager, e.managerKeys[workload].ID, lifecycle.PhaseActive)
 }
 
-func (e *clusterLifecycleEnv) assertNoOrphans(ctx context.Context) {
+func (e *clusterLifecycleEnv) syncRoutePresent(ctx context.Context, workload string) bool {
+	cm, err := e.clientset.CoreV1().ConfigMaps(e.managerNamespaces[workload]).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var virtuals []controlplane.Virtual
+	if err = yaml.Unmarshal([]byte(cm.Data[config.KeyEnvoy]), &virtuals); err != nil {
+		e.t.Fatal(err)
+	}
+	for _, virtual := range virtuals {
+		for _, rule := range virtual.Rules {
+			if rule.OwnerID == e.ownerIDs[workload] && rule.SyncTarget != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *clusterLifecycleEnv) assertNoOrphans(ctx context.Context, sessionIDs ...string) {
 	e.t.Helper()
-	for key, record := range e.store.Snapshot().Resources {
-		if (key.Kind == lifecycle.KindSyncClone || key.Kind == lifecycle.KindSyncRoute) && record.Phase != lifecycle.PhaseRemoved {
-			e.t.Fatalf("orphan lifecycle record %s=%s", key.String(), record.Phase)
+	for _, sessionID := range sessionIDs {
+		for _, kind := range []lifecycle.Kind{lifecycle.KindSyncClone, lifecycle.KindSyncRoute} {
+			if record := e.record(kind, sessionID); record != nil && record.Phase != lifecycle.PhaseRemoved {
+				e.t.Fatalf("orphan lifecycle record %s/%s=%s", kind, sessionID, record.Phase)
+			}
 		}
+		e.assertCloneAbsent(sessionID)
 	}
-	for _, namespace := range e.namespaces {
-		clones, err := e.clientset.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{LabelSelector: "kubevpn-lifecycle-test=clone"})
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		if len(clones.Items) != 0 {
-			e.t.Fatalf("orphan clones in %s: %v", namespace, clones.Items)
-		}
-	}
-	annotations := e.managerConfigMap(ctx).Annotations
-	for key := range annotations {
-		if _, exists := e.store.Snapshot().Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: key}]; exists {
-			e.t.Fatalf("orphan route annotation %s", key)
+	for _, workload := range []string{"work-a", "work-b"} {
+		if e.syncRoutePresent(ctx, workload) {
+			e.t.Fatalf("orphan production SyncRoute for %s", workload)
 		}
 	}
 }

@@ -213,17 +213,17 @@ User Daemon: Connect RPC
   │                                      │     │     ├── AddRouteDynamic
   │                                      │     │     └── setupDNS
   │                                      │     └── StartIPWatcher
-  │                                      └── Store in svr.connections
+  │                                      └── Store through svr.registry.add
   ▼
 User Daemon: Return success to CLI
 ```
 
 > **Root-daemon Connect is idempotent per ConnectionID.** The user-side dedup in
-> `redirectConnectToSudoDaemon` only checks the user daemon's in-memory `svr.connections`, which
+> `redirectConnectToSudoDaemon` only checks the user daemon's in-memory `svr.registry.find`, which
 > is empty after a user-daemon restart. So when Store v2 recovery replays `Connect` while the root
 > daemon is still running, `RestoreAndReconcile` Store replay must also short-circuit on a known `ConnectionID` — else
 > it would build a second DataSession (a duplicate TUN / port-forward / route / DNS setup) and
-> leak. Guard: `Connect` (IsSudo) → `svr.findConnection(req.ConnectionID)` before creating `ds`.
+> leak. Guard: `Connect` (IsSudo) → `svr.registry.find(req.ConnectionID)` before creating `ds`.
 >
 > This guard retains only live sessions (including unhealthy sessions still recovering).
 > A canceled session context is terminal: under `connectMu`, remove that exact instance
@@ -259,7 +259,7 @@ CLI: kubevpn proxy deploy/web --headers version=v1
   ▼
 User Daemon: Proxy RPC
   ├── Connect (same flow as above)
-  ├── findConnection(connectionID)  ← finds the User Daemon's ConnectOptions
+  ├── svr.registry.find(connectionID)  ← finds the exact User Daemon ConnectOptions
   └── CreateRemoteInboundPod()
         ├── inject.NewInjector(InjectOptions{OwnerID: c.OwnerID})
         │     └── addEnvoyConfig(..., ownerID)

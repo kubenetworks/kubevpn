@@ -11,9 +11,9 @@ Both user daemon and root daemon register the same `Server` struct with all RPC 
 | `Connect` | user daemon | **both** | ✅ line 18,38 | user→sudo (via `redirectConnectToSudoDaemon`) | User: control plane (traffic mgr, proxy inject; also starts the managed SOCKS5 proxy when `ConnectRequest.EnableSocks`, mode per `SocksEgress`/`SocksListen`). Sudo: data plane (TUN, DHCP, DNS) |
 | `Disconnect` | user daemon | **both** | ✅ | user→root through RootDataPlane adapter | User Manager deletes proxy/sync children before their required data plane; partial failure returns CleanupFailed=92 and retains retry state |
 | `Proxy` | user daemon | **user only** | ❌ | user→user self-call (`Connect`), then publish node-agent attachment | Calls `GetClient(false)` to run Connect flow on itself |
-| `Leave` | user daemon | **user only** | ❌ | — | Operates on `currentConnectionID` (user daemon state) |
+| `Leave` | user daemon | **user only** | ❌ | — | Operates on the selected ConnectionID in the user registry |
 | `Sync` | user daemon | **user only** | ❌ | user→user self-call (`Connect`) | Connects first, creates the Syncthing clone, then publishes clone routes |
-| `Unsync` | user daemon | **user only** | ❌ | — | Removes routes before deleting sync clones on `currentConnectionID` |
+| `Unsync` | user daemon | **user only** | ❌ | — | Removes routes before deleting sync clones on the selected ConnectionID |
 | `Reset` | user daemon | **user only** | ❌ | — | Removes node-agent proxy state without changing workload specs |
 | `Uninstall` | user daemon | **user only** | ❌ | — | Deletes traffic manager deployment |
 | `Status` | user daemon | **both** | ✅ line 27 | user queries sudo for TUN IPs + status verdict | User: enriches with TUN IPs from sudo and reuses sudo's computed `Status` string (data-plane verdict). Sudo: computes `Status` from local TUN + heartbeat |
@@ -97,7 +97,7 @@ These methods run in whichever daemon receives the RPC. If called on the wrong d
 
 | Method | Expected daemon | Risk if called on wrong daemon |
 |---|---|---|
-| `Leave` | user | Sudo has no `currentConnectionID` → "no connection found" |
+| `Leave` | user | Root has no control-session selection → "no connection found" |
 | `Unsync` | user | Same — no sync state in sudo |
 | `Reset` | user | Would work (creates own K8s client) but shouldn't be called on sudo |
 | `Uninstall` | user | Would work but shouldn't be called on sudo |

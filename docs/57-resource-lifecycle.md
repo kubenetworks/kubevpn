@@ -73,9 +73,10 @@ plane cleanup may finish. A Connection reaches Removed only after every owned ch
 Absent ──> Creating ──> Active ──> Deleting ──> Removed
              │             │          │
              │             │          └─failure─> CleanupPending ──retry──> Deleting
-             │             │                           ▲
-             │             └─health observation────────┤ (phase remains Active for live/unhealthy resources)
+             │             └─partial side effect───────┘
              └─partial side effect──────────────────────┘
+
+Active/Healthy ──health observation──> Active/Unhealthy   (phase remains Active)
 
 Creating/Delete failure with no actual ObjectRef may return to Absent.
 ```
@@ -187,6 +188,9 @@ Logs and route search are observation commands, not recovery triggers.
 # Real Manager + FileStore + user/root gRPC + fake ConfigMap + SyncAdapter + LogReader
 go test ./pkg/daemon/action -run '^TestResourceLifecycleFullStory$' -count=1 -v
 
+# Production Server.Connect/Server.Proxy admission, reuse, injection and failure
+go test ./pkg/daemon/action -run '^TestResourceLifecycleProductionConnectAndProxy$' -count=1 -v
+
 # Integration compilation, including the real-cluster test
 make ut-compile
 
@@ -197,12 +201,20 @@ KUBEVPN_TEST_CONTEXT=kubernetes-admin-cf2096c3e67fb41a0b0cfc3de9a72f027 \
   -run '^TestResourceLifecycleClusterAcceptance$' -count=1 -v
 ```
 
-The no-cluster story covers two connections, proxy state, two SyncSessions, read-only status,
-selective unsync, user restart, Active/Unhealthy recovery, injected clone failure, CleanupPending,
-retry, stable selection, quit, and readable user/root logs. The cluster test uses unique test-owned
-namespaces and covers two connections/SyncSessions, partial unsync, root crash plus user restart,
-clone failure/retry, orphan checks, and shared-manager survival until explicit uninstall. It never
-uses the ambient default context and never deletes pre-existing user resources.
+The no-cluster graph story uses an established-session publication seam and covers two connections,
+proxy state, two SyncSessions, read-only status, selective unsync, user restart, Active/Unhealthy
+recovery, injected clone failure, CleanupPending, retry, stable selection, quit, and readable logs.
+The separate production admission test drives real `Server.Connect` and `Server.Proxy` for two
+connections, manager injection, exact root-session reuse, status, and an injected manager failure;
+no claim about production admission rests on the graph-story publication seam.
+
+The cluster test uses production Connect/Sync/Disconnect/Uninstall and the real root data plane, so it
+requires elevated TUN/route/DNS privileges. It selects and serializes one explicit CurrentContext and
+uses those exact bytes for discovery, retained control requests, observed root RPC requests, sync
+factories, and uninstall. Four unique test-owned workload/manager namespaces yield two real
+ConnectionIDs and two SyncSessions. It covers partial unsync, clean root restart plus user restart,
+clone failure/retry, orphan checks, and both managers surviving disconnect until production Uninstall.
+It never uses the ambient default context and never deletes pre-existing user resources.
 
 A skipped real-cluster test is not acceptance evidence. The main specification remains open for
 real-cluster acceptance until that command actually runs against a usable cluster. The known

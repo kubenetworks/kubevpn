@@ -47,16 +47,18 @@ const (
 	fullStorySource      = "deployments/web"
 )
 
-// TestResourceLifecycleFullStory is the final no-cluster acceptance story. It
-// crosses real user/root gRPC transports and uses the production Manager,
-// FileStore, connection/sync adapters, and recovery code. Only privileged TUN
-// setup and the proxy/sync domain side effects are replaced by deterministic
-// seams backed by a fake Kubernetes clientset.
+// TestResourceLifecycleFullStory is the final no-cluster graph recovery story.
+// It crosses real user/root gRPC transports and uses the production Manager,
+// FileStore, connection/sync adapters, and recovery code. Established-session
+// publication, privileged TUN setup, and proxy/sync domain side effects use
+// deterministic fake-cluster seams. TestResourceLifecycleProductionConnectAndProxy
+// separately covers the production Server.Connect/Server.Proxy admission paths.
 func TestResourceLifecycleFullStory(t *testing.T) {
 	env := newResourceLifecycleStoryEnv(t)
 	ctx := context.Background()
 
-	// Connect two independent clusters through the user and root RPC transports.
+	// Publish two independent connection graphs through the established-session
+	// publication seam and real user/root RPC transports.
 	for _, id := range []string{fullStoryConnectionA, fullStoryConnectionB} {
 		if err := env.connect(ctx, id); err != nil {
 			t.Fatalf("connect %s: %v", id, err)
