@@ -36,7 +36,7 @@
 - 不修改 `ConnectRequest.KubeconfigBytes` 或 user/root daemon 的 kubeconfig 传输方式。
 - 不改变 alias YAML 的 `Name`、`Description`、`Needs`、`Flags` 结构，不新增并列的
   `KubeconfigJSON` 字段。
-- 不在本变更中处理 `--remote` 被默认本地配置路径遮蔽的问题；该问题需要独立修复。
+- `--remote` 被默认本地配置路径遮蔽的问题由主设计统一修复，本 alias-only 文档不作为独立实施入口。
 - 不在本变更中改造 connection、sync、disconnect 或日志资源的生命周期。
 - 不改变 user daemon `quit` 清理临时 kubeconfig、root daemon 保留用户文件的所有权边界。
 

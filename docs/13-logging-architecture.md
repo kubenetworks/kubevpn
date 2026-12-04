@@ -163,6 +163,19 @@ terminal errors are retained and joined. On cancellation or output failure, clea
 drains each unbuffered `Lines` channel until closure, and waits for tail termination, so a blocked
 producer cannot deadlock shutdown.
 
+### Lifecycle diagnostics and read-only log access
+
+`SessionLifecycle.Teardown` detaches the per-RPC logger after cancellation; joined resource cleanup
+is owned separately by handler/network runtime and the lifecycle Manager. Connection logs keep
+`connID`; lifecycle failures retain structured resource/operation context and Store `LastError`
+without serializing kubeconfig or other sensitive DomainPayloads. A failed disconnect is logged as
+partial and classified `CleanupFailed=92`, never followed by blanket cleanup success.
+
+The shared LogReader reads existing user/root files after partial cleanup and after daemon shutdown.
+It does not open the lifecycle Store, start a daemon, replay connections, or repair resources. Log
+rotation remains External to the lifecycle graph. See
+[57-resource-lifecycle.md](57-resource-lifecycle.md).
+
 ### Default anomaly summaries
 
 Normal traffic remains quiet at Info. Data-path owners run an independent one-second sampler;

@@ -150,6 +150,16 @@ the expected Revision and return `ErrResourceConflict` rather than overwriting n
 re-reads every record immediately before dispatch, and ObserveOnly observation failures retain the
 Active graph while persisting Unhealthy/LastError.
 
+## Persistent lifecycle boundary
+
+Session cancellation is not the resource database. The user daemon persists the Connection graph,
+all per-source SyncSessions, CurrentConnectionID, ObjectRefs, and CleanupPending errors in Store v2;
+root never opens that Store. Restart replays Connection RequestRaw, restores exact selection and sync
+deletion ownership, observes recovered sync graphs as Active/Unhealthy without starting Syncthing,
+and retries pending cleanup without a second control Cleanup call. Legacy DB files are migration
+input only and are not rewritten during ordinary teardown. See
+[57-resource-lifecycle.md](57-resource-lifecycle.md).
+
 ## Cleanup Two-Path Design
 
 Cleanup dispatches by type identity — no flag or nil-check needed:

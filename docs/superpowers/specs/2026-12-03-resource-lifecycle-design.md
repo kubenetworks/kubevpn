@@ -1,7 +1,7 @@
 # KubeVPN 统一资源生命周期管理设计
 
 - **日期：** 2026-12-03
-- **状态：** 已审阅，分阶段实施计划已就绪，待实施
+- **状态：** 已实施；无集群端到端验收通过，真实集群验收待执行
 - **范围：** 本地 user/root daemon 与集群资源的统一生命周期协调；保留现有主 CLI 命令面
 - **实施方式：** 一个总体设计、五个可独立交付和验证的实施阶段
 
@@ -777,6 +777,11 @@ docs/57-resource-lifecycle.md
 `2026-12-03-alias-only-inline-kubeconfig-design.md` 保留历史记录，但标记为已并入本设计，不单独实施。
 
 ## 21. 最终验收标准
+
+最终架构契约见 [57-resource-lifecycle.md](../../57-resource-lifecycle.md)。无集群完整故事为
+`TestResourceLifecycleFullStory`；真实集群入口为 integration 标签下的
+`TestResourceLifecycleClusterAcceptance`。真实集群用例未实际运行时不得将本设计标为全部验收通过；
+测试 skip 不构成验收证据。
 
 - 所有目标资源都有身份、Owner、Requires、作用域和恢复策略。
 - Connection 支持多个 SyncSession，无静默覆盖。

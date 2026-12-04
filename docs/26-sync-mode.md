@@ -135,9 +135,9 @@ After connection replay, daemon recovery loads and validates the complete Schema
 
 Active clone and route records are observed without `Ensure`; no Syncthing worker is started, so recovered sessions remain `Active/Unhealthy` rather than being deleted or falsely reported healthy. One recovery deadline covers the entire clone observation: discovery, object retrieval, and a single Pod List all honor the same context through a context-aware workload getter. Startup never enters the creation-time 60-minute WaitPodReady loop while the persistence lock is held. Other workload callers retain the original getter wrapper, and ordinary sync creation/adoption retains its readiness wait. Observation failure preserves the Active graph and its deletion reference. Legacy clones without ownership labels are adopted only through their exact persisted `ObjectRef`; startup never infers ownership from a clone name or source label.
 
-A non-Active session graph is retried from its session root, preserving route→clone→worker cleanup order. Successful recovery removes only that session's runtime metadata; failures retain `CleanupPending` and its `SyncOptions`. Route Ensure retains a stable nonzero `ObjectRef` even when publication fails after its side effect, preventing a restart from losing route deletion ownership. A store/migration/runtime reconstruction failure skips sync recovery, config offload, and root orphan reconciliation. Syncthing worker recovery remains intentionally deferred.
+A non-Active session graph is retried from its session root, preserving route→clone→worker cleanup order. Successful recovery removes only that session's runtime metadata; failures retain `CleanupPending` and its `SyncOptions`. Route Ensure retains a stable nonzero `ObjectRef` even when publication fails after its side effect, preventing a restart from losing route deletion ownership. A store/migration/runtime reconstruction failure skips sync recovery, legacy-source writes, and root orphan reconciliation. Syncthing worker recovery remains intentionally deferred.
 
-Disconnect temporarily uses an all-session `SyncOptions.Cleanup` bridge until Phase C replaces it with connection-graph deletion. The bridge aggregates per-session errors and removes only successfully cleaned sessions. Each independent Runtime stops only its own workers after clone deletion; it does not clear another session's target mappings or rollback functions.
+Disconnect deletes the Connection graph through `lifecycle.Manager`; it does not iterate sessions through a separate all-in-one `SyncOptions.Cleanup` bridge. Graph adapters remove routes and clones, stop only their own workers, and retain failed retry state. `ConnectionAdapter.Delete` invokes control Cleanup once only after all owned children converge; independent cleanup errors are joined without erasing successful sibling progress.
 
 ## 8. Related Files
 
@@ -156,3 +156,4 @@ Disconnect temporarily uses an all-session `SyncOptions.Cleanup` bridge until Ph
 | `pkg/daemon/resourceadapter/sync.go` | Independent SyncSession, SyncClone, and SyncRoute lifecycle adapters |
 | `docs/23-syncthing-file-sync.md` | Syncthing library integration |
 | `docs/55-node-hosted-agent.md` | Node-boundary attachment architecture |
+| `docs/57-resource-lifecycle.md` | Store v2, graph ownership, recovery, cleanup and acceptance |

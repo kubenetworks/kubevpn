@@ -1,0 +1,209 @@
+# Unified Resource Lifecycle
+
+## 1. Purpose and boundaries
+
+KubeVPN keeps its existing command surface and dual-daemon privilege split, but coordinates
+persistent resources through one user-daemon lifecycle graph. The graph records intent,
+ownership, dependencies, observed references, failures, and recovery policy. It does not replace
+Kubernetes as the source of truth for cluster objects, the root registry as the owner of live data
+planes, or the user registry as the owner of live control sessions.
+
+The authoritative implementation is split by dependency direction:
+
+- `pkg/lifecycle`: stable identities, graph validation/order, state transitions, admission,
+  `Manager`, `Store`, and `Adapter` contracts. It has no Kubernetes or daemon-action dependency.
+- `pkg/daemon/lifecyclestore`: schema-v2 snapshots, validated legacy migration, read-only snapshots,
+  and the private atomic `FileStore`.
+- `pkg/daemon/resourceadapter`: root RPC, sync, proxy/SOCKS, traffic-manager, and temp-file adapters.
+- `pkg/daemon/action`: connection admission/publication, runtime registries, RPC orchestration,
+  recovery, selection, quit, and uninstall.
+
+Only the user daemon opens or writes the global Store. The root daemon owns real TUN/DNS/route
+resources and never reads or writes that file. Ordinary connection cleanup never uninstalls the
+shared traffic manager.
+
+## 2. Resource catalog and scope
+
+| Kind | Stable ID | Scope | Owner | Recovery |
+|---|---|---|---|---|
+| `Connection` | manager-namespace UID suffix (ConnectionID) | Daemon | none | `Recreate` from versioned `ConnectionPayload.RequestRaw` |
+| `DataPlaneRef` | ConnectionID | Daemon | Connection | `Recreate`; actual runtime is root-owned |
+| `ProxyAttachment` | connection-scoped attachment identity | Cluster | Connection | `ObserveOnly`; Kubernetes/OwnerID retain actual state |
+| `ManagedSOCKS` | ConnectionID | Daemon | Connection | `Recreate`; listener conflict does not destroy a healthy VPN |
+| `Route` | ConnectionID + normalized route identity | Daemon | Connection | follows data-plane recovery |
+| `SyncSession` | `StableID(ConnectionID, canonical source)` | Daemon | Connection | `ObserveOnly`; deletion ownership survives restart |
+| `SyncClone` | SyncSession ID; ObjectRef retains UID + namespace/name | Cluster | SyncSession | `ObserveOnly`; no automatic worker recreation |
+| `SyncRoute` | SyncSession ID | Cluster | SyncSession | `ObserveOnly`; route references remain retryable |
+| `TrafficManager` | manager namespace + fixed manager name | Cluster | **none** | shared `Recreate` dependency; explicit uninstall only |
+| `TempKubeconfig` | normalized path/content identity | Daemon | user/connection references | age/reference-based reaping |
+| `ProcessSession` | per-invocation UUID | Process | foreground runner | `Ephemeral`; not written to the daemon Store |
+
+Logs and alias YAML are External: their owners remain lumberjack and the user respectively. Docker
+containers without `--rm` are likewise not adopted by daemon startup. Sync cardinality is
+Connection 1:N SyncSession, and each SyncSession owns exactly one source, one current clone, and one
+route/worker set. A same-name source with a different UID is a conflict, not the same session.
+
+## 3. Owner versus Requires
+
+`Owner` means cascade lifetime. `Requires` means ordering and retry dependency. A shared requirement
+is never deleted merely because its dependent is deleted.
+
+```text
+TrafficManager (shared, no Connection owner)
+        ▲
+        │ Requires
+    Connection
+    ├── DataPlaneRef
+    ├── ManagedSOCKS (0..1)
+    ├── ProxyAttachment[] ──Requires──> DataPlaneRef + TrafficManager
+    └── SyncSession[]
+        ├── SyncClone
+        └── SyncRoute ──Requires──────> DataPlaneRef + TrafficManager + SyncClone
+```
+
+Creation follows requirements: manager and data plane, clone, route, then active session. Deletion
+processes dependents before their owners/requirements. In particular, routes and proxy attachments
+are removed while the data plane is available. If route deletion fails, its required data plane stays
+available for retry. If the route is already Removed and only clone deletion fails, independent data
+plane cleanup may finish. A Connection reaches Removed only after every owned child has converged.
+
+## 4. State machine and health
+
+```text
+Absent ──> Creating ──> Active ──> Deleting ──> Removed
+             │             │          │
+             │             │          └─failure─> CleanupPending ──retry──> Deleting
+             │             │                           ▲
+             │             └─health observation────────┤ (phase remains Active for live/unhealthy resources)
+             └─partial side effect──────────────────────┘
+
+Creating/Delete failure with no actual ObjectRef may return to Absent.
+```
+
+Phases are `Creating`, `Active`, `Deleting`, `CleanupPending`, and `Removed`. Health is orthogonal:
+`Unknown`, `Healthy`, or `Unhealthy`. A recovered sync clone with no Syncthing worker is therefore
+`Active/Unhealthy`, not removed and not falsely healthy. Failed deletion retains the actual ObjectRef,
+`LastError`, runtime retry handle where needed, and a CleanupPending graph root. Repeating
+`disconnect` or `unsync` is the explicit cleanup retry; domain NotFound is successful idempotent
+completion.
+
+Store result writebacks compare Revision. A stale adapter result cannot overwrite newer state.
+Connection deletion closes new child admission, joins admitted readers, and rejects later child
+Ensure/Observe operations rather than allowing a clone to appear during teardown.
+
+## 5. Adapter contract
+
+```go
+type Adapter interface {
+    Ensure(context.Context, *ResourceRecord) (Observation, error)
+    Delete(context.Context, *ResourceRecord) error
+    Observe(context.Context, *ResourceRecord) (Observation, error)
+}
+```
+
+Ensure and Delete are keyed/idempotent operations. A retry adopts a matching existing object or
+continues waiting; it never creates a duplicate clone/TUN/listener. Ownership mismatch is a conflict.
+Delete treats NotFound as success. Observe is read-only: it cannot create, repair, delete, or persist a
+fresh observation by itself.
+
+`SyncAdapter`, `SyncCloneAdapter`, and `SyncRouteAdapter` deliberately separate worker, clone, and
+route side effects. `RootDataPlane` uses the real root Disconnect RPC. `TrafficManagerAdapter` is the
+explicit shared-manager deletion boundary. Proxy and SOCKS creation stay in their existing admission
+flows; their adapters own deletion/observation. Manager Store transactions never contain RPC,
+Kubernetes, Docker, SSH, or adapter calls.
+
+## 6. Store v2, atomicity, and migration
+
+The on-disk snapshot contains `SchemaVersion=2`, `CurrentConnectionID`, sorted `ResourceRecord`
+values, and `StoreRevision`. Versioned DomainRefs include `ConnectionPayload`, `SyncPayload`, and
+`SocksPayload`; arbitrary unversioned maps are not the persistence contract.
+
+`FileStore.Update` clones and validates the complete graph under one lock, increments StoreRevision,
+writes a 0600 same-directory temporary file, syncs and closes it, then atomically renames it. Invalid
+Owner/Requires edges, duplicate IDs, cycles, and revision conflicts fail before publication. Readers
+receive cloned snapshots. `CurrentConnectionID` is updated with runtime selection under the Server
+selection gate and survives user restart; deterministic replacement selection ignores Removed graphs.
+
+Legacy JSON is migration input only. Migration preserves RequestRaw, OwnerID, SOCKS, routes, every
+identified SyncSession, and historical per-source sync mappings. Ambiguous IDs, missing RequestRaw,
+null records, empty documents, and future schema versions fail closed. The legacy source is not
+rewritten as a side effect of normal connect/disconnect/quit. A failed or partial restore cannot
+authorize orphan deletion.
+
+## 7. Restart, recovery, and local reaping
+
+Startup validates/opens Store v2 first, replays non-Removed Connections through the normal user/root
+connect path with their persisted OwnerID and RequestRaw, restores CurrentConnectionID, and rebuilds
+sync runtime deletion ownership from DomainRefs and ObjectRefs. It does not start Syncthing. Active
+sync graphs are observed and retained as Active/Unhealthy; pending graphs are retried from the session
+root. Root orphan reconciliation runs only after complete authoritative recovery. Live but unhealthy
+root sessions are not replaced merely because they are unhealthy; terminal canceled sessions are
+joined and recreated.
+
+The temp-file reaper runs only after successful state loading. Startup removes only stale,
+unreferenced regular files; user quit forces removal of unreferenced files. Store references and live
+alias ProcessSession file references protect files throughout dependency execution. Symlinks,
+directories, and other non-regular entries are not followed or recursively removed. Root quit neither
+opens the user Store nor deletes user-owned temp files.
+
+## 8. CLI and RPC mapping
+
+| Existing command | Lifecycle operation |
+|---|---|
+| `connect` | Ensure shared manager, Connection/DataPlane, optional SOCKS and routes |
+| `disconnect ID` / `--all` | Delete selected/all graphs; retain and retry CleanupPending; join independent errors |
+| `proxy` / `leave` | Admission creates attachments; leave removes owner-scoped proxy state |
+| `reset` | Deliberate all-owner manager state reset; does not fabricate other users' local records |
+| `sync` | Ensure an independent SyncSession graph per canonical source |
+| `unsync` | Delete only selected source/clone sessions |
+| `status` / `connection list` | Snapshot plus live observation; no Store writes or recovery side effects |
+| `connection use` | Persist and publish exact-instance current selection |
+| `route add/delete` | Current Connection route admission; `route search` remains local/read-only |
+| `logs` | Shared LogReader; direct local read by default, no daemon autostart |
+| `quit` | Close admission, clean every graph, reap unreferenced files, stop daemons, preserve failures |
+| `uninstall` | Attempt target graph cleanup and independently delete the shared manager |
+| `run` / `ssh` / `proxy-out` / `mcp` | Process-scoped runner; no mandatory daemon Store records |
+
+There is no generic `resource list/get/delete` command. Status can expose `LifecyclePhase`, `Health`,
+`LastError`, and resource references without changing the existing command names. Read-only local
+commands do not start daemons or trigger replay. `connection use` is a write operation and may start
+the user daemon.
+
+## 9. Errors, exit codes, and logs
+
+- Duplicate source: `AlreadyExists=53`.
+- Identity/revision conflict: `ResourceConflict=54`.
+- Partial disconnect/quit/uninstall cleanup: `CleanupFailed=92`; original causes remain joined.
+- Ctrl-C remains `130`.
+- A completed data-plane disconnect does not hide a failed cluster cleanup or produce blanket success.
+
+Lifecycle logs retain connection/resource context and OperationID where available. LastError and log
+messages must not contain kubeconfig documents, tokens, private keys, or complete sensitive payloads.
+Logs and route search are observation commands, not recovery triggers.
+
+## 10. Acceptance entry points
+
+```bash
+# Real Manager + FileStore + user/root gRPC + fake ConfigMap + SyncAdapter + LogReader
+go test ./pkg/daemon/action -run '^TestResourceLifecycleFullStory$' -count=1 -v
+
+# Integration compilation, including the real-cluster test
+make ut-compile
+
+# Real API server; explicit kubeconfig is mandatory when /data/.kube/config is absent
+KUBEVPN_TEST_KUBECONFIG=/data/.kube/config \
+KUBEVPN_TEST_CONTEXT=kubernetes-admin-cf2096c3e67fb41a0b0cfc3de9a72f027 \
+  go test -tags=integration ./pkg/daemon/action \
+  -run '^TestResourceLifecycleClusterAcceptance$' -count=1 -v
+```
+
+The no-cluster story covers two connections, proxy state, two SyncSessions, read-only status,
+selective unsync, user restart, Active/Unhealthy recovery, injected clone failure, CleanupPending,
+retry, stable selection, quit, and readable user/root logs. The cluster test uses unique test-owned
+namespaces and covers two connections/SyncSessions, partial unsync, root crash plus user restart,
+clone failure/retry, orphan checks, and shared-manager survival until explicit uninstall. It never
+uses the ambient default context and never deletes pre-existing user resources.
+
+A skipped real-cluster test is not acceptance evidence. The main specification remains open for
+real-cluster acceptance until that command actually runs against a usable cluster. The known
+`TestPing` raw-socket limitation is reported separately when encountered, never counted as a pass.

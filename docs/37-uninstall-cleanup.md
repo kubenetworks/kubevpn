@@ -7,9 +7,10 @@ This document covers two related teardown paths:
 - **`kubevpn uninstall`** — a deliberate, cluster-wide removal of *all* server-side KubeVPN
   resources from a namespace (the traffic manager Deployment, Service, ConfigMap, Secret, RBAC,
   Jobs, helper pod) plus the local Docker network.
-- **Process-exit cleanup** (`ConnectOptions.Cleanup`) — the automatic, best-effort teardown a
-  daemon runs when a connection ends or the daemon catches a termination signal. It is
-  *connection-scoped* (releases leases, leaves proxies, runs rollbacks), not cluster-wide.
+- **Process-exit cleanup** (`ConnectOptions.Cleanup`) — the retryable, connection-scoped teardown
+  coordinated by the lifecycle Manager when a connection ends or the daemon catches a termination
+  signal. Partial failure is returned, retained as `CleanupPending`, and never presented as complete
+  success; it is not cluster-wide.
 
 The two are complementary: cleanup unwinds one connection; uninstall removes the shared
 infrastructure that survives across connections. Workload-level restore (leave/reset) is a third,
@@ -120,8 +121,9 @@ expires and the reaper reclaims it — see [03-dhcp-ip-allocation.md](03-dhcp-ip
 
 Both cleanup paths run `executeRollbackFuncs(getRollbackFuncs())`. Components register undo
 closures during setup via `ConnectOptions.AddRollbackFunc` (and `SyncOptions.AddRollbackFunc` for
-sync). Each is invoked best-effort; errors are logged as warnings, never fatal. This is the
-generic "undo what I did" hook (e.g. restoring a Service targetPort, removing an injected route).
+sync). Every non-nil function runs; errors are logged, joined, and returned so the containing graph
+stays retryable. This is the generic "undo what I did" hook (for example removing an injected route),
+not a blanket success path.
 
 ## 5. Related Files
 
@@ -140,3 +142,4 @@ generic "undo what I did" hook (e.g. restoring a Service targetPort, removing an
 - [02-dual-daemon.md](02-dual-daemon.md) — control-plane vs data-plane split
 - [03-dhcp-ip-allocation.md](03-dhcp-ip-allocation.md) — why TUN IP is reclaimed by lease expiry
 - [12-session-lifecycle.md](12-session-lifecycle.md) — `SessionLifecycle` cleanup ordering
+- [57-resource-lifecycle.md](57-resource-lifecycle.md) — graph ownership, CleanupPending, Store v2 and acceptance

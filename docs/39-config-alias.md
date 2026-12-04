@@ -139,6 +139,14 @@ IDs assigned by Connect. Invalid inline input returns the sanitized alias parser
 falls back to `KUBECONFIG`, the default kubeconfig path, or another ambient configuration. Inline
 contents and credentials are not included in status output or validation errors.
 
+### Temporary-file ownership
+
+Alias execution registers every intended materialized path with its ProcessSession before creating
+files, including all `Needs` dependencies. The reference remains live until execution and cleanup
+finish. Startup and user quit remove only unreferenced regular files under the temp directory; root
+quit does not remove user files. The in-memory `status --alias` path creates no such reference or
+file. See [57-resource-lifecycle.md](57-resource-lifecycle.md) for Store and reaper boundaries.
+
 ## 6. Related Files
 
 | File | Purpose |

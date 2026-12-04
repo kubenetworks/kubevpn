@@ -65,8 +65,8 @@ Root Daemon:
 | Location | Type | Purpose |
 |---|---|---|
 | `handler.ConnectOptions.ConnectionID` | `string` | Exported field, set once at connect time |
-| `action.Server.connections` | `[]*ConnectOptions` | All active connections (ordered slice) |
-| `action.Server.currentConnectionID` | `string` | The "active" connection for implicit commands |
+| `action.Server.registry` | mutex-guarded ordered `[]handler.Connection` + current ID | Live control sessions in the user daemon and DataSessions in root |
+| `lifecycle.State.CurrentConnectionID` | Store v2 string | Persisted selection restored after user restart |
 
 ### Client-side (CLI process)
 
@@ -97,21 +97,21 @@ This ensures both daemons use the same connectionID for `findConnection`, status
 | **Disconnect** | Three modes: by connectionID (exact match), by kubeconfig, or all. The **by-kubeconfig** mode must resolve the same ID the connection was stored under, so it derives it from the **manager namespace** (via `util.DetectManagerNamespace`, falling back to the request namespace), matching how Connect generates it — not from the raw workload namespace, which would miss the connection whenever the traffic manager lives in its own namespace. After removal, `resetCurrentConnection()` picks first remaining. |
 | **Proxy** | Internally calls Connect, then uses the returned connectionID to find the `ConnectOptions` for injecting inbound proxy. |
 | **Leave** | Uses `currentConnectionID` to find connection, then removes proxy from workloads. |
-| **Sync** | Extracts connectionID from Connect stream, uses it to attach `SyncOptions` to the connection. |
-| **Unsync** | Uses `currentConnectionID` to find connection, then cleans up sync. |
+| **Sync** | Extracts connectionID from Connect stream and ensures an independent `SyncSession` keyed by `StableID(ConnectionID, canonical source)`; one connection can own many sessions. |
+| **Unsync** | Uses `CurrentConnectionID` to find the control session, then deletes only selected SyncSession graphs; CleanupPending remains retryable. |
 | **Route** | Uses `currentConnectionID` to find connection, queries sudo daemon for TUN IP to resolve device name. |
 | **Status** | If `ConnectionIDs` provided, filters by them. Otherwise returns all. Includes connectionID in each `Status`, `Proxy`, and `Sync` response. Uses connectionID to match TUN IPs from sudo daemon (`getSudoTunIPs`). |
 | **ConnectionList** | Returns all connections with their connectionIDs and which is current. |
-| **ConnectionUse** | Switches `currentConnectionID` to the specified ID. |
+| **ConnectionUse** | Atomically switches runtime selection and persists Store v2 `CurrentConnectionID`; restart does not silently choose another connection. |
 
 ## Key Helpers
 
 | Method | File | Purpose |
 |---|---|---|
 | `GetConnectionID()` | `connect.go` | Returns `ConnectOptions.ConnectionID` field (nil-safe) |
-| `findConnection(id)` | `connection.go` | O(n) lookup by connectionID, returns `(*ConnectOptions, index)` |
-| `removeConnection(id)` | `connection.go` | Removes all matching connections from slice, returns them for cleanup |
-| `resetCurrentConnection(id)` | `connection.go` | After removing a connection, picks first remaining as current (or clears) |
+| `registry.find(id)` | `registry.go` | Mutex-guarded runtime lookup by ConnectionID |
+| `registry.removeByID(id)` | `registry.go` | Removes matching runtime instances for caller cleanup after graph convergence |
+| `selectConnection` / `selectCurrentAfterDeleteLocked` | `connection.go` | Serialize exact-instance selection with Store v2 persistence and deterministic replacement |
 
 ## Design Decisions
 

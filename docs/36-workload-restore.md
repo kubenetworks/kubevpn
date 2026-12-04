@@ -58,3 +58,13 @@ Reset does not call `GetTopOwnerObject`, `RemoveContainers`, `patchWorkload`,
 `RolloutStatus`, or `RestoreServiceTargetPort`. Uninstall continues to delete
 manager and node-agent resources only; it does not migrate old injected
 workloads.
+
+## 4. Lifecycle failure and retry
+
+Leave/reset remain domain operations on the selected control session. Connection graph deletion uses
+the ProxyAttachment adapter before final control cleanup, so owner-scoped leave runs while required
+manager/data-plane dependencies remain available. Other users' rules are not represented as local
+children and are never fabricated during recovery. A failed attachment cleanup retains the Connection
+as CleanupPending and returns `CleanupFailed=92`; retry repeats idempotent leave without deleting
+other users' state. Sync routes and clones are separate session-owned resources, not proxy Virtual
+mutations. See [57-resource-lifecycle.md](57-resource-lifecycle.md).

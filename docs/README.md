@@ -11,6 +11,7 @@
 - [10-handler-architecture.md](./10-handler-architecture.md): Core handler package design
 - [12-session-lifecycle.md](./12-session-lifecycle.md): Session lifecycle management
 - [35-daemon-bootstrap.md](./35-daemon-bootstrap.md): Daemon startup/bootstrap process
+- [57-resource-lifecycle.md](./57-resource-lifecycle.md): Unified resource graph, Store v2, recovery, cleanup, and acceptance
 
 ## Connection & Data Plane
 
