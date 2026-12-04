@@ -5,12 +5,15 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,8 +25,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/yaml"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/controlplane"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/nodeagent"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
@@ -65,13 +71,19 @@ var kubeVPNSidecars = sets.New[string](
 
 // dumpKubeVPNSidecarLogs prints, across all namespaces, the status and container logs
 // (previous crashed instance first, then current) of every KubeVPN sidecar (vpn,
-// envoy). The e2e tests otherwise only dump pod status/describe, never the sidecar
-// logs that surface *why* `kubevpn proxy --foreground` exited or envoy failed to route.
+// envoy), plus — for node-agent pods — the envoy file logs, host DNAT rules, direct
+// listener probes, live envoy admin state (/config_dump, /clusters), and the desired
+// NODE_ATTACHMENTS/ENVOY_CONFIG from the manager ConfigMap. The e2e tests otherwise
+// only dump pod status/describe, never the sidecar logs that surface *why*
+// `kubevpn proxy --foreground` exited or envoy failed to route. The admin dump
+// contrasts envoy's runtime listeners/routes with the desired ConfigMap state, which
+// is the missing evidence when a header route (e.g. `env: test` → local) never
+// converges after a leave/re-proxy transition.
 // Best-effort: it logs and continues past any API error, and uses its own short-lived
 // context (a caller's context may already be dead).
 func dumpKubeVPNSidecarLogs(t *testing.T, clientset kubernetes.Interface) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pods, err := clientset.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -138,23 +150,207 @@ func dumpKubeVPNSidecarLogs(t *testing.T, clientset kubernetes.Interface) {
 			} else {
 				t.Logf("===== node-agent host DNAT %s/%s =====\n%s", pod.Namespace, pod.Name, output)
 			}
+			// Desired state first: NODE_ATTACHMENTS decides which direct-listener
+			// and envoy admin ports actually exist on this node, so the probes
+			// below follow the real allocation instead of hardcoded port numbers.
+			cm, cmErr := clientset.CoreV1().ConfigMaps(pod.Namespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+			if cmErr != nil {
+				t.Logf("dump node-agent desired state %s/%s: %v", pod.Namespace, pod.Name, cmErr)
+			}
+			tcpListenerPorts, adminPorts := nodeAgentProbePorts(pod, cm, cmErr)
 			cmd = exec.CommandContext(ctx, "kubectl", "-n", pod.Namespace, "exec", pod.Name, "-c", c.Name, "--",
-				"bash", "-c", `for p in 20001 20003; do echo "=== direct listener $p ==="; exec 3<>/dev/tcp/127.0.0.1/$p; printf 'GET /health HTTP/1.1\r\nHost: localhost\r\nenv: test\r\nConnection: close\r\n\r\n' >&3; timeout 10 cat <&3; exec 3<&-; exec 3>&-; done`)
+				"bash", "-c", `for p in `+shellPorts(tcpListenerPorts)+`; do echo "=== direct listener $p ==="; exec 3<>/dev/tcp/127.0.0.1/$p; printf 'GET /health HTTP/1.1\r\nHost: localhost\r\nenv: test\r\nConnection: close\r\n\r\n' >&3; timeout 10 cat <&3; exec 3<&-; exec 3>&-; done`)
 			output, err = cmd.CombinedOutput()
 			if err != nil {
 				t.Logf("probe node-agent direct listeners %s/%s: %v", pod.Namespace, pod.Name, err)
 			} else {
 				t.Logf("===== node-agent direct listeners %s/%s =====\n%s", pod.Namespace, pod.Name, output)
 			}
-			cm, cmErr := clientset.CoreV1().ConfigMaps(pod.Namespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
-			if cmErr != nil {
-				t.Logf("dump node-agent desired state %s/%s: %v", pod.Namespace, pod.Name, cmErr)
+			// Envoy admin endpoints need no curl/wget in the image: bash /dev/tcp
+			// works the same way as the direct-listener probe above. /config_dump
+			// is the runtime truth (listeners, routes incl. header matchers,
+			// clusters); /clusters adds endpoint health for the local tunnel
+			// upstream. Responses may carry chunked-transfer markers; that is
+			// acceptable for a diagnostic dump.
+			cmd = exec.CommandContext(ctx, "kubectl", "-n", pod.Namespace, "exec", pod.Name, "-c", c.Name, "--",
+				"bash", "-c", `for p in `+shellPorts(adminPorts)+`; do for path in config_dump clusters; do echo "=== envoy admin $p /$path ==="; exec 3<>/dev/tcp/127.0.0.1/$p; printf 'GET /%s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' "$path"; timeout 10 cat <&3; exec 3<&-; exec 3>&-; done; done`)
+			output, err = cmd.CombinedOutput()
+			if err != nil {
+				t.Logf("dump node-agent envoy admin state %s/%s: %v", pod.Namespace, pod.Name, err)
 			} else {
+				t.Logf("===== node-agent envoy admin %s/%s =====\n%s", pod.Namespace, pod.Name, output)
+			}
+			if cmErr == nil {
 				t.Logf("===== NODE_ATTACHMENTS %s/%s =====\n%s", pod.Namespace, pod.Name, cm.Data[config.KeyNodeAttachments])
 				t.Logf("===== ENVOY_CONFIG %s/%s =====\n%s", pod.Namespace, pod.Name, cm.Data[config.KeyEnvoy])
 			}
 		}
 	}
+}
+
+// legacyNodeAgentProbePorts is the fallback for the direct-listener probe when the
+// manager ConfigMap is unreadable: the first two direct listeners ever allocated.
+var legacyNodeAgentProbePorts = []int32{20001, 20003}
+
+// legacyNodeAgentAdminPorts is the admin-port counterpart of
+// legacyNodeAgentProbePorts (nodeagent.EnvoyAdminPort of workload listener 20000).
+var legacyNodeAgentAdminPorts = []int32{25000}
+
+// nodeAgentProbePorts derives, from the manager ConfigMap's NODE_ATTACHMENTS, the
+// TCP direct-listener ports and the per-workload envoy admin ports present on pod's
+// node. Best-effort: on a ConfigMap or decode failure it falls back to the legacy
+// hardcoded probes; with zero matching attachments it returns empty slices (there is
+// nothing to probe — the empty NODE_ATTACHMENTS dump is itself the evidence).
+func nodeAgentProbePorts(pod *corev1.Pod, cm *corev1.ConfigMap, cmErr error) (tcpListenerPorts, adminPorts []int32) {
+	if cmErr != nil || cm == nil {
+		return legacyNodeAgentProbePorts, legacyNodeAgentAdminPorts
+	}
+	data := cm.Data[config.KeyNodeAttachments]
+	if data == "" {
+		return nil, nil
+	}
+	var attachments []controlplane.NodeAttachment
+	if err := yaml.Unmarshal([]byte(data), &attachments); err != nil {
+		return legacyNodeAgentProbePorts, legacyNodeAgentAdminPorts
+	}
+	tcp := map[int32]struct{}{}
+	admin := map[int32]struct{}{}
+	for _, a := range attachments {
+		// Envoy processes for an attachment run in the node-agent of that
+		// attachment's node; probing another node's ports from this pod is noise.
+		if pod.Spec.NodeName != "" && a.NodeName != "" && a.NodeName != pod.Spec.NodeName {
+			continue
+		}
+		admin[nodeagent.EnvoyAdminPort(a.AgentListenerPort)] = struct{}{}
+		for _, p := range a.Ports {
+			// The HTTP probe only works against TCP listeners; UDP origins are
+			// skipped.
+			if p.Protocol != corev1.ProtocolTCP {
+				continue
+			}
+			tcp[p.AgentListenerPort] = struct{}{}
+		}
+	}
+	return sortedInt32Keys(tcp), sortedInt32Keys(admin)
+}
+
+// shellPorts renders a port list for a bash for-loop; an empty list makes the loop
+// run zero iterations, which is the intended no-op.
+func shellPorts(ports []int32) string {
+	parts := make([]string, 0, len(ports))
+	for _, p := range ports {
+		parts = append(parts, strconv.FormatInt(int64(p), 10))
+	}
+	return strings.Join(parts, " ")
+}
+
+func sortedInt32Keys(m map[int32]struct{}) []int32 {
+	out := make([]int32, 0, len(m))
+	for p := range m {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// nodeAttachmentsFixture is a NODE_ATTACHMENTS shape captured from a real e2e run:
+// a pod attachment and its sibling Service attachment share AgentListenerPort 20000
+// (one envoy process per workload), and an attachment on another node must be
+// skipped — its envoy runs in that node's agent, not this one.
+const nodeAttachmentsFixture = `
+- agentListenerPort: 20000
+  namespace: default
+  nodeID: deployments.apps.reviews.nodes.minikube
+  nodeName: minikube
+  podIP: 10.244.0.4
+  podUID: f9b77c10-f294-408a-8099-da9f6cb61845
+  ports:
+  - agentListenerPort: 20001
+    containerPort: 9080
+    protocol: TCP
+  - agentListenerPort: 20002
+    containerPort: 9081
+    protocol: UDP
+  workloadUID: deployments.apps.reviews
+- agentListenerPort: 20000
+  namespace: default
+  nodeID: deployments.apps.reviews.nodes.minikube
+  nodeName: minikube
+  originIP: 10.110.58.35
+  podIP: 10.110.58.35
+  podUID: service/default/reviews
+  ports:
+  - agentListenerPort: 20003
+    containerPort: 9080
+    originPort: 9080
+    protocol: TCP
+  - agentListenerPort: 20004
+    containerPort: 9081
+    originPort: 9081
+    protocol: UDP
+  serviceName: reviews
+  workloadUID: deployments.apps.reviews
+- agentListenerPort: 20006
+  namespace: default
+  nodeID: deployments.apps.authors.nodes.other-node
+  nodeName: other-node
+  podIP: 10.244.0.5
+  ports:
+  - agentListenerPort: 20007
+    containerPort: 9080
+    protocol: TCP
+  workloadUID: deployments.apps.authors
+`
+
+func TestNodeAgentProbePorts(t *testing.T) {
+	pod := &corev1.Pod{Spec: corev1.PodSpec{NodeName: "minikube"}}
+	cm := &corev1.ConfigMap{Data: map[string]string{
+		config.KeyNodeAttachments: strings.TrimPrefix(nodeAttachmentsFixture, "\n"),
+	}}
+
+	t.Run("derives unique TCP listener and admin ports for this node", func(t *testing.T) {
+		tcp, admin := nodeAgentProbePorts(pod, cm, nil)
+		if !reflect.DeepEqual(tcp, []int32{20001, 20003}) {
+			t.Errorf("tcpListenerPorts = %v, want [20001 20003] (UDP origins skipped, other node skipped)", tcp)
+		}
+		if !reflect.DeepEqual(admin, []int32{25000}) {
+			t.Errorf("adminPorts = %v, want [25000] (pod + Service attachment dedup to one envoy)", admin)
+		}
+	})
+
+	t.Run("configmap error falls back to legacy hardcoded probes", func(t *testing.T) {
+		tcp, admin := nodeAgentProbePorts(pod, nil, errors.New("configmap not found"))
+		if !reflect.DeepEqual(tcp, legacyNodeAgentProbePorts) {
+			t.Errorf("tcpListenerPorts = %v, want legacy %v", tcp, legacyNodeAgentProbePorts)
+		}
+		if !reflect.DeepEqual(admin, legacyNodeAgentAdminPorts) {
+			t.Errorf("adminPorts = %v, want legacy %v", admin, legacyNodeAgentAdminPorts)
+		}
+	})
+
+	t.Run("no attachments means nothing to probe", func(t *testing.T) {
+		tcp, admin := nodeAgentProbePorts(pod, &corev1.ConfigMap{Data: map[string]string{}}, nil)
+		if len(tcp) != 0 || len(admin) != 0 {
+			t.Errorf("tcpListenerPorts = %v, adminPorts = %v, want empty (nothing to probe)", tcp, admin)
+		}
+	})
+
+	t.Run("undecodable attachments falls back to legacy probes", func(t *testing.T) {
+		bad := &corev1.ConfigMap{Data: map[string]string{config.KeyNodeAttachments: "agentListenerPort: [not a number"}}
+		tcp, admin := nodeAgentProbePorts(pod, bad, nil)
+		if !reflect.DeepEqual(tcp, legacyNodeAgentProbePorts) || !reflect.DeepEqual(admin, legacyNodeAgentAdminPorts) {
+			t.Errorf("tcpListenerPorts = %v, adminPorts = %v, want legacy fallback", tcp, admin)
+		}
+	})
+
+	t.Run("attachment without nodeName is still probed", func(t *testing.T) {
+		noNode := &corev1.ConfigMap{Data: map[string]string{config.KeyNodeAttachments: strings.TrimPrefix(nodeAttachmentsFixture, "\n")}}
+		noNode.Data[config.KeyNodeAttachments] = strings.ReplaceAll(noNode.Data[config.KeyNodeAttachments], "  nodeName: other-node\n", "")
+		_, admin := nodeAgentProbePorts(pod, noNode, nil)
+		if !reflect.DeepEqual(admin, []int32{25000, 25006}) {
+			t.Errorf("adminPorts = %v, want [25000 25006] (empty nodeName is not filtered out)", admin)
+		}
+	})
 }
 
 var content = `package main

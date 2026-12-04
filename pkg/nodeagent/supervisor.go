@@ -23,11 +23,18 @@ type launchSpec struct {
 	baseID       int32
 }
 
+// EnvoyAdminPort returns the admin API port of the per-workload envoy launched
+// for an attachment's AgentListenerPort. The e2e failure dump uses it to fetch
+// live envoy state (/config_dump, /clusters) from the node-agent container.
+func EnvoyAdminPort(listenerPort int32) int32 {
+	return listenerPort + 5000
+}
+
 func envoyLaunchSpec(workloadUID string, listenerPort int32) launchSpec {
 	return launchSpec{
 		workloadUID:  workloadUID,
 		listenerPort: listenerPort,
-		adminPort:    listenerPort + 5000,
+		adminPort:    EnvoyAdminPort(listenerPort),
 		baseID:       listenerPort - controlplane.AgentListenerPortMin + 1,
 	}
 }
