@@ -9,7 +9,9 @@ run it by short name — like an SSH `~/.ssh/config` alias. It also supports a *
 Alias YAML also supports `--kubeconfig-json`, which embeds a complete kubeconfig in the alias.
 This syntax is **alias-only**: ordinary commands expose the standard `--kubeconfig` path flag, not
 an inline flag. Before re-executing an alias, kubevpn validates the inline value and materializes
-it to a private temporary file for the child process.
+it to a private temporary file for the child process. `status --alias` uses the same strict parser,
+but resolves the inline kubeconfig entirely in memory because it only queries connection identity;
+it never materializes that inline value to a temporary file.
 
 Entry point: `CmdAlias` (`cmd/kubevpn/cmds/alias.go`). The CLI itself is frozen; this doc describes
 the existing behavior.
@@ -114,14 +116,39 @@ materialized path, never the original inline value.
 There is no root-command inline flag or conversion path. This keeps the feature scoped to
 self-contained alias YAML while ordinary commands continue to use `--kubeconfig`.
 
+### Status Resolution Without Materialization
+
+`status --alias <name>` resolves every selected `Config` through `parseAliasKubeconfig` before
+parsing the remaining flags. Inline bytes feed `util.InitFactoryByBytes` directly; path-based
+aliases retain their standard `ConfigFlags` factory. Both forms then use
+`util.ConvertToKubeConfigBytes` to flatten the config and obtain the workload namespace. When SSH
+jump flags are present, `pkg/ssh.SshJumpBytes` rewrites those bytes in memory, and the resulting
+factory is again built with `InitFactoryByBytes`. The SSH tunnel belongs to the individual status
+lookup and is canceled before that lookup returns. Success and validation-failure paths create no
+kubeconfig temporary files.
+
+Connection identity uses the same manager namespace selection as `connect`:
+
+1. An explicit `--manager-namespace` wins and skips detection.
+2. Otherwise `manager.DetectManagerNamespace` looks for an existing manager.
+3. If detection returns no namespace, the workload namespace is the fallback.
+
+The namespace UID used for `ConnectionID` is read from that resolved manager namespace, not
+unconditionally from the workload namespace. This keeps `status --alias` filters aligned with the
+IDs assigned by Connect. Invalid inline input returns the sanitized alias parser error and never
+falls back to `KUBECONFIG`, the default kubeconfig path, or another ambient configuration. Inline
+contents and credentials are not included in status output or validation errors.
+
 ## 6. Related Files
 
 | File | Purpose |
 |---|---|
 | `cmd/kubevpn/cmds/alias.go` | `CmdAlias`, `ParseAndGet`, `ParseConfig`, `GetConfigs`, `Config` type |
 | `cmd/kubevpn/cmds/alias_kubeconfig.go` | Shared alias inline parser and child-process materialization |
+| `cmd/kubevpn/cmds/status.go` | In-memory alias status resolution and manager-derived connection IDs |
 | `cmd/kubevpn/cmds/root.go` | Standard root kubeconfig flags; no inline conversion |
-| `pkg/util/kubeconfig.go` | `ConvertToTempKubeconfigFile` |
+| `pkg/util/kubeconfig.go` | `ConvertToKubeConfigBytes`, `InitFactoryByBytes`, `ConvertToTempKubeconfigFile` |
+| `pkg/cluster/manager/discovery.go` | Existing traffic-manager namespace detection |
 | `pkg/util/file.go` | `DownloadFileStream` (remote config) |
 | `pkg/config` | `GetConfigFile`, `GetTempPath` |
 

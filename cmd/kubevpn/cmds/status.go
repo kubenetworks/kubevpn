@@ -2,6 +2,7 @@ package cmds
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,8 +20,10 @@ import (
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
+	"github.com/wencaiwulue/kubevpn/v2/pkg/cluster/manager"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
@@ -397,6 +400,14 @@ func genSyncMsg(w *tabwriter.Writer, list []*rpc.Status) {
 }
 
 func GetConnectionIDByConfig(cmd *cobra.Command, config Config) (string, error) {
+	inline, remaining, err := parseAliasKubeconfig(config)
+	if err != nil {
+		return "", err
+	}
+
+	ctx, cancel := context.WithCancel(cmd.Context())
+	defer cancel()
+
 	flags := flag.NewFlagSet("", flag.ContinueOnError)
 	var sshConf = &pkgssh.SshConfig{}
 	pkgssh.AddSshFlags(flags, sshConf)
@@ -405,6 +416,8 @@ func GetConnectionIDByConfig(cmd *cobra.Command, config Config) (string, error) 
 	configFlags.AddFlags(flags)
 	matchVersionFlags := cmdutil.NewMatchVersionFlags(&warp{ConfigFlags: configFlags})
 	matchVersionFlags.AddFlags(flags)
+	var managerNamespace string
+	flags.StringVar(&managerNamespace, "manager-namespace", "", "The namespace where the traffic manager is to be found")
 	f := cmdutil.NewFactory(matchVersionFlags)
 
 	for _, command := range cmd.Parent().Commands() {
@@ -415,10 +428,16 @@ func GetConnectionIDByConfig(cmd *cobra.Command, config Config) (string, error) 
 		})
 	}
 
-	err := flags.ParseAll(config.Flags, func(flag *flag.Flag, value string) error {
+	err = flags.ParseAll(remaining, func(flag *flag.Flag, value string) error {
 		_ = flags.Set(flag.Name, value)
 		return nil
 	})
+	if err != nil {
+		return "", err
+	}
+	if len(inline) != 0 {
+		f = util.InitFactoryByBytes(inline, ptr.Deref(configFlags.Namespace, ""))
+	}
 	kubeConfigBytes, ns, err := util.ConvertToKubeConfigBytes(f)
 	if err != nil {
 		return "", err
@@ -427,19 +446,28 @@ func GetConnectionIDByConfig(cmd *cobra.Command, config Config) (string, error) 
 	// (SSH still establishes the tunnel) and skip the temp file entirely.
 	var resolvedBytes []byte
 	if !sshConf.IsEmpty() {
-		resolvedBytes, err = pkgssh.SshJumpBytes(cmd.Context(), sshConf, kubeConfigBytes, false)
+		resolvedBytes, err = pkgssh.SshJumpBytes(ctx, sshConf, kubeConfigBytes, false)
 	} else {
 		resolvedBytes = kubeConfigBytes
 	}
 	if err != nil {
 		return "", err
 	}
+	resolvedFactory := util.InitFactoryByBytes(resolvedBytes, ns)
 	var c = &handler.ConnectOptions{}
-	err = c.InitClient(util.InitFactoryByBytes(resolvedBytes, ns))
-	if err != nil {
+	if err = c.InitClient(resolvedFactory); err != nil {
 		return "", err
 	}
-	id, err := util.GetConnectionID(cmd.Context(), c.GetClientset().CoreV1().Namespaces(), ns)
+	if managerNamespace == "" {
+		managerNamespace, err = manager.DetectManagerNamespace(ctx, resolvedFactory, ns)
+		if err != nil {
+			return "", err
+		}
+	}
+	if managerNamespace == "" {
+		managerNamespace = ns
+	}
+	id, err := util.GetConnectionID(ctx, c.GetClientset().CoreV1().Namespaces(), managerNamespace)
 	if err != nil {
 		return "", err
 	}
