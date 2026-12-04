@@ -91,7 +91,7 @@ func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
 		}
 	}
 	if err = errors.Join(errs...); err != nil {
-		return err
+		return errors.Join(config.ErrCleanupFailed, err)
 	}
 
 	plog.StepDone(ctx, "Disconnected from the cluster")
