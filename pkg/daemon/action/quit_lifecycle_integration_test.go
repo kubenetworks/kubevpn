@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -406,6 +407,85 @@ func TestQuitConcurrentCallersWaitForSingleCleanupResult(t *testing.T) {
 	}
 	if got := cancelCalls.Load(); got != 1 {
 		t.Fatalf("Cancel calls=%d, want exactly one", got)
+	}
+}
+
+func quitResult(svr *Server) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("quit escaped with panic: %v", recovered)
+		}
+	}()
+	return svr.Quit(nil)
+}
+
+func TestQuitCleanupPanicIsSharedAndCancelsDaemon(t *testing.T) {
+	preserveDBFile(t)
+	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "quit-cleanup-panic.log")}
+	t.Cleanup(func() { _ = logFile.Close() })
+	svr := &Server{LogFile: logFile}
+	var openCalls, cancelCalls atomic.Int32
+	svr.openResourceStore = func() (lifecycle.Store, error) {
+		openCalls.Add(1)
+		panic("cleanup exploded")
+	}
+	canceled := make(chan struct{})
+	svr.SetCancel(func() {
+		cancelCalls.Add(1)
+		close(canceled)
+	})
+
+	firstErr := quitResult(svr)
+	if firstErr == nil {
+		t.Fatal("cleanup panic returned a successful first Quit")
+	}
+	secondErr := quitResult(svr)
+	if secondErr == nil {
+		t.Fatal("cleanup panic was forgotten by the second Quit")
+	}
+	if firstErr.Error() != secondErr.Error() {
+		t.Fatalf("Quit panic results differ: first=%q second=%q", firstErr, secondErr)
+	}
+	if got := openCalls.Load(); got != 1 {
+		t.Fatalf("panicking cleanup ran %d times, want exactly one", got)
+	}
+	if got := cancelCalls.Load(); got != 1 {
+		t.Fatalf("Cancel calls after cleanup panic=%d, want exactly one", got)
+	}
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("cleanup panic did not invoke daemon cancellation")
+	}
+}
+
+func TestQuitCancelPanicIsSharedAndNotRepeated(t *testing.T) {
+	preserveDBFile(t)
+	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "quit-cancel-panic.log")}
+	t.Cleanup(func() { _ = logFile.Close() })
+	svr := &Server{
+		LogFile:       logFile,
+		resourceStore: &actionSyncStore{state: lifecycle.NewState()},
+	}
+	var cancelCalls atomic.Int32
+	svr.SetCancel(func() {
+		cancelCalls.Add(1)
+		panic("cancel exploded")
+	})
+
+	firstErr := quitResult(svr)
+	if firstErr == nil {
+		t.Fatal("Cancel panic returned a successful first Quit")
+	}
+	secondErr := quitResult(svr)
+	if secondErr == nil {
+		t.Fatal("Cancel panic was forgotten by the second Quit")
+	}
+	if firstErr.Error() != secondErr.Error() {
+		t.Fatalf("Cancel panic results differ: first=%q second=%q", firstErr, secondErr)
+	}
+	if got := cancelCalls.Load(); got != 1 {
+		t.Fatalf("panicking Cancel ran %d times, want exactly one", got)
 	}
 }
 

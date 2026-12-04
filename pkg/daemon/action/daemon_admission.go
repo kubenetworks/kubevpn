@@ -1,6 +1,8 @@
 package action
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
@@ -44,24 +46,43 @@ func (g *daemonLifecycleGate) beginQuit() func() {
 }
 
 func (g *daemonLifecycleGate) runQuitOnce(run func() error) error {
-	g.quitOnce.Do(func() { g.quitErr = run() })
+	g.quitOnce.Do(func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				// A panicking cleanup must not turn into a successful Once result.
+				// Still attempt the one server shutdown; cancelDaemon converts a
+				// secondary Cancel panic into an error instead of losing the result.
+				g.quitErr = errors.Join(fmt.Errorf("daemon quit cleanup panicked: %v", recovered), g.cancelDaemon())
+			}
+		}()
+		g.quitErr = run()
+	})
 	return g.quitErr
 }
 
-func (g *daemonLifecycleGate) setCancel(cancel func()) {
+func (g *daemonLifecycleGate) setCancel(cancel func()) (previous func()) {
 	g.cancelMu.Lock()
+	previous = g.cancel
 	g.cancel = cancel
 	g.cancelMu.Unlock()
+	return previous
 }
 
-func (g *daemonLifecycleGate) cancelDaemon() {
+func (g *daemonLifecycleGate) cancelDaemon() (err error) {
 	g.cancelMu.Lock()
 	cancel := g.cancel
 	g.cancel = nil
 	g.cancelMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if cancel == nil {
+		return nil
 	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("daemon shutdown callback panicked: %v", recovered)
+		}
+	}()
+	cancel()
+	return nil
 }
 
 func (svr *Server) admitMutation() (func(), error) {

@@ -15,10 +15,11 @@ import (
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
-// SetCancel installs the daemon's shutdown callback before the gRPC server is
-// published. The callback is guarded by daemonGate and consumed at most once.
-func (svr *Server) SetCancel(cancel func()) {
-	svr.daemonGate.setCancel(cancel)
+// SetCancel installs the daemon's shutdown callback and returns the previous
+// callback so the caller can compose shutdown operations. The callback is
+// guarded by daemonGate and consumed at most once.
+func (svr *Server) SetCancel(cancel func()) (previous func()) {
+	return svr.daemonGate.setCancel(cancel)
 }
 
 // Quit handles the Quit RPC, attempting every connection cleanup before stopping
@@ -70,7 +71,9 @@ func (svr *Server) quitRoot(ctx context.Context) error {
 	}
 	_ = dns.CleanupHosts()
 	_ = os.RemoveAll("/etc/resolver")
-	svr.cancelDaemon()
+	if err := svr.cancelDaemon(); err != nil {
+		errs = append(errs, err)
+	}
 	// Root never opens or writes the user Store and never removes user-owned
 	// temporary kubeconfig files.
 	return errors.Join(errs...)
@@ -130,7 +133,9 @@ func (svr *Server) quitUser(ctx context.Context) error {
 		}
 	}
 
-	svr.cancelDaemon()
+	if err := svr.cancelDaemon(); err != nil {
+		errs = append(errs, err)
+	}
 	if len(errs) == 0 {
 		if err := svr.CleanupConfig(); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
@@ -158,6 +163,6 @@ func sweepTempKubeconfigFiles(ctx context.Context, resources *lifecycle.Manager,
 	return reaper.Sweep(ctx, now, forceUnreferenced)
 }
 
-func (svr *Server) cancelDaemon() {
-	svr.daemonGate.cancelDaemon()
+func (svr *Server) cancelDaemon() error {
+	return svr.daemonGate.cancelDaemon()
 }

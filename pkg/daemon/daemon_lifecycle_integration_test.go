@@ -326,6 +326,10 @@ func TestIntegration_StopAndRPCQuitConcurrent(t *testing.T) {
 	process := startDaemonTestProcess(t, home, mode)
 	sockPath := filepath.Join(home, ".kubevpn", "daemon", config.SockPath)
 	waitForDaemonIdentity(t, sockPath, mode)
+	if err := os.WriteFile(filepath.Join(home, "arm"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, filepath.Join(home, "armed"))
 	conn, err := grpc.NewClient("unix:"+sockPath, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
 	if err != nil {
 		t.Fatal(err)
@@ -343,7 +347,18 @@ func TestIntegration_StopAndRPCQuitConcurrent(t *testing.T) {
 	if err = stream.CloseSend(); err != nil {
 		t.Fatalf("close quit request stream: %v", err)
 	}
+	waitForFile(t, filepath.Join(home, "cancel-started"))
 	if err = os.WriteFile(filepath.Join(home, "stop"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, filepath.Join(home, "stop-started"))
+	// Stop cancels opt.ctx before entering Quit. Observing that cancellation
+	// proves Stop is executing while the RPC Quit remains blocked in Cancel.
+	waitForFile(t, filepath.Join(home, "stop-context-canceled"))
+	if _, statErr := os.Stat(filepath.Join(home, "stop-returned")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Stop returned while the RPC Quit Cancel was blocked: %v", statErr)
+	}
+	if err = os.WriteFile(filepath.Join(home, "release"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for {
@@ -357,6 +372,22 @@ func TestIntegration_StopAndRPCQuitConcurrent(t *testing.T) {
 	}
 	if err = process.wait(5 * time.Second); err != nil {
 		t.Fatalf("concurrent Stop and Quit left the daemon running: %v", err)
+	}
+}
+
+func TestIntegration_StopAndRepeatedQuitShareCancelPanic(t *testing.T) {
+	home := newDaemonTestHome(t)
+	const mode = "cancel-panic-stop"
+	process := startDaemonTestProcess(t, home, mode)
+	waitForDaemonIdentity(t, filepath.Join(home, ".kubevpn", "daemon", config.SockPath), mode)
+	if err := os.WriteFile(filepath.Join(home, "arm"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "stop"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := process.wait(5 * time.Second); err != nil {
+		t.Fatalf("Stop with a panicking Cancel did not preserve a non-nil result for the next Quit: %v", err)
 	}
 }
 

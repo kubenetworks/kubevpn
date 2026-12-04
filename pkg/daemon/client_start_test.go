@@ -75,6 +75,17 @@ func holdUnresponsiveSocket(isSudo bool) (net.Listener, error) {
 	return listener, nil
 }
 
+func waitForStartupFile(path string) error {
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func runStopHelper(mode string, isSudo bool) error {
 	opt := &SvrOption{IsSudo: isSudo, ID: os.Getenv("KUBEVPN_DAEMON_INSTANCE_ID")}
 	serveDone := make(chan error, 1)
@@ -85,13 +96,45 @@ func runStopHelper(mode string, isSudo bool) error {
 		}
 		serveDone <- err
 	}()
-	for {
-		if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), "stop")); err == nil {
-			break
-		} else if !errors.Is(err, os.ErrNotExist) {
+	home := os.Getenv("HOME")
+	cancelCalls := 0
+	switch mode {
+	case "stop-quit":
+		if err := waitForStartupFile(filepath.Join(home, "arm")); err != nil {
 			return err
 		}
-		time.Sleep(10 * time.Millisecond)
+		var previous func()
+		previous = opt.svr.SetCancel(func() {
+			if err := os.WriteFile(filepath.Join(home, "cancel-started"), nil, 0o600); err != nil {
+				panic(err)
+			}
+			if err := waitForStartupFile(filepath.Join(home, "release")); err != nil {
+				panic(err)
+			}
+			previous()
+		})
+		go func() {
+			<-opt.ctx.Done()
+			if err := os.WriteFile(filepath.Join(home, "stop-context-canceled"), nil, 0o600); err != nil {
+				panic(err)
+			}
+		}()
+		if err := os.WriteFile(filepath.Join(home, "armed"), nil, 0o600); err != nil {
+			return err
+		}
+	case "cancel-panic-stop":
+		if err := waitForStartupFile(filepath.Join(home, "arm")); err != nil {
+			return err
+		}
+		var previous func()
+		previous = opt.svr.SetCancel(func() {
+			cancelCalls++
+			previous()
+			panic("cancel exploded")
+		})
+	}
+	if err := waitForStartupFile(filepath.Join(home, "stop")); err != nil {
+		return err
 	}
 
 	if mode == "repeat-stop" {
@@ -100,7 +143,17 @@ func runStopHelper(mode string, isSudo bool) error {
 			return err
 		}
 	}
+	if mode == "stop-quit" {
+		if err := os.WriteFile(filepath.Join(home, "stop-started"), nil, 0o600); err != nil {
+			return err
+		}
+	}
 	opt.Stop()
+	if mode == "stop-quit" {
+		if err := os.WriteFile(filepath.Join(home, "stop-returned"), nil, 0o600); err != nil {
+			return err
+		}
+	}
 	if mode == "repeat-stop" {
 		dbPath := config.GetDBPath()
 		if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
@@ -112,6 +165,14 @@ func runStopHelper(mode string, isSudo bool) error {
 		opt.Stop()
 		if _, err := os.Stat(dbPath); err != nil {
 			return fmt.Errorf("repeated Stop repeated resource cleanup: %w", err)
+		}
+	}
+	if mode == "cancel-panic-stop" {
+		if err := opt.svr.Quit(nil); err == nil {
+			return errors.New("Quit after Stop forgot the Cancel panic")
+		}
+		if cancelCalls != 1 {
+			return fmt.Errorf("panicking Cancel ran %d times, want exactly one", cancelCalls)
 		}
 	}
 	select {
@@ -140,7 +201,7 @@ func runStartupHelper() error {
 		}
 		return err
 	}
-	if mode == "stop" || mode == "repeat-stop" || mode == "stop-quit" {
+	if mode == "stop" || mode == "repeat-stop" || mode == "stop-quit" || mode == "cancel-panic-stop" {
 		return runStopHelper(mode, isSudo)
 	}
 	if mode == "reject-timeout" || mode == "live-probe-error" {
