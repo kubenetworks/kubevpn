@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh/terminal"
+
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
@@ -55,6 +57,72 @@ func TestSSHProcessCleanupClosesConnectionsBeforeTerminalRestore(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("SSH connection reader remained blocked")
 		}
+	}
+}
+
+func TestSSHTerminalCloseBeforeMakeRawPreventsRawEntry(t *testing.T) {
+	makeRawCalls := 0
+	restoreCalls := 0
+	terminalOwner := newSSHTerminalLifecycle(0, func(int) (*terminal.State, error) {
+		makeRawCalls++
+		return &terminal.State{}, nil
+	}, func(int, *terminal.State) error {
+		restoreCalls++
+		return nil
+	})
+	process := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: "ssh-close-first"})
+	if err := registerSSHTerminalCleanup(process, terminalOwner.restore); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := process.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := terminalOwner.makeRaw(); err != nil {
+		t.Fatal(err)
+	}
+	if makeRawCalls != 0 || restoreCalls != 0 {
+		t.Fatalf("MakeRaw calls=%d Restore calls=%d; close must prevent late raw entry", makeRawCalls, restoreCalls)
+	}
+}
+
+func TestSSHTerminalCloseWaitsForMakeRawAndRestores(t *testing.T) {
+	makeRawEntered := make(chan struct{})
+	releaseMakeRaw := make(chan struct{})
+	restoreCalls := 0
+	terminalOwner := newSSHTerminalLifecycle(0, func(int) (*terminal.State, error) {
+		close(makeRawEntered)
+		<-releaseMakeRaw
+		return &terminal.State{}, nil
+	}, func(int, *terminal.State) error {
+		restoreCalls++
+		return nil
+	})
+	process := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: "ssh-close-during-raw"})
+	if err := registerSSHTerminalCleanup(process, terminalOwner.restore); err != nil {
+		t.Fatal(err)
+	}
+
+	makeRawDone := make(chan error, 1)
+	go func() { makeRawDone <- terminalOwner.makeRaw() }()
+	<-makeRawEntered
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- process.Close(context.Background()) }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned while MakeRaw was in progress: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseMakeRaw)
+	if err := <-makeRawDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+	if restoreCalls != 1 {
+		t.Fatalf("Restore calls=%d, want 1 after in-flight MakeRaw", restoreCalls)
 	}
 }
 

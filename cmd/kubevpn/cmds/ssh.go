@@ -88,16 +88,8 @@ func CmdSSH(cmdutil.Factory) *cobra.Command {
 			}()
 
 			// Registered first so terminal restoration runs after both WebSockets close.
-			var state *terminal.State
-			var stateMu sync.Mutex
-			if err = registerSSHTerminalCleanup(process, func() error {
-				stateMu.Lock()
-				defer stateMu.Unlock()
-				if state != nil {
-					return terminal.Restore(fd, state)
-				}
-				return nil
-			}); err != nil {
+			terminalOwner := newSSHTerminalLifecycle(fd, terminal.MakeRaw, terminal.Restore)
+			if err = registerSSHTerminalCleanup(process, terminalOwner.restore); err != nil {
 				return fmt.Errorf("register terminal cleanup: %w", err)
 			}
 
@@ -146,14 +138,10 @@ func CmdSSH(cmdutil.Factory) *cobra.Command {
 					return
 				case <-readyCtx.Done():
 				}
-				rawState, rawErr := terminal.MakeRaw(fd)
-				if rawErr != nil {
+				if rawErr := terminalOwner.makeRaw(); rawErr != nil {
 					plog.G(context.Background()).Errorf("terminal make raw: %s", rawErr)
 					return
 				}
-				stateMu.Lock()
-				state = rawState
-				stateMu.Unlock()
 			}()
 
 			go func() {
@@ -178,6 +166,47 @@ func CmdSSH(cmdutil.Factory) *cobra.Command {
 	cmd.Flags().StringVar(&platform, "platform", util.If(os.Getenv("KUBEVPN_DEFAULT_PLATFORM") != "", os.Getenv("KUBEVPN_DEFAULT_PLATFORM"), "linux/amd64"), "Set ssh server platform if needs to install command kubevpn")
 	cmd.Flags().BoolVar(&lite, "lite", false, "connect to ssh server in lite mode. mode \"lite\": design for only connect to ssh server. mode \"full\": not only connect to ssh server, it also create a two-way tunnel communicate with inner ip")
 	return cmd
+}
+
+// sshTerminalLifecycle serializes raw-mode entry with shutdown. The mutex is
+// intentionally held across MakeRaw so restore either prevents raw entry or
+// waits for the resulting state and restores it exactly once.
+type sshTerminalLifecycle struct {
+	fd        int
+	makeRawFn func(int) (*terminal.State, error)
+	restoreFn func(int, *terminal.State) error
+
+	mu      sync.Mutex
+	closing bool
+	state   *terminal.State
+}
+
+func newSSHTerminalLifecycle(fd int, makeRaw func(int) (*terminal.State, error), restore func(int, *terminal.State) error) *sshTerminalLifecycle {
+	return &sshTerminalLifecycle{fd: fd, makeRawFn: makeRaw, restoreFn: restore}
+}
+
+func (t *sshTerminalLifecycle) makeRaw() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return nil
+	}
+	state, err := t.makeRawFn(t.fd)
+	if err != nil {
+		return err
+	}
+	t.state = state
+	return nil
+}
+
+func (t *sshTerminalLifecycle) restore() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closing = true
+	if t.state == nil {
+		return nil
+	}
+	return t.restoreFn(t.fd, t.state)
 }
 
 func registerSSHTerminalCleanup(process *lifecycle.ProcessSession, restore func() error) error {
