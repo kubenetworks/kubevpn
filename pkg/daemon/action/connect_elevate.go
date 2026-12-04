@@ -161,7 +161,12 @@ func (svr *Server) ensureControlSession(req *rpc.ConnectRequest, resp rpc.Daemon
 			session.Cancel()
 		}
 	}()
-	if err = connect.InitClient(util.InitFactoryByBytes(resolvedBytes, req.Namespace)); err != nil {
+	operation = &controlSessionOperation{
+		req: req, resp: resp, logger: logger, cli: cli, session: session, connect: connect,
+		resolvedBytes: resolvedBytes, connResp: connResp, connRespMu: connRespMu,
+	}
+	factory := mutationEvidenceFactory{Factory: util.InitFactoryByBytes(resolvedBytes, req.Namespace), operation: operation}
+	if err = connect.InitClient(factory); err != nil {
 		return nil, err
 	}
 
@@ -176,10 +181,7 @@ func (svr *Server) ensureControlSession(req *rpc.ConnectRequest, resp rpc.Daemon
 	// Tag all downstream logs (forward-to-sudo, health checks) with the connection
 	// ID so concurrent connects can be told apart in the shared user daemon log file.
 	session.Ctx = plog.WithField(session.Ctx, LogFieldConnID, connect.ConnectionID)
-	return &controlSessionOperation{
-		req: req, resp: resp, logger: logger, cli: cli, session: session, connect: connect,
-		resolvedBytes: resolvedBytes, connResp: connResp, connRespMu: connRespMu,
-	}, nil
+	return operation, nil
 }
 
 // publishControlSession completes the existing control/root establishment flow
@@ -290,11 +292,6 @@ func (svr *Server) forwardConnectToSudo(
 	if err != nil {
 		return err
 	}
-	if operation := controlSessionOperationFrom(ctx); operation != nil {
-		// Manager creation/upgrade may have committed cluster objects even when
-		// the following call or stream fails.
-		operation.evidence.managerPartial = true
-	}
 	if err := connect.CreateOutboundPod(ctx); err != nil {
 		return err
 	}
@@ -330,7 +327,7 @@ func (svr *Server) forwardConnectToSudo(
 	if operation := controlSessionOperationFrom(ctx); operation != nil {
 		// Once the root request is dispatched, a stream failure cannot prove that
 		// no DataSession was established. Retain the idempotent root cleanup ref.
-		operation.evidence.rootEstablished = true
+		operation.markRootDispatched()
 	}
 	err = grpcutil.CopyGRPCStream[rpc.ConnectResponse](cr, resp)
 	if err != nil {

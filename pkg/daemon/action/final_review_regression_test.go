@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
@@ -529,6 +534,58 @@ func TestFinalReviewQuitRejectsConnectAfterTargetEnumeration(t *testing.T) {
 	}
 	if record := env.store.Snapshot().Resources[lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionB}]; record != nil && record.Phase != lifecycle.PhaseRemoved {
 		t.Fatalf("Connect escaped Quit admission and left Store state: %+v", record)
+	}
+}
+
+func TestFinalReviewConnectReadFailureDoesNotAssertMutationEvidence(t *testing.T) {
+	var mu sync.Mutex
+	var methods []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		methods = append(methods, r.Method)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/default" {
+			writeActionSyncJSON(w, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "00000000-0000-0000-0000-abc123def456"}})
+			return
+		}
+		http.Error(w, "injected manager discovery read failure", http.StatusInternalServerError)
+	}))
+	defer api.Close()
+	kubeconfig := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster: {server: %q}
+contexts:
+- name: context
+  context: {cluster: cluster, user: user, namespace: default}
+current-context: context
+users:
+- name: user
+  user: {token: test}
+`, api.URL)
+	rootClient := &countingDaemonClient{}
+	store := &actionSyncStore{state: lifecycle.NewState()}
+	svr := &Server{resourceStore: store, GetClient: func(bool) (rpc.DaemonClient, error) { return rootClient, nil }}
+	req := &rpc.ConnectRequest{Namespace: "default", ManagerNamespace: "default", KubeconfigBytes: kubeconfig}
+	err := svr.redirectConnectToSudoDaemon(req, &fakeConnectServer{ctx: context.Background()}, logrus.New())
+	if err == nil || !strings.Contains(err.Error(), "injected manager discovery read failure") {
+		t.Fatalf("Connect error = %v, want API read failure", err)
+	}
+	if rootClient.connectCalls.Load() != 0 {
+		t.Fatal("read-only manager failure reached root Connect")
+	}
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: "abc123def456"}
+	if record := store.Snapshot().Resources[connectionKey]; record != nil {
+		t.Fatalf("read-only manager failure fabricated Connection: %+v", record)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, method := range methods {
+		if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
+			t.Fatalf("read-only manager failure unexpectedly exercised creation/update %s", method)
+		}
 	}
 }
 

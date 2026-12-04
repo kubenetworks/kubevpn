@@ -43,7 +43,26 @@ type controlSessionOperation struct {
 	resolvedBytes []byte
 	connResp      *grpc.BidiStreamingClient[rpc.ConnectRequest, rpc.ConnectResponse]
 	connRespMu    *sync.Mutex
+	evidenceMu    sync.RWMutex
 	evidence      connectionPublicationEvidence
+}
+
+func (o *controlSessionOperation) markManagerMutation() {
+	o.evidenceMu.Lock()
+	o.evidence.managerPartial = true
+	o.evidenceMu.Unlock()
+}
+
+func (o *controlSessionOperation) markRootDispatched() {
+	o.evidenceMu.Lock()
+	o.evidence.rootEstablished = true
+	o.evidenceMu.Unlock()
+}
+
+func (o *controlSessionOperation) publicationEvidence() connectionPublicationEvidence {
+	o.evidenceMu.RLock()
+	defer o.evidenceMu.RUnlock()
+	return o.evidence
 }
 
 type controlSessionOperationKey struct{}
@@ -84,12 +103,13 @@ func (a ConnectionAdapter) Ensure(ctx context.Context, record *lifecycle.Resourc
 	}
 	publishErr := publish(ctx, operation)
 	if publishErr == nil {
-		operation.evidence.rootEstablished = true
+		operation.markRootDispatched()
 	}
-	if !operation.evidence.hasSideEffects() {
+	evidence := operation.publicationEvidence()
+	if !evidence.hasSideEffects() {
 		return lifecycle.Observation{}, publishErr
 	}
-	graphErr := a.server.publishConnectionGraph(operation.connect, operation.evidence)
+	graphErr := a.server.publishConnectionGraph(operation.connect, evidence)
 	if err := errors.Join(publishErr, graphErr); err != nil {
 		return base, err
 	}
