@@ -477,6 +477,33 @@ func TestFinalReviewRootRetainsPartialDataSessionForRetry(t *testing.T) {
 	}
 }
 
+func TestFinalReviewRootRetainsInitializationCleanupFailure(t *testing.T) {
+	root := &Server{IsSudo: true, LogFile: &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "root-init-cleanup.log")}}
+	t.Cleanup(func() { _ = root.LogFile.Close() })
+	cleanupErr := errors.New("initialization cleanup failed")
+	var built []*recoveryDataSession
+	root.newDataSession = func(ds *handler.DataSession) handler.DataPlane {
+		session := &recoveryDataSession{DataSession: ds, cleanupErr: cleanupErr}
+		session.AddRollbackFunc(func() error { return session.cleanupErr })
+		built = append(built, session)
+		return session
+	}
+	cli := recoveryGRPCClient(t, root)
+	req := &rpc.ConnectRequest{ConnectionID: "root-init-partial", Namespace: "default", ManagerNamespace: "default", KubeconfigBytes: "not-a-kubeconfig"}
+	err := finalReviewRootConnect(cli, req)
+	if !finalReviewRPCErrorContains(err, cleanupErr) {
+		t.Fatalf("initialization Connect error = %v, want cleanup cause", err)
+	}
+	partial, _ := root.registry.find(req.ConnectionID)
+	if partial == nil || len(built) != 1 {
+		t.Fatal("initialization cleanup failure lost the partial DataSession")
+	}
+	err = finalReviewRootConnect(cli, req)
+	if !finalReviewRPCErrorContains(err, cleanupErr) || len(built) != 1 {
+		t.Fatalf("initialization retry error = %v, built = %d", err, len(built))
+	}
+}
+
 func TestConnectRecovery_RootSerializedReplacement(t *testing.T) {
 	root := &Server{IsSudo: true, LogFile: &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "root.log")}}
 	t.Cleanup(func() { _ = root.LogFile.Close() })

@@ -49,7 +49,8 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 	if req.ConnectionID != "" {
 		existing, _ := svr.registry.find(req.ConnectionID)
 		if existing != nil {
-			if existing.Context() == nil || existing.Context().Err() == nil {
+			_, partial := svr.partialDataSessions[existing]
+			if !partial && (existing.Context() == nil || existing.Context().Err() == nil) {
 				plog.G(ctx).Infof("Data plane already established for connection %s", req.ConnectionID)
 				return resp.Send(&rpc.ConnectResponse{ConnectionID: req.ConnectionID})
 			}
@@ -58,6 +59,7 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 			if cleanupErr := existing.Cleanup(context.WithoutCancel(ctx)); cleanupErr != nil {
 				return cleanupErr
 			}
+			delete(svr.partialDataSessions, existing)
 			svr.registry.removeInstance(existing)
 		}
 	}
@@ -105,7 +107,11 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 				err = errors.Join(err, cleanupErr)
 				// DoConnect may have allocated a partial network stack. Keep that
 				// exact instance for cleanup retry instead of allocating a duplicate.
-				if req.ConnectionID != "" && ds.Context() != nil {
+				if req.ConnectionID != "" {
+					if svr.partialDataSessions == nil {
+						svr.partialDataSessions = map[handler.Connection]struct{}{}
+					}
+					svr.partialDataSessions[ds] = struct{}{}
 					svr.registry.add(ds, false)
 				}
 			}

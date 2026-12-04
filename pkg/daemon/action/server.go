@@ -36,6 +36,9 @@ type Server struct {
 	persistMu sync.Mutex
 	// newDataSession substitutes privileged setup in daemon integration tests.
 	newDataSession func(*handler.DataSession) handler.DataPlane
+	// partialDataSessions distinguishes failed initialization retained for cleanup
+	// retry from healthy legacy test/runtime sessions with a nil context.
+	partialDataSessions map[handler.Connection]struct{}
 
 	// User-daemon lifecycle coordination. Runtime sync entries also retain
 	// partially-created sessions until their graph cleanup succeeds.
