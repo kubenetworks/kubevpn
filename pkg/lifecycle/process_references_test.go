@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 func TestProcessSessionFileReferencesAreAtomicPrivateAndReleased(t *testing.T) {
@@ -91,6 +93,75 @@ func TestProcessSessionReferenceSurvivesCleanupUntilCloseFinishes(t *testing.T) 
 		t.Fatal(err)
 	}
 	assertProcessReferencePaths(t, dir)
+}
+
+func TestProcessReferenceHelperProcess(t *testing.T) {
+	if os.Getenv("KUBEVPN_PROCESS_REFERENCE_HELPER") == "1" {
+		os.Exit(0)
+	}
+}
+
+func TestFinalReviewProcessReferencesValidateIdentityAndLiveness(t *testing.T) {
+	dir := t.TempDir()
+	activeID := uuid.NewString()
+	activePath := filepath.Join(t.TempDir(), "active-config")
+	writeFinalReviewProcessReference(t, dir, activeID, os.Getpid(), finalReviewProcessStart(t, os.Getpid()), activePath)
+
+	command := exec.Command(os.Args[0], "-test.run=^TestProcessReferenceHelperProcess$")
+	command.Env = append(os.Environ(), "KUBEVPN_PROCESS_REFERENCE_HELPER=1")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := command.Process.Pid
+	start := finalReviewProcessStart(t, pid)
+	if err := command.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	staleID := uuid.NewString()
+	stalePath := filepath.Join(t.TempDir(), "stale-config")
+	staleRecord := filepath.Join(dir, staleID+".json")
+	writeFinalReviewProcessReference(t, dir, staleID, pid, start, stalePath)
+
+	references, err := ProcessFileReferences(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := references[activePath]; !ok {
+		t.Fatalf("active process reference was reaped: %v", references)
+	}
+	if _, ok := references[stalePath]; ok {
+		t.Fatalf("killed process still protects credentials: %v", references)
+	}
+	if _, err = os.Lstat(filepath.Join(dir, activeID+".json")); err != nil {
+		t.Fatalf("active reference record missing: %v", err)
+	}
+	if _, err = os.Lstat(staleRecord); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale reference record was not reaped: %v", err)
+	}
+}
+
+func finalReviewProcessStart(t *testing.T, pid int) int64 {
+	t.Helper()
+	handle, err := process.NewProcess(int32(pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := handle.CreateTime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return start
+}
+
+func writeFinalReviewProcessReference(t *testing.T, dir string, id string, pid int, start int64, path string) {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"ID": id, "Paths": []string{path}, "PID": pid, "StartTime": start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, id+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func assertProcessReferencePaths(t *testing.T, dir string, paths ...string) {

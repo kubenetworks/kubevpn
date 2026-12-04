@@ -7,13 +7,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 // processReferenceRecord is deliberately file-backed rather than part of the
 // daemon Store. One private record tracks all files for one foreground process.
 type processReferenceRecord struct {
-	ID    string   `json:"ID"`
-	Paths []string `json:"Paths"`
+	ID        string   `json:"ID"`
+	Paths     []string `json:"Paths"`
+	PID       int      `json:"PID"`
+	StartTime int64    `json:"StartTime"`
 }
 
 // ProcessFileReferences reads live foreground-process reference records. Missing
@@ -63,6 +67,18 @@ func ProcessFileReferences(dir string) (map[string]struct{}, error) {
 			errs = append(errs, fmt.Errorf("decode process reference %s: mismatched process identity", path))
 			continue
 		}
+		live, liveErr := processReferenceLive(record)
+		if liveErr != nil {
+			errs = append(errs, fmt.Errorf("validate process reference %s: %w", path, liveErr))
+		}
+		if !live {
+			if liveErr == nil {
+				if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("reap process reference %s: %w", path, removeErr))
+				}
+			}
+			continue
+		}
 		for _, referencedPath := range record.Paths {
 			if referencedPath != "" {
 				references[filepath.Clean(referencedPath)] = struct{}{}
@@ -70,6 +86,50 @@ func ProcessFileReferences(dir string) (map[string]struct{}, error) {
 		}
 	}
 	return references, errors.Join(errs...)
+}
+
+func processReferenceLive(record processReferenceRecord) (bool, error) {
+	if record.PID <= 0 || record.StartTime <= 0 {
+		return false, errors.New("missing process PID or start time")
+	}
+	handle, err := process.NewProcess(int32(record.PID))
+	if errors.Is(err, process.ErrorProcessNotRunning) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	running, err := handle.IsRunning()
+	if errors.Is(err, process.ErrorProcessNotRunning) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !running {
+		return false, nil
+	}
+	start, err := handle.CreateTime()
+	if errors.Is(err, process.ErrorProcessNotRunning) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return start == record.StartTime, nil
+}
+
+func currentProcessReferenceIdentity() (int, int64, error) {
+	pid := os.Getpid()
+	handle, err := process.NewProcess(int32(pid))
+	if err != nil {
+		return 0, 0, err
+	}
+	start, err := handle.CreateTime()
+	if err != nil {
+		return 0, 0, err
+	}
+	return pid, start, nil
 }
 
 func writeProcessReferenceRecord(path string, record processReferenceRecord) (err error) {

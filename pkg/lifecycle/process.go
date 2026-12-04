@@ -19,6 +19,9 @@ type ProcessSession struct {
 	referenceID   string
 	referencePath string
 	references    []string
+	processID     int
+	processStart  int64
+	identityErr   error
 	mu            sync.Mutex
 	closed        bool
 	cleanups      []func(context.Context) error
@@ -28,6 +31,7 @@ type ProcessSession struct {
 // directory is supplied, file references are published there instead of the Store.
 func StartProcess(key ResourceKey, referenceDir ...string) *ProcessSession {
 	session := &ProcessSession{key: key}
+	session.processID, session.processStart, session.identityErr = currentProcessReferenceIdentity()
 	if len(referenceDir) != 0 && referenceDir[0] != "" {
 		session.referenceID = uuid.NewString()
 		session.referencePath = filepath.Join(referenceDir[0], session.referenceID+".json")
@@ -68,7 +72,10 @@ func (p *ProcessSession) AddFileReference(path string) error {
 		return nil
 	}
 	next := append(slices.Clone(p.references), path)
-	record := processReferenceRecord{ID: p.referenceID, Paths: next}
+	if p.identityErr != nil {
+		return fmt.Errorf("identify process reference owner: %w", p.identityErr)
+	}
+	record := processReferenceRecord{ID: p.referenceID, Paths: next, PID: p.processID, StartTime: p.processStart}
 	if err := writeProcessReferenceRecord(p.referencePath, record); err != nil {
 		return err
 	}
