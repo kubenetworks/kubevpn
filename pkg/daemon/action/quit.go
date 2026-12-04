@@ -94,10 +94,13 @@ func (svr *Server) quitUser(ctx context.Context) error {
 			key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: id}
 			snapshot := resources.Snapshot()
 			record := snapshot.Resources[key]
-			if record != nil && record.Phase != lifecycle.PhaseRemoved {
-				cleanupErr = resources.Delete(ctx, key)
-			} else {
-				cleanupErr = svr.cleanupConnectionWithoutGraph(ctx, id, &snapshot)
+			cleanupErr = svr.validateConnectionGraphForCleanup(resources, id)
+			if cleanupErr == nil {
+				if record != nil && record.Phase != lifecycle.PhaseRemoved {
+					cleanupErr = resources.Delete(ctx, key)
+				} else {
+					cleanupErr = svr.cleanupConnectionWithoutGraph(ctx, id, &snapshot)
+				}
 			}
 		}
 		if cleanupErr != nil {
@@ -128,7 +131,10 @@ func (svr *Server) quitUser(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	if joined := errors.Join(errs...); joined != nil {
+		return errors.Join(config.ErrCleanupFailed, joined)
+	}
+	return nil
 }
 
 const tempKubeconfigMaxAge = 24 * time.Hour

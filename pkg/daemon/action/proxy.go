@@ -2,6 +2,7 @@ package action
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/grpcutil"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
@@ -112,11 +114,21 @@ func (svr *Server) Proxy(resp rpc.Daemon_ProxyServer) (err error) {
 	defer func() {
 		if err != nil {
 			cleanupCtx := plog.WithLogger(context.Background(), logger)
-			// LeaveAllProxyResources is control-plane-only (ProxyController).
-			if pc, ok := options.(handler.ProxyController); ok {
-				_ = pc.LeaveAllProxyResources(cleanupCtx)
+			// Proxy historically tears down the connection it prepared on failure.
+			// Keep that intentional behavior, but converge the entire graph instead
+			// of bypassing root and sync ownership with the legacy helper.
+			resources, resourceErr := svr.lifecycleResources()
+			if resourceErr == nil {
+				resourceErr = svr.validateConnectionGraphForCleanup(resources, connectionID)
 			}
-			disconnect(cleanupCtx, svr, connectionID)
+			if resourceErr == nil {
+				key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
+				resourceErr = resources.Delete(cleanupCtx, key)
+				if resourceErr == nil {
+					resourceErr = svr.finishConnectionGraphRemoval(connectionID)
+				}
+			}
+			err = errors.Join(err, resourceErr)
 		}
 	}()
 

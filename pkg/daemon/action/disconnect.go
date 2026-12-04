@@ -11,6 +11,7 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/cluster/manager"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/resourceadapter"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/dns"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
@@ -82,6 +83,10 @@ func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
 	var errs []error
 	for _, id := range targets {
 		key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: id}
+		if err = svr.validateConnectionGraphForCleanup(resources, id); err != nil {
+			errs = append(errs, fmt.Errorf("disconnect %s: %w", id, err))
+			continue
+		}
 		if err = resources.Delete(ctx, key); err != nil {
 			errs = append(errs, fmt.Errorf("disconnect %s: %w", id, err))
 			continue
@@ -131,6 +136,62 @@ func (svr *Server) disconnectTargets(ctx context.Context, req *rpc.DisconnectReq
 	return slices.Sorted(maps.Keys(ids)), nil
 }
 
+// validateConnectionGraphForCleanup fails closed when live runtime ownership is
+// not represented by a complete authoritative Store graph. A no-op Manager.Delete
+// must never be mistaken for permission to discard live control, root, or sync
+// cleanup handles.
+func (svr *Server) validateConnectionGraphForCleanup(resources *lifecycle.Manager, connectionID string) error {
+	if resources == nil {
+		return fmt.Errorf("connection %s lifecycle graph is unavailable", connectionID)
+	}
+	connection, _ := svr.registry.find(connectionID)
+	controller, _ := connection.(handler.ProxyController)
+	knownSessions := map[string]struct{}{}
+	if controller != nil {
+		for sessionID := range controller.GetSyncSessions() {
+			knownSessions[sessionID] = struct{}{}
+		}
+	}
+	svr.syncRuntimeMu.Lock()
+	for sessionID, runtime := range svr.syncRuntimes {
+		if runtime == nil {
+			continue
+		}
+		if runtime.options != nil && runtime.options.ConnectionID == connectionID || runtime.controller != nil && runtime.controller.GetConnectionID() == connectionID {
+			knownSessions[sessionID] = struct{}{}
+		}
+	}
+	svr.syncRuntimeMu.Unlock()
+	if connection == nil && len(knownSessions) == 0 {
+		return nil
+	}
+	snapshot := resources.Snapshot()
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
+	requirePresent := func(key lifecycle.ResourceKey) error {
+		record := snapshot.Resources[key]
+		if record == nil || record.Phase == lifecycle.PhaseRemoved {
+			return fmt.Errorf("live runtime requires non-removed Store record %s", key.String())
+		}
+		return nil
+	}
+	if err := requirePresent(connectionKey); err != nil {
+		return err
+	}
+	if connection != nil {
+		if err := requirePresent(lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID}); err != nil {
+			return err
+		}
+	}
+	for sessionID := range knownSessions {
+		for _, kind := range []lifecycle.Kind{lifecycle.KindSyncSession, lifecycle.KindSyncRoute, lifecycle.KindSyncClone} {
+			if err := requirePresent(lifecycle.ResourceKey{Kind: kind, ID: sessionID}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // finishConnectionGraphRemoval drops runtime references only after the complete
 // graph is Removed. Store ownership includes private, never-published runtimes.
 // In particular, this function never calls Cleanup a second time.
@@ -173,7 +234,18 @@ func (svr *Server) cleanupConnectionWithoutGraph(ctx context.Context, connection
 	if svr.hasConnectionSyncState(connectionID, connection, snapshot) {
 		return errors.Join(config.ErrCleanupFailed, fmt.Errorf("connection %s has sync state and requires lifecycle graph cleanup", connectionID))
 	}
-	return cleanupConnection(ctx, connection)
+	var errs []error
+	if controller, ok := connection.(handler.ProxyController); ok {
+		errs = append(errs, controller.LeaveAllProxyResources(ctx))
+	}
+	rootErr := (resourceadapter.RootDataPlane{Client: rootDataPlaneClient{server: svr}}).Delete(ctx, &lifecycle.ResourceRecord{
+		Key: lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID},
+	})
+	if rootErr != nil {
+		errs = append(errs, rootErr)
+	}
+	errs = append(errs, cleanupConnection(ctx, connection))
+	return errors.Join(errs...)
 }
 
 func (svr *Server) hasConnectionSyncState(connectionID string, connection handler.Connection, snapshot *lifecycle.State) bool {

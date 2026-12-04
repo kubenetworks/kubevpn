@@ -69,12 +69,14 @@ func (svr *Server) uninstall(ctx context.Context, connectionID string, clientset
 			key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
 			snapshot := resources.Snapshot()
 			record := snapshot.Resources[key]
-			var deleteErr error
-			switch {
-			case record != nil && record.Phase != lifecycle.PhaseRemoved:
-				deleteErr = resources.Delete(ctx, key)
-			default:
-				deleteErr = svr.cleanupConnectionWithoutGraph(ctx, connectionID, &snapshot)
+			deleteErr := svr.validateConnectionGraphForCleanup(resources, connectionID)
+			if deleteErr == nil {
+				switch {
+				case record != nil && record.Phase != lifecycle.PhaseRemoved:
+					deleteErr = resources.Delete(ctx, key)
+				default:
+					deleteErr = svr.cleanupConnectionWithoutGraph(ctx, connectionID, &snapshot)
+				}
 			}
 			if deleteErr != nil {
 				errs = append(errs, fmt.Errorf("delete connection %s: %w", connectionID, deleteErr))
