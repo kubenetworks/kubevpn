@@ -1,6 +1,7 @@
 package cmds
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 	yaml "sigs.k8s.io/yaml/goyaml.v3"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
@@ -102,7 +104,7 @@ func CmdAlias(f cmdutil.Factory) *cobra.Command {
 			return err
 		},
 		Args: cobra.MatchAll(cobra.ExactArgs(1)),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			configs, err := ParseAndGet(localFile, remoteAddr, args[0])
 			if err != nil {
 				return err
@@ -117,9 +119,17 @@ func CmdAlias(f cmdutil.Factory) *cobra.Command {
 					return err
 				}
 			}
+			process := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: "alias-" + args[0]}, config.GetProcessReferencePath())
+			defer func() {
+				cleanupCtx, cancel := detachedCleanupContext(cmd.Context())
+				defer cancel()
+				if closeErr := process.Close(cleanupCtx); closeErr != nil {
+					err = errors.Join(err, closeErr)
+				}
+			}()
 			materialized := make([]Config, len(configs))
 			for i, conf := range configs {
-				materialized[i], err = materializeAliasKubeconfig(conf)
+				materialized[i], err = materializeAliasKubeconfig(conf, process)
 				if err != nil {
 					return err
 				}

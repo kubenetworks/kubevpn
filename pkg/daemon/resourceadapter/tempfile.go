@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
@@ -68,13 +69,24 @@ func (r TempFileReaper) Sweep(ctx context.Context, now time.Time, forceUnreferen
 
 // TempFileReferences collects paths owned by live lifecycle records. Malformed
 // payloads fail closed so a missing reference cannot authorize deletion.
-func TempFileReferences(state lifecycle.State) (map[string]struct{}, error) {
+func TempFileReferences(state lifecycle.State, processReferenceDir ...string) (map[string]struct{}, error) {
 	references := map[string]struct{}{}
 	var errs []error
 	add := func(path string) {
 		if path != "" {
 			references[filepath.Clean(path)] = struct{}{}
 		}
+	}
+	referenceDir := config.GetProcessReferencePath()
+	if len(processReferenceDir) != 0 {
+		referenceDir = processReferenceDir[0]
+	}
+	processReferences, err := lifecycle.ProcessFileReferences(referenceDir)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for path := range processReferences {
+		add(path)
 	}
 	for _, key := range state.SortedKeys() {
 		record := state.Resources[key]

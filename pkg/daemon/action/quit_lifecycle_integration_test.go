@@ -213,12 +213,14 @@ func TestUninstallStoreFailureStillDeletesTrafficManager(t *testing.T) {
 	if !errors.Is(err, config.ErrCleanupFailed) || !errors.Is(err, storeErr) {
 		t.Fatalf("error=%v, want cleanup classification and Store cause", err)
 	}
-	if got := env.controlCleanupCalls.Load(); got != 1 {
-		t.Fatalf("target control cleanup calls=%d, want one despite Store-open failure", got)
+	if got := env.controlCleanupCalls.Load(); got != 0 {
+		t.Fatalf("connection-only cleanup ran %d times with live sync state", got)
 	}
-	if env.ConnectionExists("conn-a") {
-		t.Fatal("successfully cleaned runtime target remains registered")
+	if !env.ConnectionExists("conn-a") || env.control.GetSyncSessions()[env.sessionID] == nil || env.svr.getSyncRuntime(env.sessionID) == nil {
+		t.Fatal("Store-open failure discarded graph-owned retry state")
 	}
+	env.AssertNotEvent("leave-sync-route")
+	env.AssertNotEvent("delete-sync-clone")
 	_, getErr := clientset.AppsV1().Deployments("manager").Get(context.Background(), config.ConfigMapPodTrafficManager, metav1.GetOptions{})
 	if !apierrors.IsNotFound(getErr) {
 		t.Fatalf("traffic manager deletion was not attempted after Store failure: %v", getErr)

@@ -53,10 +53,9 @@ func (svr *Server) uninstall(ctx context.Context, connectionID string, clientset
 	if resourceErr != nil {
 		errs = append(errs, resourceErr)
 		if connectionID != "" {
-			connection, _ := svr.registry.find(connectionID)
-			if cleanupErr := cleanupConnection(ctx, connection); cleanupErr != nil {
+			if cleanupErr := svr.cleanupConnectionWithoutGraph(ctx, connectionID, nil); cleanupErr != nil {
 				errs = append(errs, fmt.Errorf("delete connection %s: %w", connectionID, cleanupErr))
-			} else if connection != nil {
+			} else if connection, _ := svr.registry.find(connectionID); connection != nil {
 				svr.finishRuntimeOnlyConnectionRemoval(connectionID)
 			}
 		}
@@ -68,14 +67,14 @@ func (svr *Server) uninstall(ctx context.Context, connectionID string, clientset
 		}
 		if connectionID != "" {
 			key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
-			record := resources.Snapshot().Resources[key]
+			snapshot := resources.Snapshot()
+			record := snapshot.Resources[key]
 			var deleteErr error
 			switch {
 			case record != nil && record.Phase != lifecycle.PhaseRemoved:
 				deleteErr = resources.Delete(ctx, key)
 			default:
-				connection, _ := svr.registry.find(connectionID)
-				deleteErr = cleanupConnection(ctx, connection)
+				deleteErr = svr.cleanupConnectionWithoutGraph(ctx, connectionID, &snapshot)
 			}
 			if deleteErr != nil {
 				errs = append(errs, fmt.Errorf("delete connection %s: %w", connectionID, deleteErr))

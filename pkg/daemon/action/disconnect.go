@@ -10,6 +10,7 @@ import (
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/cluster/manager"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/dns"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
@@ -164,8 +165,46 @@ func (svr *Server) finishConnectionGraphRemoval(connectionID string) error {
 	return svr.selectCurrentAfterDeleteLocked(connectionID)
 }
 
-// finishRuntimeOnlyConnectionRemoval is the Store-unavailable fallback. It uses
-// the same selection gate but cannot perform Store selection updates.
+// cleanupConnectionWithoutGraph is the Store-unavailable/missing-record fallback
+// for genuinely sync-free runtimes. Any public or graph-owned sync state fails
+// closed because connection-only Cleanup cannot delete routes and clones.
+func (svr *Server) cleanupConnectionWithoutGraph(ctx context.Context, connectionID string, snapshot *lifecycle.State) error {
+	connection, _ := svr.registry.find(connectionID)
+	if svr.hasConnectionSyncState(connectionID, connection, snapshot) {
+		return errors.Join(config.ErrCleanupFailed, fmt.Errorf("connection %s has sync state and requires lifecycle graph cleanup", connectionID))
+	}
+	return cleanupConnection(ctx, connection)
+}
+
+func (svr *Server) hasConnectionSyncState(connectionID string, connection handler.Connection, snapshot *lifecycle.State) bool {
+	if controller, ok := connection.(handler.ProxyController); ok && len(controller.GetSyncSessions()) != 0 {
+		return true
+	}
+	if snapshot != nil {
+		for key, record := range snapshot.Resources {
+			if key.Kind == lifecycle.KindSyncSession && record.Phase != lifecycle.PhaseRemoved && record.Owner != nil && record.Owner.Kind == lifecycle.KindConnection && record.Owner.ID == connectionID {
+				return true
+			}
+		}
+	}
+	svr.syncRuntimeMu.Lock()
+	defer svr.syncRuntimeMu.Unlock()
+	for _, runtime := range svr.syncRuntimes {
+		if runtime == nil {
+			continue
+		}
+		if runtime.options != nil && runtime.options.ConnectionID == connectionID {
+			return true
+		}
+		if runtime.controller != nil && runtime.controller.GetConnectionID() == connectionID {
+			return true
+		}
+	}
+	return false
+}
+
+// finishRuntimeOnlyConnectionRemoval is the sync-free Store-unavailable fallback.
+// It uses the same selection gate but cannot perform Store selection updates.
 func (svr *Server) finishRuntimeOnlyConnectionRemoval(connectionID string) {
 	svr.selectionMu.Lock()
 	defer svr.selectionMu.Unlock()

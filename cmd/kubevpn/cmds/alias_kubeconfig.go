@@ -9,6 +9,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
@@ -68,7 +69,7 @@ func parseAliasKubeconfig(conf Config) ([]byte, []string, error) {
 	return inline, remaining, nil
 }
 
-func materializeAliasKubeconfig(conf Config) (Config, error) {
+func materializeAliasKubeconfig(conf Config, processes ...*lifecycle.ProcessSession) (Config, error) {
 	inline, remaining, err := parseAliasKubeconfig(conf)
 	if err != nil {
 		return Config{}, err
@@ -78,6 +79,11 @@ func materializeAliasKubeconfig(conf Config) (Config, error) {
 		return conf, nil
 	}
 	path := filepath.Join(config.GetTempPath(), conf.Name)
+	if len(processes) != 0 && processes[0] != nil {
+		if err = processes[0].AddFileReference(path); err != nil {
+			return Config{}, fmt.Errorf("alias %q: track kubeconfig: %w", conf.Name, err)
+		}
+	}
 	path, err = util.ConvertToTempKubeconfigFile(inline, path)
 	if err != nil {
 		return Config{}, fmt.Errorf("alias %q: materialize kubeconfig: %w", conf.Name, err)

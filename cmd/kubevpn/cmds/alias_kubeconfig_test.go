@@ -3,6 +3,7 @@ package cmds
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	stdflag "flag"
 	"fmt"
 	"net/http"
@@ -14,11 +15,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"gopkg.in/natefinch/lumberjack.v2"
 	"k8s.io/client-go/tools/clientcmd"
 	yaml "sigs.k8s.io/yaml/goyaml.v3"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	daemonaction "github.com/wencaiwulue/kubevpn/v2/pkg/daemon/action"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
 const aliasSourceHelperEnv = "KUBEVPN_TEST_ALIAS_SOURCE_HELPER"
@@ -29,11 +35,15 @@ const (
 	aliasExecutionConfigEnv   = "KUBEVPN_TEST_ALIAS_EXECUTION_CONFIG"
 	aliasDependencyHelperEnv  = "KUBEVPN_TEST_ALIAS_DEPENDENCY_HELPER"
 	aliasDependencyMarkerEnv  = "KUBEVPN_TEST_ALIAS_DEPENDENCY_MARKER"
+	aliasReferenceModeEnv     = "KUBEVPN_TEST_ALIAS_REFERENCE_MODE"
+	aliasReferenceMarkerEnv   = "KUBEVPN_TEST_ALIAS_REFERENCE_MARKER"
+	aliasReferenceReleaseEnv  = "KUBEVPN_TEST_ALIAS_REFERENCE_RELEASE"
 )
 
 var (
 	aliasExecutionKubeconfig = stdflag.String("kubeconfig", "", "kubeconfig path received by the alias execution helper")
 	aliasExecutionChild      = stdflag.Bool("alias-helper-child", false, "run as the re-executed alias helper child")
+	aliasExecutionName       = stdflag.String("alias-helper-name", "", "alias name received by the execution helper")
 )
 
 func TestRemoteAliasSourcePrecedence(t *testing.T) {
@@ -514,6 +524,176 @@ func TestAliasDependencyValidationPreventsAllChildExecution(t *testing.T) {
 	}
 	if _, err = os.Stat(markerPath); !os.IsNotExist(err) {
 		t.Fatalf("jumper marker exists or stat failed: %v", err)
+	}
+}
+
+func TestAliasProcessReferencesSurviveForcedQuit(t *testing.T) {
+	mode := os.Getenv(aliasReferenceModeEnv)
+	if mode == "quit" {
+		logFile := &lumberjack.Logger{Filename: filepath.Join(config.GetTempPath(), "..", "alias-quit.log")}
+		svr := &daemonaction.Server{LogFile: logFile}
+		if err := svr.Quit(nil); err != nil {
+			_ = logFile.Close()
+			t.Fatal(err)
+		}
+		if err := logFile.Close(); err != nil {
+			t.Fatal(err)
+		}
+		references, err := lifecycle.ProcessFileReferences(config.GetProcessReferencePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"jumper", "dev"} {
+			path := filepath.Join(config.GetTempPath(), name)
+			if _, err = os.Lstat(path); err != nil {
+				t.Fatalf("forced quit removed active alias file %s: %v", name, err)
+			}
+			if _, ok := references[filepath.Clean(path)]; !ok {
+				t.Fatalf("active alias file %s is not referenced: %v", name, references)
+			}
+		}
+		assertNoProcessSessionStoreRecords(t)
+		return
+	}
+	if mode == "alias" {
+		if *aliasExecutionChild {
+			path := *aliasExecutionKubeconfig
+			if path == "" {
+				t.Fatal("alias child did not receive a materialized kubeconfig")
+			}
+			if *aliasExecutionName == "jumper" {
+				if err := os.WriteFile(os.Getenv(aliasReferenceMarkerEnv), []byte("jumper running"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				waitForAliasTestFile(t, os.Getenv(aliasReferenceReleaseEnv))
+			}
+			if _, err := os.Lstat(path); err != nil {
+				t.Fatalf("alias file %s vanished before child execution: %v", path, err)
+			}
+			return
+		}
+		cmd := CmdAlias(nil)
+		cmd.SetArgs([]string{"--kubevpnconfig", os.Getenv(aliasExecutionConfigEnv), "dev"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	home := t.TempDir()
+	raw := validTestKubeconfigJSON(t)
+	newAliasConfig := func(name string) Config {
+		return Config{Name: name, Flags: []string{
+			"-test.run=^TestAliasProcessReferencesSurviveForcedQuit$",
+			"-alias-helper-child", "-alias-helper-name=" + name,
+			"--kubeconfig-json=" + string(raw),
+		}}
+	}
+	jumper := newAliasConfig("jumper")
+	dev := newAliasConfig("dev")
+	dev.Needs = "jumper"
+	jumperYAML, err := yaml.Marshal(jumper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devYAML, err := yaml.Marshal(dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasYAML := append(jumperYAML, []byte("---\n")...)
+	aliasYAML = append(aliasYAML, devYAML...)
+	aliasPath := filepath.Join(home, "aliases.yaml")
+	if err = os.WriteFile(aliasPath, aliasYAML, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(home, "jumper-started")
+	release := filepath.Join(home, "release-jumper")
+	aliasCmd := exec.Command(os.Args[0], "-test.run=^TestAliasProcessReferencesSurviveForcedQuit$", "-test.v")
+	aliasCmd.Env = append(os.Environ(),
+		"HOME="+home, "USERPROFILE="+home,
+		"KUBECONFIG="+filepath.Join(home, "missing-kubeconfig"), "KUBEVPNCONFIG=",
+		aliasReferenceModeEnv+"=alias", aliasExecutionConfigEnv+"="+aliasPath,
+		aliasReferenceMarkerEnv+"="+marker, aliasReferenceReleaseEnv+"="+release,
+	)
+	if err = aliasCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	aliasDone := make(chan error, 1)
+	go func() { aliasDone <- aliasCmd.Wait() }()
+	finished := false
+	defer func() {
+		if !finished {
+			_ = os.WriteFile(release, []byte("release"), 0o600)
+			_ = aliasCmd.Process.Kill()
+			<-aliasDone
+		}
+	}()
+	waitForAliasTestFile(t, marker)
+
+	quitCmd := exec.Command(os.Args[0], "-test.run=^TestAliasProcessReferencesSurviveForcedQuit$", "-test.v")
+	quitCmd.Env = append(os.Environ(),
+		"HOME="+home, "USERPROFILE="+home,
+		"KUBECONFIG="+filepath.Join(home, "missing-kubeconfig"), "KUBEVPNCONFIG=",
+		aliasReferenceModeEnv+"=quit",
+	)
+	output, err := quitCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("forced quit failed while alias chain was active: %v\n%s", err, output)
+	}
+	for _, name := range []string{"jumper", "dev"} {
+		if _, err = os.Lstat(filepath.Join(home, config.HOME, config.TempDir, name)); err != nil {
+			t.Fatalf("later dependency %s did not survive forced quit: %v", name, err)
+		}
+	}
+
+	if err = os.WriteFile(release, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err = <-aliasDone:
+		finished = true
+		if err != nil {
+			t.Fatalf("alias execution failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("alias chain did not exit")
+	}
+	references, err := lifecycle.ProcessFileReferences(filepath.Join(home, config.HOME, config.TempDir, "process-references"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(references) != 0 {
+		t.Fatalf("alias Close did not release process references: %v", references)
+	}
+}
+
+func waitForAliasTestFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Lstat(path); err == nil {
+			return
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+func assertNoProcessSessionStoreRecords(t *testing.T) {
+	t.Helper()
+	state, err := lifecyclestore.Read(config.GetLifecycleStorePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, record := range state.Resources {
+		if key.Kind == lifecycle.KindProcessSession && record.Phase != lifecycle.PhaseRemoved {
+			t.Fatalf("process session leaked into daemon Store: %s", key.String())
+		}
 	}
 }
 

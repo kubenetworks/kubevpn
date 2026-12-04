@@ -44,7 +44,7 @@ func TestTempFileReaperSkipsSymlinksAndSubdirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	nested := writeReaperTempFile(t, nestedDir, "nested-config", stale)
-	target := writeReaperTempFile(t, dir, "target", stale)
+	target := writeReaperTempFile(t, t.TempDir(), "external-target", stale)
 	link := filepath.Join(dir, "link")
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("symlinks are unavailable: %v", err)
@@ -55,7 +55,7 @@ func TestTempFileReaperSkipsSymlinksAndSubdirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertReaperFileExists(t, nested)
-	assertReaperFileMissing(t, target)
+	assertReaperFileExists(t, target)
 	if _, err := os.Lstat(link); err != nil {
 		t.Fatalf("symlink was removed: %v", err)
 	}
@@ -109,6 +109,34 @@ func TestTempFileReferencesRejectMalformedLivePayload(t *testing.T) {
 	_, err := TempFileReferences(state)
 	if err == nil {
 		t.Fatal("malformed live payload must fail closed")
+	}
+}
+
+func TestTempFileReferencesReadLiveProcessFiles(t *testing.T) {
+	dir := t.TempDir()
+	processDir := t.TempDir()
+	path := filepath.Join(dir, "alias-config")
+	session := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: "alias"}, processDir)
+	if err := session.AddFileReference(path); err != nil {
+		t.Fatal(err)
+	}
+
+	references, err := TempFileReferences(lifecycle.NewState(), processDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := references[filepath.Clean(path)]; !ok {
+		t.Fatalf("live process file is not referenced: %v", references)
+	}
+	if err = session.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	references, err = TempFileReferences(lifecycle.NewState(), processDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := references[filepath.Clean(path)]; ok {
+		t.Fatal("closed process file reference was not released")
 	}
 }
 

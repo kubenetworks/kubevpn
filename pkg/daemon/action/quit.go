@@ -89,16 +89,15 @@ func (svr *Server) quitUser(ctx context.Context) error {
 	for _, id := range targets {
 		var cleanupErr error
 		if resourceErr != nil {
-			connection, _ := svr.registry.find(id)
-			cleanupErr = cleanupConnection(ctx, connection)
+			cleanupErr = svr.cleanupConnectionWithoutGraph(ctx, id, nil)
 		} else {
 			key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: id}
-			record := resources.Snapshot().Resources[key]
+			snapshot := resources.Snapshot()
+			record := snapshot.Resources[key]
 			if record != nil && record.Phase != lifecycle.PhaseRemoved {
 				cleanupErr = resources.Delete(ctx, key)
 			} else {
-				connection, _ := svr.registry.find(id)
-				cleanupErr = cleanupConnection(ctx, connection)
+				cleanupErr = svr.cleanupConnectionWithoutGraph(ctx, id, &snapshot)
 			}
 		}
 		if cleanupErr != nil {

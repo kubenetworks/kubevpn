@@ -3,21 +3,36 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"sync"
+
+	"github.com/google/uuid"
 )
 
 // ProcessSession owns cleanup for resources whose lifetime is one foreground process.
 // It does not persist process-scoped resources in the daemon Store.
 type ProcessSession struct {
-	key      ResourceKey
-	mu       sync.Mutex
-	closed   bool
-	cleanups []func(context.Context) error
+	key           ResourceKey
+	referenceID   string
+	referencePath string
+	references    []string
+	mu            sync.Mutex
+	closed        bool
+	cleanups      []func(context.Context) error
 }
 
-// StartProcess creates an empty process-scoped cleanup session.
-func StartProcess(key ResourceKey) *ProcessSession {
-	return &ProcessSession{key: key}
+// StartProcess creates an empty process-scoped cleanup session. When a reference
+// directory is supplied, file references are published there instead of the Store.
+func StartProcess(key ResourceKey, referenceDir ...string) *ProcessSession {
+	session := &ProcessSession{key: key}
+	if len(referenceDir) != 0 && referenceDir[0] != "" {
+		session.referenceID = uuid.NewString()
+		session.referencePath = filepath.Join(referenceDir[0], session.referenceID+".json")
+	}
+	return session
 }
 
 // AddCleanup registers fn to run in reverse registration order during Close.
@@ -31,6 +46,33 @@ func (p *ProcessSession) AddCleanup(fn func(context.Context) error) error {
 	}
 	p.cleanups = append(p.cleanups, fn)
 	p.mu.Unlock()
+	return nil
+}
+
+// AddFileReference publishes an intended or existing file path before a reaper
+// can consider it unreferenced. Updates are atomically renamed as one 0600 record.
+func (p *ProcessSession) AddFileReference(path string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return errors.New("process session is closed")
+	}
+	if p.referencePath == "" {
+		return errors.New("process reference directory is not configured")
+	}
+	path = filepath.Clean(path)
+	if path == "." {
+		return errors.New("process file reference path is empty")
+	}
+	if slices.Contains(p.references, path) {
+		return nil
+	}
+	next := append(slices.Clone(p.references), path)
+	record := processReferenceRecord{ID: p.referenceID, Paths: next}
+	if err := writeProcessReferenceRecord(p.referencePath, record); err != nil {
+		return err
+	}
+	p.references = next
 	return nil
 }
 
@@ -51,6 +93,11 @@ func (p *ProcessSession) Close(ctx context.Context) error {
 	for i := len(cleanups) - 1; i >= 0; i-- {
 		if err := cleanups[i](ctx); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if p.referencePath != "" {
+		if err := os.Remove(p.referencePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove process reference: %w", err))
 		}
 	}
 	return errors.Join(errs...)
