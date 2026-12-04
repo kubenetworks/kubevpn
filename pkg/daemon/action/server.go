@@ -38,6 +38,7 @@ type Server struct {
 	newDataSession func(*handler.DataSession) handler.DataPlane
 	// partialDataSessions distinguishes failed initialization retained for cleanup
 	// retry from healthy legacy test/runtime sessions with a nil context.
+	partialSessionsMu   sync.Mutex
 	partialDataSessions map[handler.Connection]struct{}
 
 	// User-daemon lifecycle coordination. Runtime sync entries also retain

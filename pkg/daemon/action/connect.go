@@ -49,7 +49,7 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 	if req.ConnectionID != "" {
 		existing, _ := svr.registry.find(req.ConnectionID)
 		if existing != nil {
-			_, partial := svr.partialDataSessions[existing]
+			partial := svr.isPartialDataSession(existing)
 			if !partial && (existing.Context() == nil || existing.Context().Err() == nil) {
 				plog.G(ctx).Infof("Data plane already established for connection %s", req.ConnectionID)
 				return resp.Send(&rpc.ConnectResponse{ConnectionID: req.ConnectionID})
@@ -59,7 +59,7 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 			if cleanupErr := existing.Cleanup(context.WithoutCancel(ctx)); cleanupErr != nil {
 				return cleanupErr
 			}
-			delete(svr.partialDataSessions, existing)
+			svr.clearPartialDataSession(existing)
 			svr.registry.removeInstance(existing)
 		}
 	}
@@ -108,10 +108,7 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 				// DoConnect may have allocated a partial network stack. Keep that
 				// exact instance for cleanup retry instead of allocating a duplicate.
 				if req.ConnectionID != "" {
-					if svr.partialDataSessions == nil {
-						svr.partialDataSessions = map[handler.Connection]struct{}{}
-					}
-					svr.partialDataSessions[ds] = struct{}{}
+					svr.markPartialDataSession(ds)
 					svr.registry.add(ds, false)
 				}
 			}
@@ -138,4 +135,32 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 	}
 	svr.registry.add(ds, false)
 	return nil
+}
+
+func (svr *Server) isPartialDataSession(connection handler.Connection) bool {
+	svr.partialSessionsMu.Lock()
+	defer svr.partialSessionsMu.Unlock()
+	_, ok := svr.partialDataSessions[connection]
+	return ok
+}
+
+func (svr *Server) markPartialDataSession(connection handler.Connection) {
+	svr.partialSessionsMu.Lock()
+	defer svr.partialSessionsMu.Unlock()
+	if svr.partialDataSessions == nil {
+		svr.partialDataSessions = map[handler.Connection]struct{}{}
+	}
+	svr.partialDataSessions[connection] = struct{}{}
+}
+
+func (svr *Server) clearPartialDataSession(connection handler.Connection) {
+	svr.partialSessionsMu.Lock()
+	delete(svr.partialDataSessions, connection)
+	svr.partialSessionsMu.Unlock()
+}
+
+func (svr *Server) clearPartialDataSessions() {
+	svr.partialSessionsMu.Lock()
+	clear(svr.partialDataSessions)
+	svr.partialSessionsMu.Unlock()
 }

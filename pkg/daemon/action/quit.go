@@ -48,6 +48,7 @@ func (svr *Server) Quit(resp rpc.Daemon_QuitServer) error {
 func (svr *Server) quitRoot(ctx context.Context) error {
 	svr.selectionMu.Lock()
 	connects := svr.registry.takeAll()
+	svr.clearPartialDataSessions()
 	svr.selectionMu.Unlock()
 	var errs []error
 	for _, conn := range connects.Sort() {

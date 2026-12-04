@@ -365,6 +365,7 @@ func cleanupRootConnection(ctx context.Context, svr *Server, connection handler.
 	}
 	svr.selectionMu.Lock()
 	defer svr.selectionMu.Unlock()
+	svr.clearPartialDataSession(connection)
 	svr.registry.removeInstance(connection)
 	svr.registry.resetCurrent(connection.GetConnectionID())
 	return nil

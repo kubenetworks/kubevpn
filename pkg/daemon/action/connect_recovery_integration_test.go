@@ -504,6 +504,38 @@ func TestFinalReviewRootRetainsInitializationCleanupFailure(t *testing.T) {
 	}
 }
 
+func TestFinalReviewSuccessfulRootDisconnectClearsPartialMarker(t *testing.T) {
+	root := &Server{IsSudo: true, LogFile: &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "root-marker.log")}}
+	t.Cleanup(func() { _ = root.LogFile.Close() })
+	cleanupErr := errors.New("partial marker cleanup")
+	var partial *recoveryDataSession
+	root.newDataSession = func(ds *handler.DataSession) handler.DataPlane {
+		partial = &recoveryDataSession{DataSession: ds, doConnectErr: errors.New("partial startup"), cleanupErr: cleanupErr}
+		partial.AddRollbackFunc(func() error { return partial.cleanupErr })
+		return partial
+	}
+	cli := recoveryGRPCClient(t, root)
+	req := &rpc.ConnectRequest{ConnectionID: "partial-marker", Namespace: "default", ManagerNamespace: "default", KubeconfigBytes: actionSyncKubeconfig}
+	if err := finalReviewRootConnect(cli, req); !finalReviewRPCErrorContains(err, cleanupErr) {
+		t.Fatalf("partial Connect error = %v", err)
+	}
+	if _, ok := root.partialDataSessions[partial]; !ok {
+		t.Fatal("partial session marker was not retained")
+	}
+	root.registry.add(&handler.DataSession{ConnectionID: "remaining-marker-test"}, false)
+	partial.cleanupErr = nil
+	connectionID := req.ConnectionID
+	if err := root.Disconnect(&disconnectGraphStream{ctx: context.Background(), req: &rpc.DisconnectRequest{ConnectionID: &connectionID}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := root.partialDataSessions[partial]; ok {
+		t.Fatal("successful direct Disconnect leaked the obsolete partial-session marker")
+	}
+	if current, _ := root.registry.find(connectionID); current != nil {
+		t.Fatal("successful direct Disconnect retained the partial runtime")
+	}
+}
+
 func TestConnectRecovery_RootSerializedReplacement(t *testing.T) {
 	root := &Server{IsSudo: true, LogFile: &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "root.log")}}
 	t.Cleanup(func() { _ = root.LogFile.Close() })
