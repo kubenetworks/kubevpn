@@ -8,10 +8,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
-	"time"
 
 	"google.golang.org/protobuf/proto"
-	"sigs.k8s.io/yaml"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
@@ -80,7 +78,7 @@ func TestPersistence_FutureSchemaVersionFailsClosed(t *testing.T) {
 	}
 }
 
-func TestPersistence_PartialRestoreSkipsOrphanReconcile(t *testing.T) {
+func TestPersistence_InvalidLegacyGraphSkipsReplayAndOrphanReconcile(t *testing.T) {
 	saveRestoreDB(t)
 	original := []byte(`{"SecondaryConnect":[{"RequestRaw":"/w=="},` + legacyConnectionJSON + `]}`)
 	writeDBFile(t, original)
@@ -94,8 +92,8 @@ func TestPersistence_PartialRestoreSkipsOrphanReconcile(t *testing.T) {
 
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
-	if len(peer.requests) != 1 {
-		t.Fatalf("valid record should still replay, got %d requests", len(peer.requests))
+	if len(peer.requests) != 0 {
+		t.Fatalf("invalid legacy graph replayed %d requests instead of failing closed", len(peer.requests))
 	}
 	if peer.disconnectCalls != 0 {
 		t.Fatalf("partial restore triggered %d orphan disconnects", peer.disconnectCalls)
@@ -103,89 +101,6 @@ func TestPersistence_PartialRestoreSkipsOrphanReconcile(t *testing.T) {
 	after, err := os.ReadFile(config.GetDBPath())
 	if err != nil || !bytes.Equal(after, original) {
 		t.Fatalf("partial restore rewrote the source DB: %q, err=%v", after, err)
-	}
-}
-
-type blockingRestorePeer struct {
-	rpc.UnimplementedDaemonServer
-	svr           *Server
-	secondStarted chan struct{}
-	releaseSecond chan struct{}
-}
-
-func (p *blockingRestorePeer) Connect(stream rpc.Daemon_ConnectServer) error {
-	req, err := stream.Recv()
-	if err != nil {
-		return err
-	}
-	if req.GetConnectionID() == "b" {
-		close(p.secondStarted)
-		<-p.releaseSecond
-	}
-	raw, err := proto.Marshal(req)
-	if err != nil {
-		return err
-	}
-	p.svr.registry.add(&handler.ConnectOptions{ConnectionID: req.GetConnectionID(), RequestRaw: raw}, true)
-	return stream.Send(&rpc.ConnectResponse{ConnectionID: req.GetConnectionID()})
-}
-
-func (p *blockingRestorePeer) Status(context.Context, *rpc.StatusRequest) (*rpc.StatusResponse, error) {
-	return &rpc.StatusResponse{}, nil
-}
-
-func TestPersistence_ExternalWriteWaitsForCompleteRestore(t *testing.T) {
-	saveRestoreDB(t)
-	peer := &blockingRestorePeer{secondStarted: make(chan struct{}), releaseSecond: make(chan struct{})}
-	log := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "restore-lock.log")}
-	defer log.Close()
-	svr := &Server{LogFile: log}
-	peer.svr = svr
-	client := recoveryGRPCClient(t, peer)
-	svr.GetClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
-	conf := &Config{SchemaVersion: currentConfigSchemaVersion, SecondaryConnect: []*connectionRecord{
-		{RequestRaw: mustMarshalConnectRequest(&rpc.ConnectRequest{Namespace: "a", ConnectionID: "a"})},
-		{RequestRaw: mustMarshalConnectRequest(&rpc.ConnectRequest{Namespace: "b", ConnectionID: "b"})},
-	}}
-	encoded, err := json.Marshal(conf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeDBFile(t, encoded)
-
-	restoreDone := make(chan struct{})
-	go func() {
-		defer close(restoreDone)
-		svr.RestoreAndReconcile(context.Background())
-	}()
-	<-peer.secondStarted
-	externalDone := make(chan error, 1)
-	go func() { externalDone <- svr.OffloadToConfig() }()
-	select {
-	case err := <-externalDone:
-		t.Fatalf("external persistence published a partial registry before restore completed: %v", err)
-	case <-time.After(150 * time.Millisecond):
-	}
-	close(peer.releaseSecond)
-	<-restoreDone
-	if err := <-externalDone; err != nil {
-		t.Fatalf("external persistence after restore: %v", err)
-	}
-
-	data, err := os.ReadFile(config.GetDBPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	jsonData, err := yaml.YAMLToJSON(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var restored Config
-	if err = json.Unmarshal(jsonData, &restored); err != nil {
-		t.Fatal(err)
-	}
-	if len(restored.SecondaryConnect) != 2 {
-		t.Fatalf("final DB contains %d records, want both restored records", len(restored.SecondaryConnect))
 	}
 }
 
@@ -213,7 +128,7 @@ func (p *metadataRestorePeer) Status(context.Context, *rpc.StatusRequest) (*rpc.
 	return &rpc.StatusResponse{}, nil
 }
 
-func TestPersistence_SyncSessionsSurviveReplayAndOffload(t *testing.T) {
+func TestPersistence_SyncSessionsSurviveStoreMigration(t *testing.T) {
 	saveRestoreDB(t)
 	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: "conn", Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: actionSyncKubeconfig})
 	sessionA := &syncRecord{
@@ -272,30 +187,12 @@ func TestPersistence_SyncSessionsSurviveReplayAndOffload(t *testing.T) {
 		}
 	}
 
-	data, err := os.ReadFile(config.GetDBPath())
+	after, err := os.ReadFile(config.GetDBPath())
 	if err != nil {
 		t.Fatal(err)
 	}
-	jsonData, err := yaml.YAMLToJSON(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var restored Config
-	if err = json.Unmarshal(jsonData, &restored); err != nil {
-		t.Fatal(err)
-	}
-	if len(restored.SecondaryConnect) != 1 || !reflect.DeepEqual(restored.SecondaryConnect[0].SyncSessions, []*syncRecord{sessionA, sessionB}) {
-		t.Fatalf("offload erased or reordered sessions: %s", jsonData)
-	}
-	if err = svr.OffloadToConfig(); err != nil {
-		t.Fatal(err)
-	}
-	again, err := os.ReadFile(config.GetDBPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(again, data) {
-		t.Fatal("subsequent offload did not preserve sync metadata")
+	if !bytes.Equal(after, encoded) {
+		t.Fatal("Store migration rewrote the legacy source")
 	}
 }
 
@@ -322,34 +219,10 @@ func restoreSyncRecordForTest(t *testing.T, record *connectionRecord) (*Server, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("Store recovery rewrote the legacy source")
+	}
 	return svr, before, after
-}
-
-func decodePersistedConfig(t *testing.T, data []byte) Config {
-	t.Helper()
-	jsonData, err := yaml.YAMLToJSON(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var conf Config
-	if err = json.Unmarshal(jsonData, &conf); err != nil {
-		t.Fatal(err)
-	}
-	return conf
-}
-
-func assertSecondOffloadStable(t *testing.T, svr *Server, first []byte) {
-	t.Helper()
-	if err := svr.OffloadToConfig(); err != nil {
-		t.Fatal(err)
-	}
-	second, err := os.ReadFile(config.GetDBPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(first, second) {
-		t.Fatal("second offload did not preserve replayed sync metadata")
-	}
 }
 
 func assertHistoricalMetadata(t *testing.T, control *handler.ConnectOptions, historical *syncRecord) {
@@ -374,7 +247,7 @@ func assertHistoricalMetadata(t *testing.T, control *handler.ConnectOptions, his
 	}
 }
 
-func TestPersistence_HistoricalSyncSurvivesReplayAndOffload(t *testing.T) {
+func TestPersistence_HistoricalSyncSurvivesStoreMigration(t *testing.T) {
 	historical := &syncRecord{
 		WorkloadNamespace: "work", ManagerNamespace: "manager", Headers: map[string]string{"version": "v1"},
 		Workloads: []string{"deployments/z", "deployments/a"}, ExtraRouteInfo: routeRecord{ExtraCIDR: []string{"10.3.0.0/16"}, ExtraDomain: []string{"sync.test"}, ExtraNodeIP: true},
@@ -382,7 +255,7 @@ func TestPersistence_HistoricalSyncSurvivesReplayAndOffload(t *testing.T) {
 		OriginKubeconfigPath: "/sync/config", LocalDir: "/local", RemoteDir: "/remote",
 	}
 	record := &connectionRecord{ConnectionID: "conn", OwnerID: "owner", ManagerNamespace: "manager", WorkloadNamespace: "work", Sync: historical}
-	svr, _, after := restoreSyncRecordForTest(t, record)
+	svr, _, _ := restoreSyncRecordForTest(t, record)
 	connection, _ := svr.registry.find("conn")
 	control := connection.(*handler.ConnectOptions)
 	if sessions := control.GetSyncSessions(); len(sessions) != len(historical.Workloads) {
@@ -390,22 +263,13 @@ func TestPersistence_HistoricalSyncSurvivesReplayAndOffload(t *testing.T) {
 	}
 	assertHistoricalMetadata(t, control, historical)
 
-	persisted := decodePersistedConfig(t, after)
-	if len(persisted.SecondaryConnect) != 1 || persisted.SecondaryConnect[0].Sync != nil || len(persisted.SecondaryConnect[0].SyncSessions) != 2 {
-		t.Fatalf("historical sync was not converted to independent sessions: %+v", persisted.SecondaryConnect)
-	}
-	byID := make(map[string]*syncRecord)
-	for _, sync := range persisted.SecondaryConnect[0].SyncSessions {
-		byID[sync.SessionID] = sync
-	}
+	stored := svr.resources.Snapshot()
 	for _, source := range historical.Workloads {
-		got := byID[lifecycle.StableID("conn", source)]
-		if got == nil || !reflect.DeepEqual(got.Workloads, []string{source}) || !reflect.DeepEqual(got.TargetWorkloadNames, map[string]string{source: historical.TargetWorkloadNames[source]}) ||
-			!reflect.DeepEqual(got.Headers, historical.Headers) || got.LocalDir != historical.LocalDir || got.RemoteDir != historical.RemoteDir {
-			t.Fatalf("offloaded historical source %s=%+v", source, got)
+		key := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: lifecycle.StableID("conn", source)}
+		if record := stored.Resources[key]; record == nil || record.Phase != lifecycle.PhaseActive || len(record.DomainRef.Payload) == 0 {
+			t.Fatalf("historical source %s lost its Store ownership record: %+v", source, record)
 		}
 	}
-	assertSecondOffloadStable(t, svr, after)
 }
 
 func TestPersistence_MixedHistoricalAndIdentifiedSyncSurvivesReplay(t *testing.T) {
@@ -418,7 +282,7 @@ func TestPersistence_MixedHistoricalAndIdentifiedSyncSurvivesReplay(t *testing.T
 		TargetWorkloadNames: map[string]string{"deployments/new": "deployments/new-sync"}, LocalDir: "/new/local", RemoteDir: "/new/remote",
 	}
 	record := &connectionRecord{ConnectionID: "conn", OwnerID: "owner", ManagerNamespace: "manager", WorkloadNamespace: "work", Sync: historical, SyncSessions: []*syncRecord{identified}}
-	svr, _, after := restoreSyncRecordForTest(t, record)
+	svr, _, _ := restoreSyncRecordForTest(t, record)
 	connection, _ := svr.registry.find("conn")
 	control := connection.(*handler.ConnectOptions)
 	assertHistoricalMetadata(t, control, historical)
@@ -429,14 +293,16 @@ func TestPersistence_MixedHistoricalAndIdentifiedSyncSurvivesReplay(t *testing.T
 	if sessions["session-new"].GetFactory() == nil || sessions["session-new"].GetClientset() == nil || sessions["session-new"].GetSyncthingGUIAddr() != "" {
 		t.Fatal("mixed replay did not rebuild deletion ownership without Syncthing")
 	}
-	persisted := decodePersistedConfig(t, after)
-	if len(persisted.SecondaryConnect) != 1 || len(persisted.SecondaryConnect[0].SyncSessions) != 2 {
-		t.Fatalf("mixed offload dropped old or new metadata: %+v", persisted.SecondaryConnect)
+	stored := svr.resources.Snapshot()
+	for _, id := range []string{lifecycle.StableID("conn", historical.Workloads[0]), "session-new"} {
+		key := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: id}
+		if record := stored.Resources[key]; record == nil || record.Phase != lifecycle.PhaseActive {
+			t.Fatalf("mixed migration lost Store session %s", id)
+		}
 	}
-	assertSecondOffloadStable(t, svr, after)
 }
 
-func TestPersistence_AmbiguousSyncReplayDoesNotOffload(t *testing.T) {
+func TestPersistence_AmbiguousLegacySyncFailsMigration(t *testing.T) {
 	legacyID := lifecycle.StableID("conn", "deployments/old")
 	tests := []struct {
 		name   string
@@ -466,12 +332,11 @@ func TestPersistence_AmbiguousSyncReplayDoesNotOffload(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			svr, before, after := restoreSyncRecordForTest(t, tt.record)
 			if !bytes.Equal(before, after) {
-				t.Fatal("ambiguous restore automatically offloaded and erased persisted metadata")
+				t.Fatal("ambiguous migration rewrote persisted metadata")
 			}
 			connection, _ := svr.registry.find("conn")
-			control := connection.(*handler.ConnectOptions)
-			if sessions := control.GetSyncSessions(); len(sessions) != 0 {
-				t.Fatalf("ambiguous restore published partial metadata: %v", sessions)
+			if connection != nil {
+				t.Fatal("ambiguous legacy graph was replayed instead of failing closed")
 			}
 		})
 	}

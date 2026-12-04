@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"time"
 
+	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/resourceadapter"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/dns"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
 // Quit handles the Quit RPC, attempting every connection cleanup before stopping
@@ -117,13 +118,7 @@ func (svr *Server) quitUser(ctx context.Context) error {
 	}
 
 	if resources != nil {
-		referenced := map[string]struct{}{}
-		for key, record := range resources.Snapshot().Resources {
-			if key.Kind == lifecycle.KindTempKubeconfig && record.Phase != lifecycle.PhaseRemoved && record.ObjectRef.Path != "" {
-				referenced[filepath.Clean(record.ObjectRef.Path)] = struct{}{}
-			}
-		}
-		if err := util.CleanupUnreferencedTempKubeConfigFiles(referenced); err != nil {
+		if err := sweepTempKubeconfigFiles(ctx, resources, time.Now(), true); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -133,14 +128,24 @@ func (svr *Server) quitUser(ctx context.Context) error {
 		if err := svr.CleanupConfig(); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
-	} else {
-		// Preserve a legacy retry snapshot even when the lifecycle Store cannot be
-		// opened. Completed connections are excluded by OffloadToConfig.
-		if err := svr.OffloadToConfig(); err != nil {
-			errs = append(errs, err)
-		}
 	}
 	return errors.Join(errs...)
+}
+
+const tempKubeconfigMaxAge = 24 * time.Hour
+
+func sweepTempKubeconfigFiles(ctx context.Context, resources *lifecycle.Manager, now time.Time, forceUnreferenced bool) error {
+	if resources == nil {
+		return nil
+	}
+	references, err := resourceadapter.TempFileReferences(resources.Snapshot())
+	if err != nil {
+		return err
+	}
+	reaper := resourceadapter.TempFileReaper{
+		Dir: config.GetTempPath(), References: references, MaxAge: tempKubeconfigMaxAge,
+	}
+	return reaper.Sweep(ctx, now, forceUnreferenced)
 }
 
 func (svr *Server) cancelDaemon() {

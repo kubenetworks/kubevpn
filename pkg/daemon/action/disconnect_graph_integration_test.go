@@ -1,6 +1,7 @@
 package action
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,7 +25,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
-	"sigs.k8s.io/yaml"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
@@ -97,11 +97,12 @@ func TestDisconnectKeepsDataPlaneWhenRouteCleanupFails(t *testing.T) {
 	}
 }
 
-func TestDisconnectGraphAllPersistsPartialSuccess(t *testing.T) {
+func TestDisconnectGraphAllPersistsPartialSuccessWithoutLegacyWrite(t *testing.T) {
 	env := newConnectedSyncEnv(t, "conn-a")
 	failedRoute := env.addConnectionForPartialDisconnect("conn-b")
 	env.Adapters.SetDeleteErrorFor(lifecycle.KindSyncRoute, failedRoute.ID, errors.New("conn-b route cleanup failed"))
-	if err := env.svr.OffloadToConfig(); err != nil {
+	legacy := []byte("legacy migration source must remain unchanged")
+	if err := os.WriteFile(config.GetDBPath(), legacy, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -117,9 +118,9 @@ func TestDisconnectGraphAllPersistsPartialSuccess(t *testing.T) {
 	if got := env.ResourcePhase(lifecycle.KindConnection, "conn-b"); got != lifecycle.PhaseCleanupPending {
 		t.Fatalf("failed connection phase = %s, want CleanupPending", got)
 	}
-	ids := persistedConnectionIDs(t)
-	if slices.Contains(ids, "conn-a") || !slices.Contains(ids, "conn-b") {
-		t.Fatalf("legacy persisted connections = %v, want only failed conn-b", ids)
+	content, err := os.ReadFile(config.GetDBPath())
+	if err != nil || !bytes.Equal(content, legacy) {
+		t.Fatalf("disconnect rewrote the legacy database: %q, %v", content, err)
 	}
 }
 
@@ -700,28 +701,6 @@ func (e *disconnectGraphEnv) addConnectionForPartialDisconnect(connectionID stri
 		e.t.Fatal(err)
 	}
 	return routeKey
-}
-
-func persistedConnectionIDs(t *testing.T) []string {
-	t.Helper()
-	content, err := os.ReadFile(config.GetDBPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	jsonContent, err := yaml.YAMLToJSON(content)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var persisted Config
-	if err = json.Unmarshal(jsonContent, &persisted); err != nil {
-		t.Fatal(err)
-	}
-	ids := make([]string, 0, len(persisted.SecondaryConnect))
-	for _, record := range persisted.SecondaryConnect {
-		ids = append(ids, record.ConnectionID)
-	}
-	slices.Sort(ids)
-	return ids
 }
 
 func resourceKeyPointer(key lifecycle.ResourceKey) *lifecycle.ResourceKey { return &key }

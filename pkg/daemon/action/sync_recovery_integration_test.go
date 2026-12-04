@@ -81,9 +81,19 @@ current-context: context
 	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: actionSyncConnectionID}
 	managerKey := lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager}
 	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: actionSyncConnectionID}
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: actionSyncConnectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: string(env.kubeconfig)})
+	connectionPayload, err := json.Marshal(lifecyclestore.ConnectionPayload{
+		RequestRaw: raw, ConnectionID: actionSyncConnectionID, ManagerNamespace: "manager", WorkloadNamespace: "work", OwnerID: "owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := env.store.Update(func(state *lifecycle.State) error {
 		state.Resources[managerKey] = &lifecycle.ResourceRecord{Key: managerKey, Scope: lifecycle.ScopeCluster, Phase: lifecycle.PhaseActive}
-		state.Resources[connectionKey] = &lifecycle.ResourceRecord{Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, Phase: lifecycle.PhaseActive}
+		state.Resources[connectionKey] = &lifecycle.ResourceRecord{
+			Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, Phase: lifecycle.PhaseActive,
+			DomainRef: lifecycle.DomainRef{Type: "connection", Version: 1, Payload: connectionPayload},
+		}
 		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive}
 		return nil
 	}); err != nil {
@@ -108,7 +118,6 @@ current-context: context
 		lifecycle.KindSyncClone:   resourceadapter.SyncCloneAdapter{Hooks: hooks},
 		lifecycle.KindSyncRoute:   resourceadapter.SyncRouteAdapter{Hooks: hooks},
 	})
-	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: actionSyncConnectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: string(env.kubeconfig)})
 	env.control = &handler.ConnectOptions{ConnectionID: actionSyncConnectionID, ManagerNamespace: "manager", WorkloadNamespace: "work", OwnerID: "owner", RequestRaw: raw}
 	env.svr = env.newServer(env.control)
 	return env
@@ -139,31 +148,14 @@ func (e *syncRecoveryEnv) unsync(workloads ...string) error {
 
 func (e *syncRecoveryEnv) restartWithoutSyncthing() {
 	e.t.Helper()
-	if err := e.svr.OffloadToConfig(); err != nil {
-		e.t.Fatal(err)
-	}
 	e.restartFromPersistedState()
 }
 
 func (e *syncRecoveryEnv) restartStoreOnly() {
 	e.t.Helper()
-	if err := e.svr.OffloadToConfig(); err != nil {
+	if err := os.Remove(config.GetDBPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		e.t.Fatal(err)
 	}
-	data, err := os.ReadFile(config.GetDBPath())
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	conf := decodePersistedConfig(e.t, data)
-	for _, record := range conf.SecondaryConnect {
-		record.Sync = nil
-		record.SyncSessions = nil
-	}
-	encoded, err := json.Marshal(&conf)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	writeDBFile(e.t, encoded)
 	e.restartFromPersistedState()
 }
 
@@ -358,21 +350,6 @@ func (e *syncRecoveryEnv) eventsSnapshot() []string {
 	return slices.Clone(e.events)
 }
 
-type recoveryRouteController struct {
-	env *syncRecoveryEnv
-}
-
-func (r *recoveryRouteController) GetOwnerID() string { return "owner" }
-func (r *recoveryRouteController) LeaveResource(_ context.Context, resources []handler.Resources, _ string) error {
-	for _, resource := range resources {
-		r.env.mu.Lock()
-		delete(r.env.routes, resource.Workload)
-		r.env.mu.Unlock()
-		r.env.record("delete-route:" + resource.Workload)
-	}
-	return nil
-}
-
 func TestSyncRecoveryRetainsCloneDeletionOwnership(t *testing.T) {
 	env := newSyncRecoveryEnv(t)
 	if err := env.sync("deployments/a", "deployments/b"); err != nil {
@@ -424,11 +401,11 @@ func TestSyncRecoveryRetainsCloneDeletionOwnership(t *testing.T) {
 		t.Fatal("unsync A affected B")
 	}
 
-	optionsB := env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/b")]
-	optionsB.SetRouteController(&recoveryRouteController{env: env})
-	cleanupConnection(context.Background(), env.control)
+	if err := env.unsync("deployments/b"); err != nil {
+		t.Fatal(err)
+	}
 	if env.sessionCount() != 0 || env.cloneExists("deployments/b") || env.routeExists("deployments/b") {
-		t.Fatal("temporary disconnect bridge did not clean remaining session B")
+		t.Fatal("Manager did not clean remaining session B")
 	}
 }
 
@@ -503,8 +480,9 @@ func TestSyncRecoveryCanonicalLegacyCloneRefWithoutCloneChild(t *testing.T) {
 	if got := options.TargetWorkloadNames["deployments/a"]; got != "deployments/a-sync" {
 		t.Fatalf("normalized clone target=%q", got)
 	}
-	options.SetRouteController(&recoveryRouteController{env: env})
-	cleanupConnection(context.Background(), env.control)
+	if err := env.unsync("deployments/a"); err != nil {
+		t.Fatal(err)
+	}
 	if env.cloneExists("deployments/a") || env.sessionCount() != 0 {
 		t.Fatal("legacy CloneRef cleanup did not delete the actual clone")
 	}
@@ -670,13 +648,23 @@ current-context: context
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
 	objectRef := lifecycle.ObjectRef{Namespace: "work", Name: "a-sync", UID: "clone-uid", Path: "deployments/a-sync"}
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: connectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: kubeconfig})
+	connectionPayload, err := json.Marshal(lifecyclestore.ConnectionPayload{
+		RequestRaw: raw, ConnectionID: connectionID, ManagerNamespace: "manager", WorkloadNamespace: "work", OwnerID: "owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	store, err := lifecyclestore.Open(config.GetLifecycleStorePath())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = store.Update(func(state *lifecycle.State) error {
 		state.Resources[managerKey] = &lifecycle.ResourceRecord{Key: managerKey, Scope: lifecycle.ScopeCluster, Phase: lifecycle.PhaseActive}
-		state.Resources[connectionKey] = &lifecycle.ResourceRecord{Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, Phase: lifecycle.PhaseActive}
+		state.Resources[connectionKey] = &lifecycle.ResourceRecord{
+			Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, Phase: lifecycle.PhaseActive,
+			DomainRef: lifecycle.DomainRef{Type: "connection", Version: 1, Payload: connectionPayload},
+		}
 		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive}
 		state.Resources[sessionKey] = &lifecycle.ResourceRecord{Key: sessionKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: lifecycle.DomainRef{Type: "sync", Version: 1, Payload: payload}}
 		state.Resources[cloneKey] = &lifecycle.ResourceRecord{Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: &sessionKey, Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: lifecycle.DomainRef{Type: "sync", Version: 1, Payload: payload}, ObjectRef: objectRef}
@@ -685,7 +673,6 @@ current-context: context
 	}); err != nil {
 		t.Fatal(err)
 	}
-	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: connectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: kubeconfig})
 	encoded, err := json.Marshal(&Config{SchemaVersion: currentConfigSchemaVersion, SecondaryConnect: []*connectionRecord{{ConnectionID: connectionID, OwnerID: "owner", RequestRaw: raw}}})
 	if err != nil {
 		t.Fatal(err)

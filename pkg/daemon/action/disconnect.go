@@ -20,19 +20,6 @@ import (
 
 // Disconnect handles the Disconnect RPC, tearing down VPN tunnel(s).
 func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
-	graphRemovalSucceeded := false
-	if !svr.IsSudo {
-		defer func() {
-			// A partial --all success must still remove completed connections from
-			// legacy replay state. Failed graphs remain registered and persisted.
-			if err == nil || graphRemovalSucceeded {
-				if persistErr := svr.OffloadToConfig(); persistErr != nil {
-					plog.G(resp.Context()).Errorf("Failed to persist connections: %v", persistErr)
-				}
-			}
-		}()
-	}
-
 	req, err := resp.Recv()
 	if err != nil {
 		return err
@@ -101,7 +88,6 @@ func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
 		if finishErr := svr.finishConnectionGraphRemoval(id); finishErr != nil {
 			errs = append(errs, finishErr)
 		}
-		graphRemovalSucceeded = true
 	}
 	if err = errors.Join(errs...); err != nil {
 		return err

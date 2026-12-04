@@ -60,7 +60,13 @@ func (svr *Server) LoadFromConfig(ctx context.Context) error {
 	if conf.SchemaVersion < 0 || conf.SchemaVersion > currentConfigSchemaVersion {
 		return fmt.Errorf("unsupported persisted schema version %d", conf.SchemaVersion)
 	}
-	if len(conf.SecondaryConnect) == 0 {
+	return svr.restoreConnectionRecords(ctx, conf.SecondaryConnect)
+}
+
+// restoreConnectionRecords replays validated records through the existing Connect
+// stream. It is shared by the legacy compatibility reader and Store v2 recovery.
+func (svr *Server) restoreConnectionRecords(ctx context.Context, records []*connectionRecord) error {
+	if len(records) == 0 {
 		return nil
 	}
 	type restoreRequest struct {
@@ -69,7 +75,7 @@ func (svr *Server) LoadFromConfig(ctx context.Context) error {
 	}
 	var restoreErrors []error
 	var requests []restoreRequest
-	for i, c := range conf.SecondaryConnect {
+	for i, c := range records {
 		if c == nil {
 			restoreErrors = append(restoreErrors, fmt.Errorf("decode connection %d: empty record", i))
 			continue
@@ -79,7 +85,7 @@ func (svr *Server) LoadFromConfig(ctx context.Context) error {
 			continue
 		}
 		var req rpc.ConnectRequest
-		if err = proto.Unmarshal(c.RequestRaw, &req); err != nil {
+		if err := proto.Unmarshal(c.RequestRaw, &req); err != nil {
 			restoreErrors = append(restoreErrors, fmt.Errorf("decode connection %d: %w", i, err))
 			continue
 		}
@@ -89,6 +95,7 @@ func (svr *Server) LoadFromConfig(ctx context.Context) error {
 		return errors.Join(restoreErrors...)
 	}
 	var client rpc.DaemonClient
+	var err error
 	for ctx.Err() == nil {
 		_, err = svr.GetClient(true)
 		if err != nil {
@@ -113,7 +120,7 @@ func (svr *Server) LoadFromConfig(ctx context.Context) error {
 	for _, request := range requests {
 		i := request.index
 		req := request.req
-		c := conf.SecondaryConnect[i]
+		c := records[i]
 		var resp rpc.Daemon_ConnectClient
 		resp, err = client.Connect(restoreCtx)
 		if err != nil {
@@ -138,6 +145,38 @@ func (svr *Server) LoadFromConfig(ctx context.Context) error {
 		}
 	}
 	return errors.Join(restoreErrors...)
+}
+
+// restoreConnectionsFromStore replays the validated v2 graph directly. Legacy
+// files are migration input only and are never needed after the Store is opened.
+func (svr *Server) restoreConnectionsFromStore(ctx context.Context, state lifecycle.State) error {
+	records := make([]*connectionRecord, 0)
+	for _, key := range state.SortedKeys() {
+		if key.Kind != lifecycle.KindConnection {
+			continue
+		}
+		record := state.Resources[key]
+		if record == nil || record.Phase == lifecycle.PhaseRemoved {
+			continue
+		}
+		if len(record.DomainRef.Payload) == 0 {
+			return fmt.Errorf("restore connection %s: missing connection payload", key.ID)
+		}
+		var payload lifecyclestore.ConnectionPayload
+		if err := json.Unmarshal(record.DomainRef.Payload, &payload); err != nil {
+			return fmt.Errorf("restore connection %s: %w", key.ID, err)
+		}
+		if payload.ConnectionID != "" && payload.ConnectionID != key.ID {
+			return fmt.Errorf("restore connection %s: payload identifies %s", key.ID, payload.ConnectionID)
+		}
+		records = append(records, &connectionRecord{
+			RequestRaw: bytes.Clone(payload.RequestRaw), ManagerNamespace: payload.ManagerNamespace,
+			WorkloadNamespace: payload.WorkloadNamespace, OriginKubeconfigPath: payload.OriginKubeconfigPath,
+			ExtraRouteInfo: routeRecord{ExtraCIDR: slices.Clone(payload.ExtraRouteInfo.ExtraCIDR), ExtraDomain: slices.Clone(payload.ExtraRouteInfo.ExtraDomain), ExtraNodeIP: payload.ExtraRouteInfo.ExtraNodeIP},
+			Image:          payload.Image, ImagePullSecretName: payload.ImagePullSecretName, OwnerID: payload.OwnerID, ConnectionID: key.ID,
+		})
+	}
+	return svr.restoreConnectionRecords(ctx, records)
 }
 
 // restoreSyncMetadata reattaches persisted sync configuration without starting
@@ -267,6 +306,28 @@ func (svr *Server) restoreSyncRuntimes(ctx context.Context) error {
 		}
 		control.SetSyncSession(key.ID, options)
 		svr.setSyncRuntime(key.ID, runtime)
+		if clone == nil && !payload.CloneRef.IsZero() {
+			cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: key.ID}
+			cloneRef := payload.CloneRef
+			if target := options.TargetWorkloadNames[payload.Source]; cloneRef.Path == "" && target != "" {
+				cloneRef = syncCloneReference(payload.WorkloadNamespace, target).ObjectRef
+				cloneRef.UID = payload.CloneRef.UID
+			}
+			if err = svr.resourceStore.Update(func(state *lifecycle.State) error {
+				if state.Resources[cloneKey] != nil {
+					return nil
+				}
+				owner := key
+				state.Resources[cloneKey] = &lifecycle.ResourceRecord{
+					Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: &owner, Phase: lifecycle.PhaseActive,
+					Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, ObjectRef: cloneRef,
+					DomainRef: lifecycle.DomainRef{Type: record.DomainRef.Type, Version: record.DomainRef.Version, Payload: bytes.Clone(record.DomainRef.Payload)},
+				}
+				return nil
+			}); err != nil {
+				errs = append(errs, fmt.Errorf("restore legacy clone record for sync session %s: %w", key.ID, err))
+			}
+		}
 	}
 
 	connections, _ := svr.registry.snapshot()
@@ -388,10 +449,10 @@ func (svr *Server) RestoreAndReconcile(ctx context.Context) {
 	// write. External Connect/Disconnect persistence must not publish a partial
 	// registry while records are still being replayed.
 	svr.persistMu.Lock()
-	loadErr := svr.LoadFromConfig(ctx)
+	resources, loadErr := svr.lifecycleResources()
 	var recoverErr error
 	if loadErr == nil {
-		_, loadErr = svr.lifecycleResources()
+		loadErr = svr.restoreConnectionsFromStore(ctx, resources.Snapshot())
 	}
 	if loadErr == nil {
 		loadErr = svr.restoreCurrentConnection()
@@ -402,10 +463,6 @@ func (svr *Server) RestoreAndReconcile(ctx context.Context) {
 	if loadErr == nil {
 		recoverErr = svr.recoverSyncResources(ctx)
 	}
-	var persistErr error
-	if loadErr == nil {
-		persistErr = svr.offloadToConfigLocked()
-	}
 	svr.persistMu.Unlock()
 	if loadErr != nil {
 		plog.G(ctx).Errorf("Failed to restore persisted resources; skipping recovery and root reconciliation: %v", loadErr)
@@ -414,8 +471,8 @@ func (svr *Server) RestoreAndReconcile(ctx context.Context) {
 	if recoverErr != nil {
 		plog.G(ctx).Errorf("Failed to converge recovered sync resources: %v", recoverErr)
 	}
-	if persistErr != nil {
-		plog.G(ctx).Errorf("Failed to persist restored connections: %v", persistErr)
+	if err := sweepTempKubeconfigFiles(ctx, resources, time.Now(), false); err != nil {
+		plog.G(ctx).Errorf("Failed to sweep stale temporary kubeconfigs: %v", err)
 	}
 	svr.ReconcileSudoConnections(ctx)
 }
@@ -495,40 +552,6 @@ func (svr *Server) reapSudoConnection(ctx context.Context, cli rpc.DaemonClient,
 		return err
 	}
 	return grpcutil.PrintGRPCStream[rpc.DisconnectResponse](ctx, stream, svr.LogFile)
-}
-
-// OffloadToConfig persists the current connection state to disk for later restoration.
-func (svr *Server) OffloadToConfig() error {
-	if svr.IsSudo {
-		return nil
-	}
-	svr.persistMu.Lock()
-	defer svr.persistMu.Unlock()
-	return svr.offloadToConfigLocked()
-}
-
-func (svr *Server) offloadToConfigLocked() error {
-	connections, _ := svr.registry.snapshot()
-	conns := make([]*connectionRecord, 0, len(connections))
-	for _, c := range connections {
-		if co, ok := c.(*handler.ConnectOptions); ok {
-			conns = append(conns, recordConnection(co))
-		}
-	}
-
-	conf := &Config{
-		SchemaVersion:    currentConfigSchemaVersion,
-		SecondaryConnect: conns,
-	}
-	jsonConf, err := json.Marshal(conf)
-	if err != nil {
-		return err
-	}
-	yamlConf, err := yaml.JSONToYAML(jsonConf)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomically(config.GetDBPath(), yamlConf, config.FileModePrivateFile)
 }
 
 // CleanupConfig removes the user daemon's persisted configuration file from disk.

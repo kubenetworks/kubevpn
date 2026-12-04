@@ -33,9 +33,9 @@ func TestCleanupConnection_NoSync(t *testing.T) {
 	}
 }
 
-// TestCleanupConnection_WithSync verifies that both Sync.Cleanup and
-// ConnectOptions.Cleanup are called when Sync is non-nil.
-func TestCleanupConnection_WithSync(t *testing.T) {
+// TestCleanupConnection_DoesNotOwnSyncSessions verifies that sync cleanup remains
+// exclusively with the lifecycle Manager rather than running as a second side path.
+func TestCleanupConnection_DoesNotOwnSyncSessions(t *testing.T) {
 	var connCleanupRan atomic.Bool
 	var syncCleanupRan atomic.Bool
 
@@ -52,16 +52,18 @@ func TestCleanupConnection_WithSync(t *testing.T) {
 		return nil
 	})
 
-	cleanupConnection(context.Background(), conn)
+	if err := cleanupConnection(context.Background(), conn); err != nil {
+		t.Fatal(err)
+	}
 
-	if !syncCleanupRan.Load() {
-		t.Fatal("expected SyncOptions.Cleanup to run (sync rollback func was not called)")
+	if syncCleanupRan.Load() {
+		t.Fatal("cleanupConnection independently ran SyncOptions.Cleanup")
 	}
 	if !connCleanupRan.Load() {
 		t.Fatal("expected ConnectOptions.Cleanup to run (conn rollback func was not called)")
 	}
-	if got := len(conn.GetSyncSessions()); got != 0 {
-		t.Fatalf("successful sync cleanup retained %d sessions", got)
+	if got := conn.GetSyncSessions()["test"]; got != syncOpts {
+		t.Fatal("cleanupConnection discarded Manager-owned sync metadata")
 	}
 }
 
@@ -77,7 +79,7 @@ func (f *failingCleanupRouteController) LeaveResource(_ context.Context, resourc
 	return nil
 }
 
-func TestCleanupConnection_RetainsOnlyFailedSyncSession(t *testing.T) {
+func TestCleanupConnection_LeavesAllSyncSessionsForManager(t *testing.T) {
 	conn := &handler.ConnectOptions{}
 	failed := &handler.SyncOptions{Workloads: []string{"deployments/a"}}
 	failed.SetRouteController(&failingCleanupRouteController{failSource: "deployments/a"})
@@ -86,11 +88,13 @@ func TestCleanupConnection_RetainsOnlyFailedSyncSession(t *testing.T) {
 	conn.SetSyncSession("session-a", failed)
 	conn.SetSyncSession("session-b", succeeded)
 
-	cleanupConnection(context.Background(), conn)
+	if err := cleanupConnection(context.Background(), conn); err != nil {
+		t.Fatal(err)
+	}
 
 	sessions := conn.GetSyncSessions()
-	if len(sessions) != 1 || sessions["session-a"] != failed || sessions["session-b"] != nil {
-		t.Fatalf("cleanup bridge retained the wrong sessions: %v", sessions)
+	if len(sessions) != 2 || sessions["session-a"] != failed || sessions["session-b"] != succeeded {
+		t.Fatalf("cleanupConnection mutated Manager-owned sessions: %v", sessions)
 	}
 }
 
@@ -126,16 +130,16 @@ func (c *cleanupErrorProxyController) Cleanup(context.Context) error {
 	return c.controlErr
 }
 
-func TestCleanupConnectionReturnsSyncAndControlErrors(t *testing.T) {
+func TestCleanupConnectionReturnsOnlyControlError(t *testing.T) {
 	syncErr := errors.New("sync cleanup")
 	controlErr := errors.New("control cleanup")
 	conn := newFakeProxyController(syncErr, controlErr)
 
 	err := cleanupConnection(context.Background(), conn)
-	if !errors.Is(err, syncErr) || !errors.Is(err, controlErr) {
-		t.Fatalf("joined error = %v, want sync and control errors", err)
+	if !errors.Is(err, controlErr) || errors.Is(err, syncErr) {
+		t.Fatalf("cleanup error = %v, want only the control error", err)
 	}
 	if len(conn.sessions) != 1 {
-		t.Fatal("failed sync session must remain available for retry")
+		t.Fatal("Manager-owned sync session must remain available")
 	}
 }

@@ -1,6 +1,7 @@
 package action
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -239,6 +240,10 @@ func TestUninstallReturnsKubernetesDeletionFailure(t *testing.T) {
 
 func TestQuitAttemptsEveryGraphAndPreservesRetryState(t *testing.T) {
 	env := newConnectedSyncEnv(t, "conn-a")
+	legacy := []byte("legacy migration source")
+	if err := os.WriteFile(config.GetDBPath(), legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	env.AddConnection("conn-b")
 	cloneErr := errors.New("clone delete failed")
 	env.Adapters.SetDeleteError(lifecycle.KindSyncClone, cloneErr)
@@ -292,9 +297,9 @@ func TestQuitAttemptsEveryGraphAndPreservesRetryState(t *testing.T) {
 	if !env.ConnectionCleanupPending("conn-a") {
 		t.Fatal("Quit did not preserve cleanup-pending Store metadata")
 	}
-	ids := persistedConnectionIDs(t)
-	if !slices.Contains(ids, "conn-a") || slices.Contains(ids, "conn-b") {
-		t.Fatalf("legacy retry snapshot=%v, want only failed conn-a", ids)
+	content, readErr := os.ReadFile(config.GetDBPath())
+	if readErr != nil || !bytes.Equal(content, legacy) {
+		t.Fatalf("quit rewrote the legacy database: %q, %v", content, readErr)
 	}
 	if _, err = os.Stat(referencedPath); err != nil {
 		t.Fatalf("referenced temporary file was removed: %v", err)
