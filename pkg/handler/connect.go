@@ -102,7 +102,7 @@ func (c *ConnectOptions) StatusSnapshot(ctx context.Context) (SessionStatus, err
 			continue
 		}
 		status.Syncs = append(status.Syncs, SyncStatus{
-			Workloads: slices.Clone(s.Workloads), Headers: maps.Clone(s.Headers),
+			Workloads: slices.Clone(s.Workloads), RequestWorkloads: slices.Clone(s.RequestWorkloads), Headers: maps.Clone(s.Headers),
 			TargetWorkloadNames: maps.Clone(s.TargetWorkloadNames), SyncthingGUIAddr: s.GetSyncthingGUIAddr(),
 		})
 	}

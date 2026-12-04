@@ -36,6 +36,7 @@ type SessionStatus struct {
 
 type SyncStatus struct {
 	Workloads           []string
+	RequestWorkloads    []string
 	Headers             map[string]string
 	TargetWorkloadNames map[string]string
 	SyncthingGUIAddr    string

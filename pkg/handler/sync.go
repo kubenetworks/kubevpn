@@ -18,9 +18,12 @@ type syncRouteController interface {
 // SyncOptions holds CLI configuration and adapts the daemon session to the sync runtime.
 type SyncOptions struct {
 	K8sClient
-	WorkloadNamespace    string
-	Headers              map[string]string
-	Workloads            []string
+	WorkloadNamespace string
+	Headers           map[string]string
+	Workloads         []string
+	// RequestWorkloads preserves the user's original resource aliases for status
+	// presentation. Workloads remains canonical for runtime and identity operations.
+	RequestWorkloads     []string
 	ExtraRouteInfo       ExtraRouteInfo
 	TargetContainer      string
 	TargetImage          string

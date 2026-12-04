@@ -45,6 +45,7 @@ type SyncOptions struct {
     WorkloadNamespace     string
     Headers               map[string]string
     Workloads             []string
+    RequestWorkloads      []string
     TargetContainer       string
     TargetImage           string
     TargetWorkloadNames   map[string]string // original → clone name
@@ -53,7 +54,7 @@ type SyncOptions struct {
 }
 ```
 
-`SyncOptions` adapts one daemon-managed source session to `internal/syncworkload.Runtime`. Each session has exactly one canonical source workload; the `Workloads` slice retains the existing runtime/CLI shape but contains only that source. The runtime owns the cloned workload, local Syncthing client, and Pod IP tracker. The outer `ProxyController` owns manager route creation/removal. `TargetWorkloadNames` is copied back after `DoSync`, including on failure, and `GetSyncthingGUIAddr` reads runtime status.
+`SyncOptions` adapts one daemon-managed source session to `internal/syncworkload.Runtime`. Each session has exactly one canonical source workload; the `Workloads` slice retains the existing runtime/CLI shape but contains only that source. `RequestWorkloads` preserves the corresponding user-requested resource spelling solely for status presentation, so canonical identity and clone lookups never rewrite the public alias. `TargetWorkloadNames` remains keyed by the canonical source. The runtime owns the cloned workload, local Syncthing client, and Pod IP tracker. The outer `ProxyController` owns manager route creation/removal. `TargetWorkloadNames` is copied back after `DoSync`, including on failure, and `GetSyncthingGUIAddr` reads runtime status.
 
 The manager namespace is already resolved by the outer Connect. Sync does not start another connection and therefore does not propagate a separate manager namespace into the clone.
 

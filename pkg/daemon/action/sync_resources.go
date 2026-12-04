@@ -185,6 +185,7 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 		created[sessionID] = struct{}{}
 	}
 	options := runtime.options
+	options.RequestWorkloads = []string{workload}
 	options.SetRouteController(controller)
 	options.ConnectionID = connectionID
 	options.SyncSessionID = sessionID
@@ -247,7 +248,7 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 
 func newSyncOptions(req *rpc.SyncRequest, canonical string) *handler.SyncOptions {
 	return &handler.SyncOptions{
-		WorkloadNamespace: req.Namespace, Headers: maps.Clone(req.Headers), Workloads: []string{canonical},
+		WorkloadNamespace: req.Namespace, Headers: maps.Clone(req.Headers), Workloads: []string{canonical}, RequestWorkloads: []string{canonical},
 		ExtraRouteInfo: *handler.ParseExtraRouteFromRPC(req.ExtraRoute), OriginKubeconfigPath: req.OriginKubeconfigPath,
 		TargetContainer: req.TargetContainer, TargetImage: req.TargetImage, TargetWorkloadNames: map[string]string{},
 		LocalDir: req.LocalDir, RemoteDir: req.RemoteDir,

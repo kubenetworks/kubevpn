@@ -359,6 +359,9 @@ func syncOptionsFromPayload(payload lifecyclestore.SyncPayload) *handler.SyncOpt
 		TargetContainer: payload.TargetContainer, TargetImage: payload.TargetImage, TargetWorkloadNames: payload.TargetWorkloadNames,
 		OriginKubeconfigPath: payload.OriginKubeconfigPath, LocalDir: payload.LocalDir, RemoteDir: payload.RemoteDir,
 	})
+	if len(payload.Workloads) == 1 {
+		options.RequestWorkloads = slices.Clone(payload.Workloads)
+	}
 	if payload.Source != "" {
 		options.Workloads = []string{payload.Source}
 	}

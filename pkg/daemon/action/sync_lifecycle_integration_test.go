@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/grpc"
 	"gopkg.in/natefinch/lumberjack.v2"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -281,6 +283,138 @@ func (e *actionSyncEnv) syncInNamespace(namespace string, workloads ...string) e
 
 func (e *actionSyncEnv) unsync(workloads ...string) error {
 	return e.svr.Unsync(&actionUnsyncServer{ctx: context.Background(), req: &rpc.UnsyncRequest{Workloads: workloads}})
+}
+
+func initSyncStatusControl(t *testing.T, control *handler.ConnectOptions) {
+	t.Helper()
+	configMap := &corev1.ConfigMap{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "manager", Name: config.ConfigMapPodTrafficManager, ResourceVersion: "1"},
+		Data:       map[string]string{config.KeyEnvoy: "[]"},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		const collection = "/api/v1/namespaces/manager/configmaps"
+		const item = collection + "/" + config.ConfigMapPodTrafficManager
+		switch r.URL.Path {
+		case collection:
+			if r.URL.Query().Get("watch") == "true" {
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				return
+			}
+			_ = json.NewEncoder(w).Encode(&corev1.ConfigMapList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"},
+				ListMeta: metav1.ListMeta{ResourceVersion: "1"}, Items: []corev1.ConfigMap{*configMap},
+			})
+		case item:
+			_ = json.NewEncoder(w).Encode(configMap)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() { server.CloseClientConnections(); server.Close() })
+	kubeconfig := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster:
+    server: %s
+contexts:
+- name: context
+  context:
+    cluster: cluster
+    namespace: work
+current-context: context
+`, server.URL)
+	if err := control.InitClient(util.InitFactoryByBytes([]byte(kubeconfig), "work")); err != nil {
+		t.Fatal(err)
+	}
+	control.ManagerNamespace = "manager"
+	if err := control.EnsureConfigMapSynced(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSyncRPCStatusPreservesRequestedWorkload(t *testing.T) {
+	const canonical = "deployments.apps/authors"
+	for _, requested := range []string{"deploy/authors", canonical} {
+		t.Run(requested, func(t *testing.T) {
+			env := newActionSyncEnv(t)
+			env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+				if source != requested && source != canonical {
+					return "", "", fmt.Errorf("unexpected source %s", source)
+				}
+				return canonical, "uid-authors", nil
+			}
+			if err := env.sync(requested); err != nil {
+				t.Fatal(err)
+			}
+			sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+			options := env.control.GetSyncSessions()[sessionID]
+			if options == nil || !slices.Equal(options.Workloads, []string{canonical}) {
+				t.Fatalf("runtime source is not canonical: %+v", options)
+			}
+			sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+			payload := actionSyncPayload(t, env.manager.Snapshot().Resources[sessionKey])
+			if payload.Source != canonical || !slices.Equal(payload.Workloads, []string{requested}) {
+				t.Fatalf("payload lost canonical or requested source: %+v", payload)
+			}
+
+			initSyncStatusControl(t, env.control)
+			_, syncs, err := buildProxyAndSyncStatus(context.Background(), env.control)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(syncs) != 1 || syncs[0].Workload != requested {
+				t.Fatalf("status workload must preserve request %q: %+v", requested, syncs)
+			}
+			if len(syncs[0].RuleList) != 1 || syncs[0].RuleList[0].DstWorkload != options.TargetWorkloadNames[canonical] {
+				t.Fatalf("canonical source/clone mapping changed: %+v", syncs[0].RuleList)
+			}
+			if requested != canonical {
+				if err = env.sync(canonical); !errors.Is(err, lifecycle.ErrAlreadyExists) {
+					t.Fatalf("canonical alias did not deduplicate the session: %v", err)
+				}
+				if err = env.unsync(requested); err != nil {
+					t.Fatalf("unsync by requested alias: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncRecoveryStatusPreservesRequestedAlias(t *testing.T) {
+	const requested = "deploy/authors"
+	const canonical = "deployments/authors"
+	env := newSyncRecoveryEnv(t)
+	env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+		if source != requested && source != canonical {
+			return "", "", fmt.Errorf("unexpected source %s", source)
+		}
+		return canonical, "uid-authors", nil
+	}
+	if err := env.sync(requested); err != nil {
+		t.Fatal(err)
+	}
+	env.restartWithoutSyncthing()
+	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	options := env.control.GetSyncSessions()[sessionID]
+	if options == nil || !slices.Equal(options.Workloads, []string{canonical}) {
+		t.Fatalf("recovered runtime source is not canonical: %+v", options)
+	}
+	initSyncStatusControl(t, env.control)
+	_, syncs, err := buildProxyAndSyncStatus(context.Background(), env.control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syncs) != 1 || syncs[0].Workload != requested {
+		t.Fatalf("recovered status lost requested alias %q: %+v", requested, syncs)
+	}
+	if err = env.unsync(requested); err != nil {
+		t.Fatalf("recovered unsync by requested alias: %v", err)
+	}
 }
 
 func TestSyncRPCMultipleSourcesDuplicateAndSelectiveUnsync(t *testing.T) {

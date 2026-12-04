@@ -395,9 +395,13 @@ func buildProxyAndSyncStatus(ctx context.Context, connect handler.Connection) ([
 		for _, workload := range sync.Workloads {
 			rules = append(rules, &rpc.SyncRule{Headers: sync.Headers, DstWorkload: sync.TargetWorkloadNames[workload]})
 		}
+		presented := sync.RequestWorkloads
+		if len(presented) == 0 {
+			presented = sync.Workloads
+		}
 		syncList = append(syncList, &rpc.Sync{
 			ConnectionID: connectionID, Cluster: cluster, Kubeconfig: kubeconfig, Namespace: namespace,
-			Workload: strings.Join(sync.Workloads, ","), SyncthingGUIAddr: sync.SyncthingGUIAddr, RuleList: rules,
+			Workload: strings.Join(presented, ","), SyncthingGUIAddr: sync.SyncthingGUIAddr, RuleList: rules,
 		})
 	}
 
