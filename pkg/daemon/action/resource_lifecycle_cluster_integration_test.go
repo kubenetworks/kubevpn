@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/docker/docker/api/types/network"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -84,6 +86,53 @@ users:
 	}
 }
 
+func TestClusterDockerNetworkPreflight(t *testing.T) {
+	tests := []struct {
+		name    string
+		inspect network.Inspect
+		err     error
+		want    string
+	}{
+		{name: "confirmed absent", err: errors.New("network kubevpn-traffic-manager not found")},
+		{name: "already exists", inspect: network.Inspect{Name: config.ConfigMapPodTrafficManager}, want: "pre-existing Docker network"},
+		{name: "daemon unavailable", err: fmt.Errorf("docker unavailable: %w", config.ErrDockerDaemonNotRunning), want: "refusing to run production Uninstall"},
+		{name: "unknown failure", err: errors.New("permission denied"), want: "refusing to run production Uninstall"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateClusterDockerPreflight(test.inspect, test.err)
+			if test.want == "" && err != nil {
+				t.Fatalf("preflight failed: %v", err)
+			}
+			if test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
+				t.Fatalf("preflight error=%v, want substring %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestClusterHostCleanupAlwaysFallsBackToRoot(t *testing.T) {
+	userErr := errors.New("user cleanup failed")
+	rootErr := errors.New("root cleanup failed")
+	var events []string
+	cleanup := func(name string, err error) func(context.Context) error {
+		return func(ctx context.Context) error {
+			if _, bounded := ctx.Deadline(); !bounded {
+				t.Errorf("%s cleanup has no independent timeout", name)
+			}
+			events = append(events, name)
+			return err
+		}
+	}
+	err := runClusterHostCleanup(func() { events = append(events, "workers") }, cleanup("user", userErr), cleanup("root", rootErr))
+	if !errors.Is(err, userErr) || !errors.Is(err, rootErr) {
+		t.Fatalf("cleanup errors=%v, want joined user/root causes", err)
+	}
+	if got := strings.Join(events, ","); got != "workers,user,root" {
+		t.Fatalf("cleanup events=%s, want workers,user,root", got)
+	}
+}
+
 // TestResourceLifecycleClusterAcceptance uses production connection and sync
 // admission, recovery, and Uninstall paths against an isolated real API server.
 // It requires privileges for the real root data plane. The only domain fault
@@ -91,11 +140,17 @@ users:
 func TestResourceLifecycleClusterAcceptance(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
-	clientset, kubeconfig, expectedHost, expectedContext := clusterAcceptanceClient(t)
+	clientset, kubeconfig, expectedHost, expectedContext := clusterAcceptanceClient(t, ctx)
 	if !elevate.IsAdmin() {
 		t.Skip("real-cluster production data-plane acceptance requires elevated TUN/route/DNS privileges")
 	}
-	env := newClusterLifecycleEnv(t, clientset, kubeconfig, expectedHost, expectedContext)
+	preflightCtx, preflightCancel := context.WithTimeout(ctx, 30*time.Second)
+	preflightErr := clusterDockerNetworkPreflight(preflightCtx)
+	preflightCancel()
+	if preflightErr != nil {
+		t.Skipf("real-cluster disposable-host prerequisite failed: %v", preflightErr)
+	}
+	env := newClusterLifecycleEnv(t, ctx, clientset, kubeconfig, expectedHost, expectedContext)
 
 	connectionA := env.connect(ctx, "work-a")
 	connectionB := env.connect(ctx, "work-b")
@@ -236,7 +291,7 @@ func rewriteClusterAcceptanceKubeconfig(content []byte, contextName string) ([]b
 	return rewritten, restConfig, nil
 }
 
-func clusterAcceptanceClient(t *testing.T) (kubernetes.Interface, []byte, string, string) {
+func clusterAcceptanceClient(t *testing.T, ctx context.Context) (kubernetes.Interface, []byte, string, string) {
 	t.Helper()
 	path := os.Getenv("KUBEVPN_TEST_KUBECONFIG")
 	if path == "" {
@@ -255,6 +310,13 @@ func clusterAcceptanceClient(t *testing.T) (kubernetes.Interface, []byte, string
 	if err != nil {
 		t.Fatalf("rewrite acceptance kubeconfig %s to context %q: %v", path, contextName, err)
 	}
+	timeout := 30 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < timeout {
+			timeout = remaining
+		}
+	}
+	restConfig.Timeout = timeout
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -265,8 +327,48 @@ func clusterAcceptanceClient(t *testing.T) (kubernetes.Interface, []byte, string
 	return clientset, kubeconfig, restConfig.Host, contextName
 }
 
+func validateClusterDockerPreflight(inspect network.Inspect, inspectErr error) error {
+	if inspectErr == nil {
+		return fmt.Errorf("pre-existing Docker network %q found; production Uninstall requires a disposable host or prior external removal", inspect.Name)
+	}
+	lower := strings.ToLower(inspectErr.Error())
+	if strings.Contains(lower, "not found") || strings.Contains(lower, "no such network") {
+		return nil
+	}
+	return fmt.Errorf("cannot verify that Docker network %q is absent; refusing to run production Uninstall on a non-disposable host: %w", config.ConfigMapPodTrafficManager, inspectErr)
+}
+
+func clusterDockerNetworkPreflight(ctx context.Context) error {
+	inspect, err := util.NetworkInspect(ctx, config.ConfigMapPodTrafficManager)
+	return validateClusterDockerPreflight(inspect, err)
+}
+
+const clusterHostCleanupTimeout = 2 * time.Minute
+
+func runClusterHostCleanup(stopWorkers func(), userCleanup, rootCleanup func(context.Context) error) error {
+	stopWorkers()
+	var userErr error
+	if userCleanup != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), clusterHostCleanupTimeout)
+		userErr = userCleanup(ctx)
+		cancel()
+	}
+	var rootErr error
+	if rootCleanup != nil {
+		// Always use a fresh timeout: user failure, cancellation, or timeout must
+		// never prevent privileged root cleanup.
+		ctx, cancel := context.WithTimeout(context.Background(), clusterHostCleanupTimeout)
+		rootErr = rootCleanup(ctx)
+		cancel()
+	}
+	return errors.Join(userErr, rootErr)
+}
+
 type clusterLifecycleEnv struct {
 	t                 *testing.T
+	testCtx           context.Context
+	cleanupOnce       sync.Once
+	users             []*Server
 	clientset         kubernetes.Interface
 	kubeconfig        string
 	expectedHost      string
@@ -288,7 +390,7 @@ type clusterLifecycleEnv struct {
 	cloneFailures     map[string]int
 }
 
-func newClusterLifecycleEnv(t *testing.T, clientset kubernetes.Interface, kubeconfig []byte, expectedHost, expectedContext string) *clusterLifecycleEnv {
+func newClusterLifecycleEnv(t *testing.T, testCtx context.Context, clientset kubernetes.Interface, kubeconfig []byte, expectedHost, expectedContext string) *clusterLifecycleEnv {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -300,7 +402,7 @@ func newClusterLifecycleEnv(t *testing.T, clientset kubernetes.Interface, kubeco
 
 	prefix := "kubevpn-lc-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	env := &clusterLifecycleEnv{
-		t: t, clientset: clientset, kubeconfig: string(kubeconfig), expectedHost: expectedHost, expectedContext: expectedContext,
+		t: t, testCtx: testCtx, clientset: clientset, kubeconfig: string(kubeconfig), expectedHost: expectedHost, expectedContext: expectedContext,
 		storePath: filepath.Join(home, "resources.yaml"), logFile: &lumberjack.Logger{Filename: filepath.Join(home, "user.log")},
 		namespaces:        map[string]string{"work-a": prefix + "-work-a", "work-b": prefix + "-work-b"},
 		managerNamespaces: map[string]string{"work-a": prefix + "-manager-a", "work-b": prefix + "-manager-b"},
@@ -309,7 +411,7 @@ func newClusterLifecycleEnv(t *testing.T, clientset kubernetes.Interface, kubeco
 	for _, workload := range []string{"work-a", "work-b"} {
 		env.managerKeys[workload] = lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: env.managerNamespaces[workload] + "/" + config.ConfigMapPodTrafficManager}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(testCtx, time.Minute)
 	defer cancel()
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -360,6 +462,7 @@ func (e *clusterLifecycleEnv) startRoot() {
 	e.root = &Server{IsSudo: true, LogFile: logFile}
 	e.t.Cleanup(func() { _ = logFile.Close() })
 	e.rootRPC, e.rootClient = startResourceLifecycleRPC(e.t, &clusterRootTransport{Server: e.root, env: e})
+	e.registerHostCleanup()
 }
 
 type clusterRootTransport struct {
@@ -421,11 +524,75 @@ func (e *clusterLifecycleEnv) newUser(store lifecycle.Store) *Server {
 	adapters := svr.lifecycleAdapters()
 	adapters[lifecycle.KindSyncClone] = resourceadapter.SyncCloneAdapter{Hooks: hooks}
 	svr.resources = lifecycle.NewManager(store, adapters)
+	e.users = append(e.users, svr)
 	return svr
 }
 
 func (e *clusterLifecycleEnv) startUser() {
 	e.userRPC, e.userClient = startResourceLifecycleRPC(e.t, e.svr)
+	e.registerHostCleanup()
+}
+
+func (e *clusterLifecycleEnv) registerHostCleanup() {
+	e.t.Cleanup(e.cleanupHost)
+}
+
+func (e *clusterLifecycleEnv) cleanupHost() {
+	e.cleanupOnce.Do(func() {
+		stopWorkers := func() {
+			for _, svr := range e.users {
+				svr.syncRuntimeMu.Lock()
+				runtimes := make([]*syncRuntime, 0, len(svr.syncRuntimes))
+				for _, runtime := range svr.syncRuntimes {
+					runtimes = append(runtimes, runtime)
+				}
+				svr.syncRuntimeMu.Unlock()
+				for _, runtime := range runtimes {
+					if runtime == nil {
+						continue
+					}
+					if runtime.options != nil {
+						runtime.options.StopWorkers()
+					}
+					if runtime.session != nil {
+						runtime.session.Teardown()
+					}
+				}
+			}
+		}
+		var userCleanup func(context.Context) error
+		if e.userClient != nil {
+			userCleanup = func(ctx context.Context) error { return disconnectAllForHostCleanup(ctx, e.userClient) }
+		}
+		var rootCleanup func(context.Context) error
+		if e.rootClient != nil {
+			rootCleanup = func(ctx context.Context) error { return disconnectAllForHostCleanup(ctx, e.rootClient) }
+		}
+		if err := runClusterHostCleanup(stopWorkers, userCleanup, rootCleanup); err != nil {
+			e.t.Logf("real-cluster failure cleanup errors (primary test result preserved): %v", err)
+		}
+	})
+}
+
+func disconnectAllForHostCleanup(ctx context.Context, client rpc.DaemonClient) error {
+	stream, err := client.Disconnect(ctx)
+	if err != nil {
+		return err
+	}
+	all := true
+	if err = stream.Send(&rpc.DisconnectRequest{All: &all}); err != nil {
+		return err
+	}
+	_ = stream.CloseSend()
+	for {
+		_, err = stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func (e *clusterLifecycleEnv) connect(ctx context.Context, workload string) string {
@@ -669,7 +836,7 @@ func (e *clusterLifecycleEnv) assertPhase(kind lifecycle.Kind, id string, phase 
 func (e *clusterLifecycleEnv) assertClonePresent(sessionID string) {
 	e.t.Helper()
 	ref := e.record(lifecycle.KindSyncClone, sessionID).ObjectRef
-	if _, err := e.clientset.AppsV1().Deployments(ref.Namespace).Get(context.Background(), ref.Name, metav1.GetOptions{}); err != nil {
+	if _, err := e.clientset.AppsV1().Deployments(ref.Namespace).Get(e.testCtx, ref.Name, metav1.GetOptions{}); err != nil {
 		e.t.Fatalf("clone %s/%s absent: %v", ref.Namespace, ref.Name, err)
 	}
 }
@@ -677,7 +844,7 @@ func (e *clusterLifecycleEnv) assertClonePresent(sessionID string) {
 func (e *clusterLifecycleEnv) assertCloneAbsent(sessionID string) {
 	e.t.Helper()
 	ref := e.record(lifecycle.KindSyncClone, sessionID).ObjectRef
-	if _, err := e.clientset.AppsV1().Deployments(ref.Namespace).Get(context.Background(), ref.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := e.clientset.AppsV1().Deployments(ref.Namespace).Get(e.testCtx, ref.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		e.t.Fatalf("clone %s/%s still exists: %v", ref.Namespace, ref.Name, err)
 	}
 }

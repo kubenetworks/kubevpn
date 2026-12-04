@@ -211,10 +211,27 @@ no claim about production admission rests on the graph-story publication seam.
 The cluster test uses production Connect/Sync/Disconnect/Uninstall and the real root data plane, so it
 requires elevated TUN/route/DNS privileges. It selects and serializes one explicit CurrentContext and
 uses those exact bytes for discovery, retained control requests, observed root RPC requests, sync
-factories, and uninstall. Four unique test-owned workload/manager namespaces yield two real
-ConnectionIDs and two SyncSessions. It covers partial unsync, clean root restart plus user restart,
-clone failure/retry, orphan checks, and both managers surviving disconnect until production Uninstall.
-It never uses the ambient default context and never deletes pre-existing user resources.
+factories, and uninstall. Discovery uses a 30-second REST timeout (shortened to the remaining test
+deadline), and API operations use the test context where supported.
+
+A disposable host is also required. Before creating any resource, the test calls
+`util.NetworkInspect("kubevpn-traffic-manager")`: a confirmed NotFound allows execution; an existing
+network skips with a disposable-host prerequisite error. Docker/daemon unavailability or any
+unrecognized inspection failure also skips fail-closed because the test cannot prove that production
+Uninstall will not remove a pre-existing network. No existing Docker network is ever removed by the
+harness itself.
+
+After each RPC harness start (including restarts), an idempotent cleanup is registered ahead of
+transport close. On any Connect/Sync/assertion failure it stops every retained sync worker, attempts
+user `Disconnect(All=true)`, and always attempts root `Disconnect(All=true)` with a fresh independent
+timeout. Joined cleanup errors are logged without replacing the primary test result. Successful-path
+Disconnect/Uninstall results remain intact, while privileged TUN/route/DNS resources still receive the
+root fallback on failure.
+
+Four unique test-owned workload/manager namespaces yield two real ConnectionIDs and two SyncSessions.
+The story covers partial unsync, clean root restart plus user restart, clone failure/retry, orphan
+checks, and both managers surviving disconnect until production Uninstall. It never uses the ambient
+default context and never deletes pre-existing user resources.
 
 A skipped real-cluster test is not acceptance evidence. The main specification remains open for
 real-cluster acceptance until that command actually runs against a usable cluster. The known
