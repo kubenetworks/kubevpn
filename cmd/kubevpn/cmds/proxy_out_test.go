@@ -2,8 +2,12 @@ package cmds
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
 func TestValidateProxyOutListeners(t *testing.T) {
@@ -33,5 +37,27 @@ func TestPrintProxyOutHints(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected output to contain %q, got %q", want, got)
 		}
+	}
+}
+
+func TestProxyOutProcessCleanupCancelsServerContext(t *testing.T) {
+	session := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: "proxy-out-test"})
+	serverCtx, err := contextWithProcessCleanup(context.Background(), session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-serverCtx.Done():
+		t.Fatal("server context canceled before process cleanup")
+	default:
+	}
+
+	if err = session.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-serverCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("process cleanup did not cancel proxy-out server")
 	}
 }

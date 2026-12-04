@@ -1,6 +1,7 @@
 package cmds
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
 
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/localproxy"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
@@ -53,6 +55,18 @@ API lookup or port-forward.
 		`)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SetContext(plog.WithLogger(cmd.Context(), plog.NewClientLogger()))
+			process := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: "proxy-out"})
+			defer func() {
+				cleanupCtx, cancel := detachedCleanupContext(cmd.Context())
+				defer cancel()
+				if err := process.Close(cleanupCtx); err != nil {
+					plog.G(cleanupCtx).Errorf("proxy-out cleanup failed: %v", err)
+				}
+			}()
+			serverCtx, err := contextWithProcessCleanup(cmd.Context(), process)
+			if err != nil {
+				return err
+			}
 
 			if err := validateProxyOutListeners(socksListen, httpConnectListen); err != nil {
 				return err
@@ -74,7 +88,7 @@ API lookup or port-forward.
 				_, _ = fmt.Fprintf(os.Stdout, "Local host IPv4 detected: %s\n", ip)
 			}
 			printProxyOutHints(os.Stdout, socksListen, httpConnectListen)
-			return server.ListenAndServe(cmd.Context())
+			return server.ListenAndServe(serverCtx)
 		},
 	}
 
@@ -82,6 +96,20 @@ API lookup or port-forward.
 	cmd.Flags().StringVar(&httpConnectListen, "listen-http-connect", "", "Local HTTP CONNECT listen address")
 	cmd.Flags().BoolVar(&egress, "egress", false, "Dial targets directly from the host (host DNS + network, socks5h egress) instead of resolving cluster Services via the Kubernetes API")
 	return cmd
+}
+
+// contextWithProcessCleanup binds a foreground server's context to process cleanup.
+// ListenAndServe and the MCP SDK close their active listeners/stdio session on cancellation.
+func contextWithProcessCleanup(ctx context.Context, process *lifecycle.ProcessSession) (context.Context, error) {
+	serverCtx, cancel := context.WithCancel(ctx)
+	if err := process.AddCleanup(func(context.Context) error {
+		cancel()
+		return nil
+	}); err != nil {
+		cancel()
+		return nil, err
+	}
+	return serverCtx, nil
 }
 
 // buildProxyOutConnector selects the proxy's Connector: host-direct egress (no cluster
