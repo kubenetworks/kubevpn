@@ -215,11 +215,12 @@ factories, and uninstall. Discovery uses a 30-second REST timeout (shortened to 
 deadline), and API operations use the test context where supported.
 
 A disposable host is also required. Before creating any resource, the test calls
-`util.NetworkInspect("kubevpn-traffic-manager")`: a confirmed NotFound allows execution; an existing
-network skips with a disposable-host prerequisite error. Docker/daemon unavailability or any
-unrecognized inspection failure also skips fail-closed because the test cannot prove that production
-Uninstall will not remove a pre-existing network. No existing Docker network is ever removed by the
-harness itself.
+`util.NetworkInspect("kubevpn-traffic-manager")`: only an error that names that target network and
+contains a recognized network-not-found phrase allows execution; an existing network skips with a
+disposable-host prerequisite error. `exec.ErrNotFound` (including a missing Docker binary),
+`ErrDockerDaemonNotRunning`, unrelated NotFound text, and every unrecognized inspection failure are
+rejected before absence matching because none proves the target network is absent. No existing Docker
+network is ever removed by the harness itself.
 
 After each RPC harness start (including restarts), an idempotent cleanup is registered ahead of
 transport close. On any Connect/Sync/assertion failure it stops every retained sync worker, attempts

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -95,7 +96,9 @@ func TestClusterDockerNetworkPreflight(t *testing.T) {
 	}{
 		{name: "confirmed absent", err: errors.New("network kubevpn-traffic-manager not found")},
 		{name: "already exists", inspect: network.Inspect{Name: config.ConfigMapPodTrafficManager}, want: "pre-existing Docker network"},
+		{name: "missing docker binary", err: fmt.Errorf("docker binary: %w", osexec.ErrNotFound), want: "refusing to run production Uninstall"},
 		{name: "daemon unavailable", err: fmt.Errorf("docker unavailable: %w", config.ErrDockerDaemonNotRunning), want: "refusing to run production Uninstall"},
+		{name: "unrelated not found", err: errors.New("unrelated resource not found"), want: "refusing to run production Uninstall"},
 		{name: "unknown failure", err: errors.New("permission denied"), want: "refusing to run production Uninstall"},
 	}
 	for _, test := range tests {
@@ -331,8 +334,15 @@ func validateClusterDockerPreflight(inspect network.Inspect, inspectErr error) e
 	if inspectErr == nil {
 		return fmt.Errorf("pre-existing Docker network %q found; production Uninstall requires a disposable host or prior external removal", inspect.Name)
 	}
+	// Reject tool/transport failures before considering textual absence. A missing
+	// docker binary also uses the phrase "not found" but proves nothing about the
+	// target network.
+	if errors.Is(inspectErr, osexec.ErrNotFound) || errors.Is(inspectErr, config.ErrDockerDaemonNotRunning) {
+		return fmt.Errorf("cannot verify that Docker network %q is absent; refusing to run production Uninstall on a non-disposable host: %w", config.ConfigMapPodTrafficManager, inspectErr)
+	}
 	lower := strings.ToLower(inspectErr.Error())
-	if strings.Contains(lower, "not found") || strings.Contains(lower, "no such network") {
+	if strings.Contains(lower, strings.ToLower(config.ConfigMapPodTrafficManager)) &&
+		(strings.Contains(lower, "not found") || strings.Contains(lower, "no such network")) {
 		return nil
 	}
 	return fmt.Errorf("cannot verify that Docker network %q is absent; refusing to run production Uninstall on a non-disposable host: %w", config.ConfigMapPodTrafficManager, inspectErr)
