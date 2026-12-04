@@ -86,5 +86,13 @@ func runServer(ctx context.Context, server serverv3.Server, tunConfig *TunConfig
 		grpcServer.Stop()
 		_ = listener.Close()
 	}()
-	return grpcServer.Serve(listener)
+	err = grpcServer.Serve(listener)
+	// Serve returns nil after Stop() (and ErrServerStopped when Stop fires before
+	// Serve starts). Report the cancellation that caused the stop instead: Run's
+	// select loop races errChan against ctx.Done(), and a nil on errChan makes
+	// Run exit "successfully" without the caller's context.Canceled.
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
