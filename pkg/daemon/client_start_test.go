@@ -75,6 +75,56 @@ func holdUnresponsiveSocket(isSudo bool) (net.Listener, error) {
 	return listener, nil
 }
 
+func runStopHelper(mode string, isSudo bool) error {
+	opt := &SvrOption{IsSudo: isSudo, ID: os.Getenv("KUBEVPN_DAEMON_INSTANCE_ID")}
+	serveDone := make(chan error, 1)
+	go func() {
+		err := opt.Start(context.Background())
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		serveDone <- err
+	}()
+	for {
+		if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), "stop")); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if mode == "repeat-stop" {
+		dbPath := config.GetDBPath()
+		if err := os.WriteFile(dbPath, []byte("first stop must clean"), 0o600); err != nil {
+			return err
+		}
+	}
+	opt.Stop()
+	if mode == "repeat-stop" {
+		dbPath := config.GetDBPath()
+		if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("first Stop did not clean persisted state: %w", err)
+		}
+		if err := os.WriteFile(dbPath, []byte("second stop must not clean again"), 0o600); err != nil {
+			return err
+		}
+		opt.Stop()
+		if _, err := os.Stat(dbPath); err != nil {
+			return fmt.Errorf("repeated Stop repeated resource cleanup: %w", err)
+		}
+	}
+	select {
+	case err := <-serveDone:
+		// Mirror CmdDaemon's deferred Stop after Start/Serve returns. It must be
+		// a no-op, including for the recreated DB in repeat-stop mode.
+		opt.Stop()
+		return err
+	case <-time.After(3 * time.Second):
+		return errors.New("daemon Start did not return after Stop")
+	}
+}
+
 func runStartupHelper() error {
 	time.AfterFunc(45*time.Second, func() { os.Exit(2) })
 	isSudo := os.Getenv("KUBEVPN_DAEMON_START_SUDO") == "1"
@@ -89,6 +139,9 @@ func runStartupHelper() error {
 			return nil
 		}
 		return err
+	}
+	if mode == "stop" || mode == "repeat-stop" || mode == "stop-quit" {
+		return runStopHelper(mode, isSudo)
 	}
 	if mode == "reject-timeout" || mode == "live-probe-error" {
 		listener, err := holdUnresponsiveSocket(isSudo)

@@ -15,9 +15,21 @@ import (
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
+// SetCancel installs the daemon's shutdown callback before the gRPC server is
+// published. The callback is guarded by daemonGate and consumed at most once.
+func (svr *Server) SetCancel(cancel func()) {
+	svr.daemonGate.setCancel(cancel)
+}
+
 // Quit handles the Quit RPC, attempting every connection cleanup before stopping
 // the daemon. Failed user graphs remain CleanupPending for the next startup.
+// Concurrent and repeated calls wait for the first cleanup and return its exact
+// result; they never execute another cleanup pass.
 func (svr *Server) Quit(resp rpc.Daemon_QuitServer) error {
+	return svr.daemonGate.runQuitOnce(func() error { return svr.quit(resp) })
+}
+
+func (svr *Server) quit(resp rpc.Daemon_QuitServer) error {
 	releaseAdmission := svr.daemonGate.beginQuit()
 	defer releaseAdmission()
 	var sendFunc func(string) error
@@ -147,8 +159,5 @@ func sweepTempKubeconfigFiles(ctx context.Context, resources *lifecycle.Manager,
 }
 
 func (svr *Server) cancelDaemon() {
-	if svr.Cancel != nil {
-		svr.Cancel()
-		svr.Cancel = nil
-	}
+	svr.daemonGate.cancelDaemon()
 }

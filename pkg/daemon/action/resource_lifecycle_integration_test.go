@@ -464,7 +464,7 @@ func (e *resourceLifecycleStoryEnv) newUserServer(store lifecycle.Store) *Server
 		}
 		return e.userClient, nil
 	}
-	svr.Cancel = func() { e.quitCalls.Add(1) }
+	svr.SetCancel(func() { e.quitCalls.Add(1) })
 	svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, namespace, source string) (string, string, error) {
 		return source, "uid-" + namespace + "-" + source, nil
 	}

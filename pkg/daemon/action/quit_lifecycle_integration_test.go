@@ -5,12 +5,16 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/metadata"
+	"gopkg.in/natefinch/lumberjack.v2"
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -250,7 +254,7 @@ func TestQuitAttemptsEveryGraphAndPreservesRetryState(t *testing.T) {
 	cloneErr := errors.New("clone delete failed")
 	env.Adapters.SetDeleteError(lifecycle.KindSyncClone, cloneErr)
 	var canceled atomic.Bool
-	env.svr.Cancel = func() { canceled.Store(true) }
+	env.svr.SetCancel(func() { canceled.Store(true) })
 
 	referenced, err := os.CreateTemp(config.GetTempPath(), "referenced-kubeconfig-*")
 	if err != nil {
@@ -311,6 +315,97 @@ func TestQuitAttemptsEveryGraphAndPreservesRetryState(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(resp.sent, "\n"), "Cleaned up") {
 		t.Fatalf("partial Quit emitted blanket cleanup success: %q", resp.sent)
+	}
+}
+
+func TestQuitDoesNotRepeatCleanup(t *testing.T) {
+	preserveDBFile(t)
+	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "quit-once.log")}
+	t.Cleanup(func() { _ = logFile.Close() })
+	svr := &Server{
+		LogFile:       logFile,
+		resourceStore: &actionSyncStore{state: lifecycle.NewState()},
+	}
+	var cancelCalls atomic.Int32
+	svr.SetCancel(func() { cancelCalls.Add(1) })
+	dbPath := config.GetDBPath()
+	if err := os.WriteFile(dbPath, []byte("first cleanup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := svr.Quit(nil); err != nil {
+		t.Fatalf("first Quit: %v", err)
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("first Quit did not clean persisted state: %v", err)
+	}
+
+	if err := os.WriteFile(dbPath, []byte("must survive a repeated quit"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := svr.Quit(nil); err != nil {
+		t.Fatalf("second Quit: %v", err)
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("second Quit repeated resource cleanup: %v", err)
+	}
+	if got := cancelCalls.Load(); got != 1 {
+		t.Fatalf("Cancel calls=%d, want exactly one", got)
+	}
+}
+
+func TestQuitConcurrentCallersWaitForSingleCleanupResult(t *testing.T) {
+	preserveDBFile(t)
+	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "quit-concurrent.log")}
+	t.Cleanup(func() { _ = logFile.Close() })
+	cleanupErr := errors.New("cleanup pending")
+	var openCalls, cancelCalls atomic.Int32
+	svr := &Server{LogFile: logFile}
+	svr.openResourceStore = func() (lifecycle.Store, error) {
+		openCalls.Add(1)
+		return nil, cleanupErr
+	}
+	cancelStarted := make(chan struct{})
+	releaseCancel := make(chan struct{})
+	var cancelStartedOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCancel) }) }
+	defer release()
+	svr.SetCancel(func() {
+		cancelCalls.Add(1)
+		cancelStartedOnce.Do(func() { close(cancelStarted) })
+		<-releaseCancel
+	})
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- svr.Quit(nil) }()
+	select {
+	case <-cancelStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Quit did not reach daemon cancellation")
+	}
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- svr.Quit(nil) }()
+	select {
+	case err := <-secondDone:
+		t.Fatalf("concurrent Quit returned before the first cleanup completed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+
+	for name, done := range map[string]<-chan error{"first": firstDone, "second": secondDone} {
+		select {
+		case err := <-done:
+			if !errors.Is(err, cleanupErr) || !errors.Is(err, config.ErrCleanupFailed) {
+				t.Fatalf("%s Quit error=%v, want shared cleanup failure", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s Quit did not return after cleanup completed", name)
+		}
+	}
+	if got := openCalls.Load(); got != 1 {
+		t.Fatalf("lifecycle cleanup opened Store %d times, want exactly one", got)
+	}
+	if got := cancelCalls.Load(); got != 1 {
+		t.Fatalf("Cancel calls=%d, want exactly one", got)
 	}
 }
 

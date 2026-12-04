@@ -87,8 +87,8 @@ func TestQuitStoreOpenFailureCleansEveryRuntimeConnection(t *testing.T) {
 		registry:          connectionRegistry{list: []handler.Connection{failed, successful}, currentID: failed.ConnectionID},
 		openResourceStore: func() (lifecycle.Store, error) { return nil, storeErr },
 		GetClient:         func(bool) (rpc.DaemonClient, error) { return finalReviewRootClient(t), nil },
-		Cancel:            func() { canceled.Store(true) },
 	}
+	svr.SetCancel(func() { canceled.Store(true) })
 
 	err := svr.Quit(&fakeQuitServer{ctx: context.Background()})
 	if !errors.Is(err, storeErr) || !errors.Is(err, cleanupErr) {

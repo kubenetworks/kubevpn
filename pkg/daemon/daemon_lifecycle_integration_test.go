@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -216,35 +217,60 @@ func TestIntegration_VersionRetirementExitWindow(t *testing.T) {
 	}
 }
 
-func TestIntegration_QuitStopsDaemonWithoutReentrantDeadlock(t *testing.T) {
-	home := newDaemonTestHome(t)
-	const id = "quit"
-	cmd := exec.Command(os.Args[0])
-	cmd.Env = daemonHelperEnv(home, "instance")
-	cmd.Env = append(cmd.Env, "KUBEVPN_DAEMON_INSTANCE_ID="+id)
-	logFile, err := os.Create(filepath.Join(home, id+".log"))
+type daemonTestProcess struct {
+	cmd     *exec.Cmd
+	logFile *os.File
+	done    chan error
+	waited  bool
+}
+
+func startDaemonTestProcess(t *testing.T, home, mode string) *daemonTestProcess {
+	t.Helper()
+	process := &daemonTestProcess{done: make(chan error, 1)}
+	process.cmd = exec.Command(os.Args[0])
+	process.cmd.Env = daemonHelperEnv(home, mode)
+	process.cmd.Env = append(process.cmd.Env, "KUBEVPN_DAEMON_INSTANCE_ID="+mode)
+	var err error
+	process.logFile, err = os.Create(filepath.Join(home, mode+".log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd.Stdout, cmd.Stderr = logFile, logFile
-	if err = cmd.Start(); err != nil {
-		_ = logFile.Close()
+	process.cmd.Stdout, process.cmd.Stderr = process.logFile, process.logFile
+	if err = process.cmd.Start(); err != nil {
+		_ = process.logFile.Close()
 		t.Fatalf("start daemon: %v", err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	waited := false
+	go func() { process.done <- process.cmd.Wait() }()
 	t.Cleanup(func() {
-		if !waited {
-			_ = cmd.Process.Kill()
+		if !process.waited {
+			_ = process.cmd.Process.Kill()
 			select {
-			case <-done:
+			case <-process.done:
 			case <-time.After(2 * time.Second):
 			}
 		}
-		_ = logFile.Close()
+		_ = process.logFile.Close()
 	})
+	return process
+}
 
+func (p *daemonTestProcess) wait(timeout time.Duration) error {
+	if p.waited {
+		return errors.New("daemon process wait called more than once")
+	}
+	select {
+	case err := <-p.done:
+		p.waited = true
+		return err
+	case <-time.After(timeout):
+		return fmt.Errorf("daemon process did not exit within %s", timeout)
+	}
+}
+
+func TestIntegration_QuitStopsDaemonWithoutReentrantDeadlock(t *testing.T) {
+	home := newDaemonTestHome(t)
+	const id = "instance"
+	process := startDaemonTestProcess(t, home, id)
 	sockPath := filepath.Join(home, ".kubevpn", "daemon", config.SockPath)
 	waitForDaemonIdentity(t, sockPath, id)
 	conn, err := grpc.NewClient("unix:"+sockPath, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
@@ -273,14 +299,64 @@ func TestIntegration_QuitStopsDaemonWithoutReentrantDeadlock(t *testing.T) {
 			t.Fatalf("quit stream did not close when the daemon shut down: %v", err)
 		}
 	}
-	select {
-	case err = <-done:
-		waited = true
-		if err != nil {
-			t.Fatalf("daemon exited with an error after quit: %v", err)
+	if err = process.wait(3 * time.Second); err != nil {
+		t.Fatalf("daemon did not stop cleanly after quit: %v", err)
+	}
+}
+
+func TestIntegration_ExternalStopAndRepeatedStop(t *testing.T) {
+	for _, mode := range []string{"stop", "repeat-stop"} {
+		t.Run(mode, func(t *testing.T) {
+			home := newDaemonTestHome(t)
+			process := startDaemonTestProcess(t, home, mode)
+			waitForDaemonIdentity(t, filepath.Join(home, ".kubevpn", "daemon", config.SockPath), mode)
+			if err := os.WriteFile(filepath.Join(home, "stop"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := process.wait(5 * time.Second); err != nil {
+				t.Fatalf("external %s failed: %v", mode, err)
+			}
+		})
+	}
+}
+
+func TestIntegration_StopAndRPCQuitConcurrent(t *testing.T) {
+	home := newDaemonTestHome(t)
+	const mode = "stop-quit"
+	process := startDaemonTestProcess(t, home, mode)
+	sockPath := filepath.Join(home, ".kubevpn", "daemon", config.SockPath)
+	waitForDaemonIdentity(t, sockPath, mode)
+	conn, err := grpc.NewClient("unix:"+sockPath, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := rpc.NewDaemonClient(conn).Quit(ctx)
+	if err != nil {
+		t.Fatalf("open quit stream: %v", err)
+	}
+	if err = stream.Send(&rpc.QuitRequest{}); err != nil {
+		t.Fatalf("send quit request: %v", err)
+	}
+	if err = stream.CloseSend(); err != nil {
+		t.Fatalf("close quit request stream: %v", err)
+	}
+	if err = os.WriteFile(filepath.Join(home, "stop"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, err = stream.Recv()
+		if errors.Is(err, io.EOF) || status.Code(err) == codes.Unavailable {
+			break
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("daemon process did not exit after quit")
+		if err != nil {
+			t.Fatalf("concurrent Stop and Quit did not complete: %v", err)
+		}
+	}
+	if err = process.wait(5 * time.Second); err != nil {
+		t.Fatalf("concurrent Stop and Quit left the daemon running: %v", err)
 	}
 }
 

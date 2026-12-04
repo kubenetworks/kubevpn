@@ -15,7 +15,6 @@ import (
 // resource setup and cleanup run outside its lock.
 type Server struct {
 	rpc.UnimplementedDaemonServer
-	Cancel func()
 	// GetClient returns a cached client for the peer daemon.
 	GetClient func(isSudo bool) (rpc.DaemonClient, error)
 	// InvalidateClient drops a failed peer client; it may be nil in tests.
