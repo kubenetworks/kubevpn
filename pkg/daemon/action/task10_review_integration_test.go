@@ -44,7 +44,8 @@ func TestUninstallRPCResolvesConnectionIdentityAcrossClusters(t *testing.T) {
 		resourceStore: &actionSyncStore{state: lifecycle.NewState()},
 		// Dependency sorting reverses this to A,B. Namespace-only selection therefore
 		// chooses A, while the request to cluster B must select B by namespace UID.
-		registry: connectionRegistry{list: []handler.Connection{controlB, controlA}, currentID: controlA.ConnectionID},
+		registry:  connectionRegistry{list: []handler.Connection{controlB, controlA}, currentID: controlA.ConnectionID},
+		GetClient: func(bool) (rpc.DaemonClient, error) { return finalReviewRootClient(t), nil },
 	}
 	req := &rpc.UninstallRequest{Namespace: "manager", KubeconfigBytes: uninstallIdentityKubeconfig(clusterB.URL)}
 
@@ -85,6 +86,7 @@ func TestQuitStoreOpenFailureCleansEveryRuntimeConnection(t *testing.T) {
 		LogFile:           logFile,
 		registry:          connectionRegistry{list: []handler.Connection{failed, successful}, currentID: failed.ConnectionID},
 		openResourceStore: func() (lifecycle.Store, error) { return nil, storeErr },
+		GetClient:         func(bool) (rpc.DaemonClient, error) { return finalReviewRootClient(t), nil },
 		Cancel:            func() { canceled.Store(true) },
 	}
 

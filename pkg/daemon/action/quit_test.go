@@ -102,6 +102,9 @@ func TestQuit_StepEmittedOnlyByUserDaemon(t *testing.T) {
 			LogFile: logFile, registry: connectionRegistry{list: []handler.Connection{conn}},
 			resourceStore: &actionSyncStore{state: state},
 		}
+		if !isSudo {
+			svr.GetClient = func(bool) (rpc.DaemonClient, error) { return finalReviewRootClient(t), nil }
+		}
 		resp := &fakeQuitServer{ctx: context.Background()}
 
 		if err := svr.Quit(resp); err != nil {

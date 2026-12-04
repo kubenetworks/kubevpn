@@ -124,6 +124,22 @@ func assertFinalReviewIncompleteGraphPreserved(t *testing.T, env *disconnectGrap
 	}
 }
 
+type finalReviewRootPeer struct {
+	rpc.UnimplementedDaemonServer
+}
+
+func (*finalReviewRootPeer) Disconnect(stream rpc.Daemon_DisconnectServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	return stream.Send(&rpc.DisconnectResponse{Message: "root disconnected"})
+}
+
+func finalReviewRootClient(t *testing.T) rpc.DaemonClient {
+	t.Helper()
+	return recoveryGRPCClient(t, &finalReviewRootPeer{})
+}
+
 type finalReviewRouteCall struct {
 	CIDR   string
 	Type   rpc.RouteType
@@ -164,6 +180,185 @@ func newFinalReviewRouteServer(store lifecycle.Store, client rpc.DaemonClient) (
 	}
 	svr.resources = lifecycle.NewManager(store, svr.lifecycleAdapters())
 	return svr, control
+}
+
+func TestFinalReviewSyncFreeMissingConnectionDisconnectUsesCompleteFallback(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		name := "missing"
+		if removed {
+			name = "removed"
+		}
+		t.Run(name, func(t *testing.T) {
+			env := newConnectedSyncEnv(t, "conn-sync-free-fallback")
+			removeFinalReviewSyncRuntime(env)
+			removeFinalReviewConnectionGraph(t, env, removed)
+			control := &finalReviewLeaveControl{ConnectOptions: env.control, onLeave: func() { env.record("leave-proxy") }}
+			env.svr.registry.removeInstance(env.control)
+			env.svr.registry.add(control, false)
+			if err := env.Disconnect("conn-sync-free-fallback"); err != nil {
+				t.Fatal(err)
+			}
+			env.AssertEvents("leave-proxy", "disconnect-data-plane", "cleanup-control")
+			env.AssertBefore("leave-proxy", "disconnect-data-plane")
+			env.AssertBefore("disconnect-data-plane", "cleanup-control")
+			if env.ConnectionExists("conn-sync-free-fallback") {
+				t.Fatal("successful fallback left the control runtime")
+			}
+		})
+	}
+}
+
+func TestFinalReviewSyncFreeMissingConnectionProxyFailureUsesCompleteFallback(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		name := "missing"
+		if removed {
+			name = "removed"
+		}
+		t.Run(name, func(t *testing.T) {
+			env := newProductionAdmissionEnv(t)
+			defer env.rootRPC.Close()
+			ctx := context.Background()
+			connectionID := env.connect(ctx, "work-a", "manager-a")
+			env.manager.injectStarted = make(chan struct{})
+			env.manager.injectRelease = make(chan struct{})
+			env.manager.setInjectError(errors.New("injected production Proxy failure"))
+			proxyDone := make(chan error, 1)
+			go func() {
+				_, proxyErr := env.proxyError(ctx, "work-a", "manager-a", "fallback")
+				proxyDone <- proxyErr
+			}()
+			<-env.manager.injectStarted
+			if err := env.store.Update(func(state *lifecycle.State) error {
+				connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
+				for key, record := range state.Resources {
+					if record.Owner != nil && *record.Owner == connectionKey {
+						delete(state.Resources, key)
+					}
+				}
+				if removed {
+					state.Resources[connectionKey].Phase = lifecycle.PhaseRemoved
+				} else {
+					delete(state.Resources, connectionKey)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			close(env.manager.injectRelease)
+			err := <-proxyDone
+			if err == nil {
+				t.Fatal("missing Proxy graph failure was not returned")
+			}
+			env.manager.mu.Lock()
+			leaveCalls := env.manager.leaveCalls
+			env.manager.mu.Unlock()
+			if leaveCalls != 2 {
+				t.Fatalf("Proxy failure fallback leave calls = %d, want dependent leave plus idempotent control cleanup", leaveCalls)
+			}
+			if current, _ := env.svr.registry.find(connectionID); current != nil {
+				t.Fatal("successful Proxy fallback left control runtime")
+			}
+			if current, _ := env.root.registry.find(connectionID); current != nil {
+				t.Fatal("successful Proxy fallback left root runtime")
+			}
+		})
+	}
+}
+
+type finalReviewLeaveControl struct {
+	*handler.ConnectOptions
+	leaveErr error
+	onLeave  func()
+}
+
+func (c *finalReviewLeaveControl) LeaveAllProxyResources(context.Context) error {
+	if c.onLeave != nil {
+		c.onLeave()
+	}
+	return c.leaveErr
+}
+
+func prepareFinalReviewFallbackFailure(t *testing.T, leaveErr error) (*disconnectGraphEnv, *finalReviewLeaveControl) {
+	t.Helper()
+	env := newConnectedSyncEnv(t, "conn-fallback-order")
+	removeFinalReviewSyncRuntime(env)
+	removeFinalReviewConnectionGraph(t, env, false)
+	control := &finalReviewLeaveControl{ConnectOptions: env.control, leaveErr: leaveErr, onLeave: func() { env.record("leave-proxy") }}
+	env.svr.registry.removeInstance(env.control)
+	env.svr.registry.add(control, false)
+	return env, control
+}
+
+func TestFinalReviewFallbackStopsAfterFailedDependent(t *testing.T) {
+	leaveErr := errors.New("proxy leave failed")
+	env, _ := prepareFinalReviewFallbackFailure(t, leaveErr)
+	err := env.Disconnect("conn-fallback-order")
+	if !errors.Is(err, leaveErr) {
+		t.Fatalf("fallback error = %v, want proxy leave cause", err)
+	}
+	env.AssertNotEvent("disconnect-data-plane")
+	env.AssertNotEvent("cleanup-control")
+	if !env.ConnectionExists("conn-fallback-order") {
+		t.Fatal("proxy leave failure discarded runtime retry state")
+	}
+}
+
+func TestFinalReviewFallbackSkipsControlCleanupAfterRootFailure(t *testing.T) {
+	env, _ := prepareFinalReviewFallbackFailure(t, nil)
+	rootErr := errors.New("root client unavailable")
+	env.svr.GetClient = func(bool) (rpc.DaemonClient, error) { return nil, rootErr }
+	err := env.Disconnect("conn-fallback-order")
+	if !errors.Is(err, rootErr) {
+		t.Fatalf("fallback error = %v, want root cause", err)
+	}
+	env.AssertEvents("leave-proxy")
+	env.AssertNotEvent("cleanup-control")
+	if !env.ConnectionExists("conn-fallback-order") {
+		t.Fatal("root failure discarded runtime retry state")
+	}
+}
+
+func TestFinalReviewFallbackRejectsMissingRootClient(t *testing.T) {
+	env, _ := prepareFinalReviewFallbackFailure(t, nil)
+	env.svr.GetClient = nil
+	err := env.Disconnect("conn-fallback-order")
+	if err == nil || !strings.Contains(err.Error(), "root daemon client") {
+		t.Fatalf("fallback error = %v, want missing root client", err)
+	}
+	env.AssertNotEvent("cleanup-control")
+	if !env.ConnectionExists("conn-fallback-order") {
+		t.Fatal("missing root client discarded runtime retry state")
+	}
+}
+
+func removeFinalReviewSyncRuntime(env *disconnectGraphEnv) {
+	env.control.RemoveSyncSession(env.sessionID)
+	env.svr.removeSyncRuntime(env.sessionID)
+}
+
+func removeFinalReviewConnectionGraph(t *testing.T, env *disconnectGraphEnv, removed bool) {
+	t.Helper()
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: env.control.GetConnectionID()}
+	if err := env.store.Update(func(state *lifecycle.State) error {
+		for key, record := range state.Resources {
+			if record.Owner != nil && *record.Owner == connectionKey {
+				delete(state.Resources, key)
+			}
+		}
+		for key := range state.Resources {
+			if key.Kind == lifecycle.KindSyncSession || key.Kind == lifecycle.KindSyncRoute || key.Kind == lifecycle.KindSyncClone {
+				delete(state.Resources, key)
+			}
+		}
+		if removed {
+			state.Resources[connectionKey].Phase = lifecycle.PhaseRemoved
+		} else {
+			delete(state.Resources, connectionKey)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestFinalReviewUnsyncClassifiesPartialCleanup(t *testing.T) {

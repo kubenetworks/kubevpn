@@ -292,6 +292,7 @@ type productionManagerRPC struct {
 	clientset     *fake.Clientset
 	mu            sync.Mutex
 	injects       []*rpc.InjectRequest
+	leaveCalls    int
 	injectErr     error
 	injectStarted chan struct{}
 	injectRelease chan struct{}
@@ -313,11 +314,7 @@ func startProductionManagerRPC(t *testing.T, clientset *fake.Clientset) *product
 
 func (m *productionManagerRPC) ProxyInject(req *rpc.InjectRequest, stream rpc.TunConfigService_ProxyInjectServer) error {
 	m.mu.Lock()
-	if m.injectErr != nil {
-		err := m.injectErr
-		m.mu.Unlock()
-		return err
-	}
+	injectErr := m.injectErr
 	m.injects = append(m.injects, proto.Clone(req).(*rpc.InjectRequest))
 	started, release := m.injectStarted, m.injectRelease
 	m.mu.Unlock()
@@ -328,6 +325,9 @@ func (m *productionManagerRPC) ProxyInject(req *rpc.InjectRequest, stream rpc.Tu
 			close(started)
 		}
 		<-release
+	}
+	if injectErr != nil {
+		return injectErr
 	}
 	for _, workload := range req.GetWorkloads() {
 		if err := m.writeVirtual(stream.Context(), req, workload); err != nil {
@@ -376,6 +376,9 @@ func (m *productionManagerRPC) updateVirtuals(ctx context.Context, namespace str
 }
 
 func (m *productionManagerRPC) LeaveInject(req *rpc.InjectRequest, stream rpc.TunConfigService_LeaveInjectServer) error {
+	m.mu.Lock()
+	m.leaveCalls++
+	m.mu.Unlock()
 	for _, managerNamespace := range []string{"manager-a", "manager-b"} {
 		cm, err := m.clientset.CoreV1().ConfigMaps(managerNamespace).Get(stream.Context(), config.ConfigMapPodTrafficManager, metav1.GetOptions{})
 		if err != nil {

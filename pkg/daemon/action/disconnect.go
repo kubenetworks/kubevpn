@@ -82,12 +82,7 @@ func (svr *Server) Disconnect(resp rpc.Daemon_DisconnectServer) (err error) {
 	plog.StepStart(ctx, "Disconnecting")
 	var errs []error
 	for _, id := range targets {
-		key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: id}
-		if err = svr.validateConnectionGraphForCleanup(resources, id); err != nil {
-			errs = append(errs, fmt.Errorf("disconnect %s: %w", id, err))
-			continue
-		}
-		if err = resources.Delete(ctx, key); err != nil {
+		if err = svr.deleteConnectionGraphOrFallback(ctx, resources, id); err != nil {
 			errs = append(errs, fmt.Errorf("disconnect %s: %w", id, err))
 			continue
 		}
@@ -134,6 +129,19 @@ func (svr *Server) disconnectTargets(ctx context.Context, req *rpc.DisconnectReq
 		}
 	}
 	return slices.Sorted(maps.Keys(ids)), nil
+}
+
+func (svr *Server) deleteConnectionGraphOrFallback(ctx context.Context, resources *lifecycle.Manager, connectionID string) error {
+	if err := svr.validateConnectionGraphForCleanup(resources, connectionID); err != nil {
+		return err
+	}
+	key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
+	snapshot := resources.Snapshot()
+	record := snapshot.Resources[key]
+	if record != nil && record.Phase != lifecycle.PhaseRemoved {
+		return resources.Delete(ctx, key)
+	}
+	return svr.cleanupConnectionWithoutGraph(ctx, connectionID, &snapshot)
 }
 
 // validateConnectionGraphForCleanup fails closed when live runtime ownership is
@@ -253,20 +261,20 @@ func (svr *Server) cleanupConnectionWithoutGraph(ctx context.Context, connection
 	if svr.hasConnectionSyncState(connectionID, connection, snapshot) {
 		return errors.Join(config.ErrCleanupFailed, fmt.Errorf("connection %s has sync state and requires lifecycle graph cleanup", connectionID))
 	}
-	var errs []error
 	if controller, ok := connection.(handler.ProxyController); ok {
-		errs = append(errs, controller.LeaveAllProxyResources(ctx))
-	}
-	if svr.GetClient != nil {
-		rootErr := (resourceadapter.RootDataPlane{Client: rootDataPlaneClient{server: svr}}).Delete(ctx, &lifecycle.ResourceRecord{
-			Key: lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID},
-		})
-		if rootErr != nil {
-			errs = append(errs, rootErr)
+		if err := controller.LeaveAllProxyResources(ctx); err != nil {
+			return fmt.Errorf("leave proxy resources before root cleanup: %w", err)
 		}
 	}
-	errs = append(errs, cleanupConnection(ctx, connection))
-	return errors.Join(errs...)
+	if svr.GetClient == nil {
+		return errors.New("root daemon client is not configured")
+	}
+	if err := (resourceadapter.RootDataPlane{Client: rootDataPlaneClient{server: svr}}).Delete(ctx, &lifecycle.ResourceRecord{
+		Key: lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID},
+	}); err != nil {
+		return err
+	}
+	return cleanupConnection(ctx, connection)
 }
 
 func (svr *Server) hasConnectionSyncState(connectionID string, connection handler.Connection, snapshot *lifecycle.State) bool {

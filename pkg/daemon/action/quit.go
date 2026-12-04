@@ -93,17 +93,7 @@ func (svr *Server) quitUser(ctx context.Context) error {
 		if resourceErr != nil {
 			cleanupErr = svr.cleanupConnectionWithoutGraph(ctx, id, nil)
 		} else {
-			key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: id}
-			snapshot := resources.Snapshot()
-			record := snapshot.Resources[key]
-			cleanupErr = svr.validateConnectionGraphForCleanup(resources, id)
-			if cleanupErr == nil {
-				if record != nil && record.Phase != lifecycle.PhaseRemoved {
-					cleanupErr = resources.Delete(ctx, key)
-				} else {
-					cleanupErr = svr.cleanupConnectionWithoutGraph(ctx, id, &snapshot)
-				}
-			}
+			cleanupErr = svr.deleteConnectionGraphOrFallback(ctx, resources, id)
 		}
 		if cleanupErr != nil {
 			errs = append(errs, fmt.Errorf("quit connection %s: %w", id, cleanupErr))

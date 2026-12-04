@@ -141,14 +141,10 @@ func (svr *Server) Proxy(resp rpc.Daemon_ProxyServer) (err error) {
 			// of bypassing root and sync ownership with the legacy helper.
 			resources, resourceErr := svr.lifecycleResources()
 			if resourceErr == nil {
-				resourceErr = svr.validateConnectionGraphForCleanup(resources, connectionID)
+				resourceErr = svr.deleteConnectionGraphOrFallback(cleanupCtx, resources, connectionID)
 			}
 			if resourceErr == nil {
-				key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
-				resourceErr = resources.Delete(cleanupCtx, key)
-				if resourceErr == nil {
-					resourceErr = svr.finishConnectionGraphRemoval(connectionID)
-				}
+				resourceErr = svr.finishConnectionGraphRemoval(connectionID)
 			}
 			err = errors.Join(err, resourceErr)
 		}
