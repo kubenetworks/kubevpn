@@ -1,6 +1,7 @@
 package action
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,8 +36,10 @@ import (
 const actionSyncConnectionID = "sync-connection"
 
 type actionSyncStore struct {
-	mu    sync.Mutex
-	state lifecycle.State
+	mu            sync.Mutex
+	state         lifecycle.State
+	failUpdate    error
+	failUpdateKey lifecycle.ResourceKey
 }
 
 func (s *actionSyncStore) Snapshot() lifecycle.State {
@@ -52,11 +55,27 @@ func (s *actionSyncStore) Update(fn func(*lifecycle.State) error) error {
 	if err := fn(&next); err != nil {
 		return err
 	}
+	if s.failUpdate != nil {
+		before := s.state.Resources[s.failUpdateKey]
+		after := next.Resources[s.failUpdateKey]
+		if after != nil && (before == nil || before.Phase != after.Phase || before.Revision != after.Revision || !bytes.Equal(before.DomainRef.Payload, after.DomainRef.Payload)) {
+			err := s.failUpdate
+			s.failUpdate = nil
+			return err
+		}
+	}
 	if err := lifecycle.ValidateState(next); err != nil {
 		return err
 	}
 	s.state = next
 	return nil
+}
+
+func (s *actionSyncStore) failNextDomainUpdate(key lifecycle.ResourceKey, err error) {
+	s.mu.Lock()
+	s.failUpdateKey = key
+	s.failUpdate = err
+	s.mu.Unlock()
 }
 
 type actionSyncPeer struct {
@@ -178,7 +197,8 @@ func newActionSyncEnv(t *testing.T) *actionSyncEnv {
 				<-env.cloneRelease
 			}
 			payload := actionSyncPayload(t, record)
-			target := "deployments/" + strings.TrimPrefix(payload.Source, "deployments/") + "-sync-" + strings.TrimPrefix(payload.Source, "deployments/")
+			sourceName := payload.Source[strings.LastIndex(payload.Source, "/")+1:]
+			target := "deployments/" + sourceName + "-sync-" + sourceName
 			env.record("clone:" + payload.Source)
 			env.record("worker:" + payload.Source)
 			observation := lifecycle.Observation{ObjectRef: lifecycle.ObjectRef{Namespace: payload.WorkloadNamespace, Name: strings.TrimPrefix(target, "deployments/"), UID: "clone-" + payload.SourceUID, Path: target}, Health: lifecycle.HealthHealthy}
@@ -314,7 +334,12 @@ func initSyncStatusControl(t *testing.T, control *handler.ConnectOptions) {
 			http.NotFound(w, r)
 		}
 	}))
-	t.Cleanup(func() { server.CloseClientConnections(); server.Close() })
+	t.Cleanup(func() {
+		// Stop the ConfigMap informer before disconnecting its httptest server.
+		_ = control.Cleanup(context.Background())
+		server.CloseClientConnections()
+		server.Close()
+	})
 	kubeconfig := fmt.Sprintf(`apiVersion: v1
 kind: Config
 clusters:
@@ -370,7 +395,11 @@ func TestSyncRPCStatusPreservesRequestedWorkload(t *testing.T) {
 			if len(syncs) != 1 || syncs[0].Workload != requested {
 				t.Fatalf("status workload must preserve request %q: %+v", requested, syncs)
 			}
-			if len(syncs[0].RuleList) != 1 || syncs[0].RuleList[0].DstWorkload != options.TargetWorkloadNames[canonical] {
+			const clonePath = "deployments/authors-sync-authors"
+			if options.TargetWorkloadNames[canonical] != clonePath {
+				t.Fatalf("canonical clone target=%q, want %q", options.TargetWorkloadNames[canonical], clonePath)
+			}
+			if len(syncs[0].RuleList) != 1 || syncs[0].RuleList[0].DstWorkload != clonePath {
 				t.Fatalf("canonical source/clone mapping changed: %+v", syncs[0].RuleList)
 			}
 			if requested != canonical {
@@ -382,6 +411,149 @@ func TestSyncRPCStatusPreservesRequestedWorkload(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSyncRetryKeepsPublishedAliasAfterStoreFailure(t *testing.T) {
+	const original = "deploy/authors"
+	const retryAlias = "deployment/authors"
+	const canonical = "deployments.apps/authors"
+	const clonePath = "deployments/authors-sync-authors"
+	env := newActionSyncEnv(t)
+	env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+		if source != original && source != retryAlias && source != canonical {
+			return "", "", fmt.Errorf("unexpected source %s", source)
+		}
+		return canonical, "uid-authors", nil
+	}
+	if err := env.sync(original); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+	options := env.control.GetSyncSessions()[sessionID]
+	if options == nil || options.TargetWorkloadNames[canonical] != clonePath {
+		t.Fatalf("published canonical clone target is wrong: %+v", options)
+	}
+	published := options.RequestWorkloads
+	if !slices.Equal(published, []string{original}) {
+		t.Fatalf("published display=%v, want %q", published, original)
+	}
+	publishedElement := &published[0]
+	store := env.svr.resourceStore.(*actionSyncStore)
+	if err := store.Update(func(state *lifecycle.State) error {
+		state.Resources[sessionKey].Phase = lifecycle.PhaseCleanupPending
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	originalDomain := bytes.Clone(env.manager.Snapshot().Resources[sessionKey].DomainRef.Payload)
+	store.failNextDomainUpdate(sessionKey, errors.New("injected DomainRef update failure"))
+	if err := env.sync(retryAlias); err == nil || !strings.Contains(err.Error(), "injected DomainRef update failure") {
+		t.Fatalf("retry did not expose injected Store failure: %v", err)
+	}
+
+	if current := options.RequestWorkloads; !slices.Equal(current, published) || &current[0] != publishedElement {
+		t.Errorf("retry replaced published RequestWorkloads: before=%v after=%v", published, current)
+	}
+	if current := env.manager.Snapshot().Resources[sessionKey].DomainRef.Payload; !bytes.Equal(current, originalDomain) {
+		t.Errorf("failed Store update changed DomainRef: before=%s after=%s", originalDomain, current)
+	}
+	initSyncStatusControl(t, env.control)
+	statusWorkload := func() string {
+		t.Helper()
+		_, syncs, err := buildProxyAndSyncStatus(context.Background(), env.control)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(syncs) != 1 {
+			t.Fatalf("sync status entries=%d, want one", len(syncs))
+		}
+		return syncs[0].Workload
+	}
+	displayedAfterFailure := statusWorkload()
+	if displayedAfterFailure != original {
+		t.Errorf("failed retry changed status display to %q, want original %q", displayedAfterFailure, original)
+	}
+	selected, err := selectSyncSessions(env.manager.Snapshot(), actionSyncConnectionID, env.control.GetSyncSessions(), []string{displayedAfterFailure})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selected) != 1 {
+		t.Errorf("displayed alias %q selected %d sessions after failed retry, want one", displayedAfterFailure, len(selected))
+	}
+
+	if err = env.sync(retryAlias); err != nil {
+		t.Fatalf("successful alias retry: %v", err)
+	}
+	if current := options.RequestWorkloads; !slices.Equal(current, published) || &current[0] != publishedElement {
+		t.Errorf("successful retry replaced published RequestWorkloads: before=%v after=%v", published, current)
+	}
+	payload := actionSyncPayload(t, env.manager.Snapshot().Resources[sessionKey])
+	if payload.Source != canonical || !slices.Equal(payload.Workloads, []string{original}) {
+		t.Errorf("successful retry changed published payload identity: %+v", payload)
+	}
+	displayedAfterSuccess := statusWorkload()
+	if displayedAfterSuccess != original {
+		t.Errorf("successful retry changed status display to %q, want original %q", displayedAfterSuccess, original)
+	}
+	if err = env.unsync(displayedAfterSuccess); err != nil {
+		t.Fatalf("unsync by published alias: %v", err)
+	}
+	if options = env.control.GetSyncSessions()[sessionID]; options != nil {
+		t.Errorf("published alias did not clean its session: %+v", options)
+	}
+}
+
+func TestSyncRecoveryReusedMetadataPreservesRequestedAlias(t *testing.T) {
+	const requested = "deploy/authors"
+	const canonical = "deployments/authors"
+	env := newSyncRecoveryEnv(t)
+	env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+		if source != requested && source != canonical {
+			return "", "", fmt.Errorf("unexpected source %s", source)
+		}
+		return canonical, "uid-authors", nil
+	}
+	if err := env.sync(requested); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{
+		ConnectionID: actionSyncConnectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: string(env.kubeconfig),
+	})
+	control := &handler.ConnectOptions{
+		ConnectionID: actionSyncConnectionID, ManagerNamespace: "manager", WorkloadNamespace: "work", OwnerID: "owner", RequestRaw: raw,
+	}
+	if err := control.InitClient(util.InitFactoryByBytes(env.kubeconfig, "work")); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	// Model metadata restored before runtime reconstruction: Workloads exists,
+	// but no request-display field has been initialized yet.
+	reused := syncOptionsFromRecord(&syncRecord{WorkloadNamespace: "work", Workloads: []string{requested}})
+	control.SetSyncSession(sessionID, reused)
+	next := env.newServer(control)
+	if err := next.restoreSyncRuntimes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	env.svr = next
+	env.control = control
+	if got := control.GetSyncSessions()[sessionID]; got != reused {
+		t.Fatalf("recovery replaced reused metadata options: got %p want %p", got, reused)
+	}
+	if !slices.Equal(reused.Workloads, []string{canonical}) {
+		t.Fatalf("reused runtime source is not canonical: %v", reused.Workloads)
+	}
+	initSyncStatusControl(t, control)
+	_, syncs, err := buildProxyAndSyncStatus(context.Background(), control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syncs) != 1 || syncs[0].Workload != requested {
+		t.Fatalf("reused metadata recovery lost requested alias %q: %+v", requested, syncs)
+	}
+	if err = env.unsync(requested); err != nil {
+		t.Fatalf("reused metadata unsync by requested alias: %v", err)
 	}
 }
 

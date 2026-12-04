@@ -167,6 +167,9 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 		adoptSyncClone(runtime, canonical, existingClone)
 	} else {
 		options := newSyncOptions(req, canonical)
+		// Publish the first request alias as the session's immutable display
+		// identity before the runtime becomes visible to status or retry paths.
+		options.RequestWorkloads = []string{workload}
 		sessionCtx, cancel := context.WithCancel(parent.Ctx)
 		sourceSession := &SessionLifecycle{Ctx: sessionCtx, Cancel: cancel}
 		options.SetContext(sourceSession.Ctx)
@@ -185,16 +188,19 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 		created[sessionID] = struct{}{}
 	}
 	options := runtime.options
-	options.RequestWorkloads = []string{workload}
 	options.SetRouteController(controller)
 	options.ConnectionID = connectionID
 	options.SyncSessionID = sessionID
 	options.OwnerID = control.GetOwnerID()
 
+	presented := options.RequestWorkloads
+	if len(presented) == 0 {
+		presented = options.Workloads
+	}
 	extraRoute := handler.ParseExtraRouteFromRPC(req.ExtraRoute)
 	payload := lifecyclestore.SyncPayload{
 		WorkloadNamespace: req.Namespace, ManagerNamespace: control.GetManagerNamespace(),
-		Headers: maps.Clone(req.Headers), Workloads: []string{workload},
+		Headers: maps.Clone(req.Headers), Workloads: slices.Clone(presented),
 		ExtraRouteInfo:  lifecyclestore.RoutePayload{ExtraCIDR: slices.Clone(extraRoute.ExtraCIDR), ExtraDomain: slices.Clone(extraRoute.ExtraDomain), ExtraNodeIP: extraRoute.ExtraNodeIP},
 		TargetContainer: req.TargetContainer, TargetImage: req.TargetImage, TargetWorkloadNames: map[string]string{},
 		OriginKubeconfigPath: req.OriginKubeconfigPath, LocalDir: req.LocalDir, RemoteDir: req.RemoteDir,

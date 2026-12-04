@@ -253,6 +253,11 @@ func (svr *Server) restoreSyncRuntimes(ctx context.Context) error {
 		if options == nil {
 			options = syncOptionsFromPayload(payload)
 		}
+		if len(options.RequestWorkloads) == 0 && len(payload.Workloads) == 1 {
+			// Restored metadata may predate the display field. Initialize it before
+			// this runtime is published without replacing an existing identity.
+			options.RequestWorkloads = slices.Clone(payload.Workloads)
+		}
 		options.Workloads = []string{payload.Source}
 		options.ConnectionID = record.Owner.ID
 		options.SyncSessionID = key.ID
