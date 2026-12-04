@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -66,6 +67,12 @@ func (svr *Server) lifecycleResources() (*lifecycle.Manager, error) {
 }
 
 func (svr *Server) syncWorkloads(session *SessionLifecycle, req *rpc.SyncRequest, connectionID string) error {
+	releaseAdmission, err := svr.admitMutation()
+	if err != nil {
+		session.Teardown()
+		return err
+	}
+	defer releaseAdmission()
 	created := map[string]struct{}{}
 	defer func() {
 		for sessionID := range created {
@@ -120,6 +127,8 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 	}
 	connectionID := control.GetConnectionID()
 	sessionID := lifecycle.StableID(connectionID, canonical)
+	unlock := svr.lockSyncAdmission(sessionID)
+	defer unlock()
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 	operationID := uuid.NewString()
 	snapshot := resources.Snapshot()
@@ -340,6 +349,24 @@ func (svr *Server) ensureSyncParents(control *handler.ConnectOptions) error {
 		}
 		return nil
 	})
+}
+
+// lockSyncAdmission serializes validation, runtime ownership, graph creation,
+// and final public publication for one source. A competing request revalidates
+// the fresh Store snapshot only after the admitted operation has completed.
+func (svr *Server) lockSyncAdmission(sessionID string) func() {
+	svr.syncAdmissionMu.Lock()
+	if svr.syncAdmission == nil {
+		svr.syncAdmission = map[string]*sync.Mutex{}
+	}
+	lock := svr.syncAdmission[sessionID]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		svr.syncAdmission[sessionID] = lock
+	}
+	svr.syncAdmissionMu.Unlock()
+	lock.Lock()
+	return lock.Unlock
 }
 
 func (svr *Server) setSyncRuntime(sessionID string, runtime *syncRuntime) {

@@ -140,14 +140,19 @@ type actionSyncEnv struct {
 	failures       map[string]bool
 	routeFailures  map[string]bool
 	deleteFailures map[string]bool
+	cloneStarted   chan struct{}
+	cloneRelease   chan struct{}
 
 	mu     sync.Mutex
 	events []string
 }
 
-func newActionSyncEnv(t *testing.T) *actionSyncEnv {
+func newActionSyncEnv(t *testing.T, stores ...lifecycle.Store) *actionSyncEnv {
 	t.Helper()
-	store := &actionSyncStore{state: lifecycle.NewState()}
+	var store lifecycle.Store = &actionSyncStore{state: lifecycle.NewState()}
+	if len(stores) != 0 {
+		store = stores[0]
+	}
 	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: actionSyncConnectionID}
 	managerKey := lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager}
 	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: actionSyncConnectionID}
@@ -165,6 +170,14 @@ func newActionSyncEnv(t *testing.T) *actionSyncEnv {
 	env := &actionSyncEnv{control: control, uids: map[string]string{}, failures: map[string]bool{}, routeFailures: map[string]bool{}, deleteFailures: map[string]bool{}}
 	hooks := resourceadapter.SyncHooks{
 		EnsureClone: func(_ context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
+			if env.cloneStarted != nil {
+				select {
+				case <-env.cloneStarted:
+				default:
+					close(env.cloneStarted)
+				}
+				<-env.cloneRelease
+			}
 			payload := actionSyncPayload(t, record)
 			target := "deployments/" + strings.TrimPrefix(payload.Source, "deployments/") + "-sync-" + strings.TrimPrefix(payload.Source, "deployments/")
 			env.record("clone:" + payload.Source)

@@ -20,12 +20,16 @@ import (
 // Creation remains with proxy admission, which assembles the attachment before
 // publishing its lifecycle record.
 type ProxyAttachment struct {
+	EnsureFunc  func(context.Context, *lifecycle.ResourceRecord) (lifecycle.Observation, error)
 	Leave       func(context.Context, *lifecycle.ResourceRecord) error
 	ObserveFunc func(context.Context, *lifecycle.ResourceRecord) (lifecycle.Observation, error)
 }
 
-func (ProxyAttachment) Ensure(context.Context, *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
-	return lifecycle.Observation{}, errors.New("proxy attachment creation requires proxy admission")
+func (a ProxyAttachment) Ensure(ctx context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
+	if a.EnsureFunc == nil {
+		return lifecycle.Observation{}, errors.New("proxy attachment creation requires proxy admission")
+	}
+	return a.EnsureFunc(ctx, record)
 }
 
 func (a ProxyAttachment) Delete(ctx context.Context, record *lifecycle.ResourceRecord) error {

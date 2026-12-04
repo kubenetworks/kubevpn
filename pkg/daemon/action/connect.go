@@ -23,6 +23,11 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 	if !svr.IsSudo {
 		return svr.redirectConnectToSudoDaemon(req, resp, logger)
 	}
+	releaseAdmission, err := svr.admitMutation()
+	if err != nil {
+		return err
+	}
+	defer releaseAdmission()
 
 	// Tag every root-daemon log for this connection with its ID from the moment the request
 	// arrives (the user daemon always forwards it), so the whole lifecycle — idempotency guard,

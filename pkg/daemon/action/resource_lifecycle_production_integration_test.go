@@ -283,10 +283,12 @@ func (e *productionAdmissionEnv) proxyError(ctx context.Context, namespace, mana
 
 type productionManagerRPC struct {
 	rpc.UnimplementedTunConfigServiceServer
-	clientset *fake.Clientset
-	mu        sync.Mutex
-	injects   []*rpc.InjectRequest
-	injectErr error
+	clientset     *fake.Clientset
+	mu            sync.Mutex
+	injects       []*rpc.InjectRequest
+	injectErr     error
+	injectStarted chan struct{}
+	injectRelease chan struct{}
 }
 
 func startProductionManagerRPC(t *testing.T, clientset *fake.Clientset) *productionManagerRPC {
@@ -311,7 +313,16 @@ func (m *productionManagerRPC) ProxyInject(req *rpc.InjectRequest, stream rpc.Tu
 		return err
 	}
 	m.injects = append(m.injects, proto.Clone(req).(*rpc.InjectRequest))
+	started, release := m.injectStarted, m.injectRelease
 	m.mu.Unlock()
+	if started != nil {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+	}
 	for _, workload := range req.GetWorkloads() {
 		if err := m.writeVirtual(stream.Context(), req, workload); err != nil {
 			return err

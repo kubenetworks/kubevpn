@@ -4,9 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/yaml"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/controlplane"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
@@ -114,6 +123,212 @@ func assertFinalReviewIncompleteGraphPreserved(t *testing.T, env *disconnectGrap
 	}
 }
 
+type finalReviewRouteClient struct {
+	rpc.DaemonClient
+	mu    sync.Mutex
+	calls []rpc.RouteRequest
+}
+
+func (c *finalReviewRouteClient) Route(_ context.Context, req *rpc.RouteRequest, _ ...grpc.CallOption) (*rpc.RouteResponse, error) {
+	c.mu.Lock()
+	c.calls = append(c.calls, *req)
+	c.mu.Unlock()
+	return &rpc.RouteResponse{}, nil
+}
+
+func (c *finalReviewRouteClient) Status(context.Context, *rpc.StatusRequest, ...grpc.CallOption) (*rpc.StatusResponse, error) {
+	return &rpc.StatusResponse{List: []*rpc.Status{{ConnectionID: "route-connection", IPv4: "127.0.0.1", Status: StatusOk}}}, nil
+}
+
+func (c *finalReviewRouteClient) requests() []rpc.RouteRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]rpc.RouteRequest(nil), c.calls...)
+}
+
+func newFinalReviewRouteServer(store lifecycle.Store, client rpc.DaemonClient) (*Server, *handler.ConnectOptions) {
+	connectionID := "route-connection"
+	control := &handler.ConnectOptions{ConnectionID: connectionID, ManagerNamespace: "manager", WorkloadNamespace: "work"}
+	svr := &Server{
+		resourceStore: store,
+		registry:      connectionRegistry{list: []handler.Connection{control}, currentID: connectionID},
+		sudoHealth:    map[string]tunIP{connectionID: {v4: "127.0.0.1", status: StatusOk}},
+		GetClient:     func(bool) (rpc.DaemonClient, error) { return client, nil },
+	}
+	svr.resources = lifecycle.NewManager(store, svr.lifecycleAdapters())
+	return svr, control
+}
+
+func TestFinalReviewRouteAddRestartAndDeleteUseCanonicalRecords(t *testing.T) {
+	store := &actionSyncStore{state: lifecycle.NewState()}
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: "route-connection"}
+	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionKey.ID}
+	managerKey := lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager}
+	if err := store.Update(func(state *lifecycle.State) error {
+		state.Resources[managerKey] = &lifecycle.ResourceRecord{Key: managerKey, Scope: lifecycle.ScopeCluster, Phase: lifecycle.PhaseActive}
+		state.Resources[connectionKey] = &lifecycle.ResourceRecord{Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, Phase: lifecycle.PhaseActive}
+		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client := &finalReviewRouteClient{}
+	svr, _ := newFinalReviewRouteServer(store, client)
+	ctx := context.Background()
+	if _, err := svr.Route(ctx, &rpc.RouteRequest{Cidr: "192.0.2.0/24", Type: rpc.RouteType_ROUTE_ADD}); err != nil {
+		t.Fatal(err)
+	}
+	routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindRoute, ID: lifecycle.StableID(connectionKey.ID, "192.0.2.0/24")}
+	record := store.Snapshot().Resources[routeKey]
+	if record == nil || record.Phase != lifecycle.PhaseActive || record.RecoveryPolicy != lifecycle.Recreate {
+		t.Fatalf("dynamic route was not canonically persisted: %+v", record)
+	}
+
+	restarted, _ := newFinalReviewRouteServer(store, client)
+	_ = restarted.resources.Recover(ctx)
+	requests := client.requests()
+	if len(requests) != 2 || requests[1].Type != rpc.RouteType_ROUTE_ADD || requests[1].Cidr != "192.0.2.0/24" {
+		t.Fatalf("route recovery requests = %+v, want exactly one replayed add", requests)
+	}
+	if _, err := restarted.Route(ctx, &rpc.RouteRequest{Cidr: "192.0.2.0/24", Type: rpc.RouteType_ROUTE_DELETE}); err != nil {
+		t.Fatal(err)
+	}
+	requests = client.requests()
+	if len(requests) != 3 || requests[2].Type != rpc.RouteType_ROUTE_DELETE {
+		t.Fatalf("route delete requests = %+v", requests)
+	}
+	if got := store.Snapshot().Resources[routeKey]; got == nil || got.Phase != lifecycle.PhaseRemoved {
+		t.Fatalf("deleted route record = %+v, want Removed", got)
+	}
+}
+
+func TestFinalReviewQuitRejectsConnectAfterTargetEnumeration(t *testing.T) {
+	env := newProductionAdmissionEnv(t)
+	defer env.rootRPC.Close()
+	ctx := context.Background()
+	connectionA := env.connect(ctx, "work-a", "manager-a")
+	connection, _ := env.svr.registry.find(connectionA)
+	cleanupStarted := make(chan struct{})
+	releaseCleanup := make(chan struct{})
+	connection.(*handler.ConnectOptions).AddRollbackFunc(func() error {
+		close(cleanupStarted)
+		<-releaseCleanup
+		return nil
+	})
+	quitDone := make(chan error, 1)
+	go func() { quitDone <- env.svr.Quit(&fakeQuitServer{ctx: context.Background()}) }()
+	<-cleanupStarted
+
+	stream, err := env.userClient.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stream.Send(&rpc.ConnectRequest{Namespace: "work-b", ManagerNamespace: "manager-b", KubeconfigBytes: env.kubeconfig, Image: config.Image}); err != nil {
+		t.Fatal(err)
+	}
+	_ = stream.CloseSend()
+	var connectErr error
+	for {
+		_, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			connectErr = recvErr
+			break
+		}
+	}
+	close(releaseCleanup)
+	if err := <-quitDone; err != nil {
+		t.Fatalf("quit cleanup: %v", err)
+	}
+	if connectErr == nil || !strings.Contains(connectErr.Error(), lifecycle.ErrParentDeleting.Error()) {
+		t.Fatalf("concurrent Connect error = %v, want daemon admission rejection", connectErr)
+	}
+	connectionB := "bbbbbbbbbbbb"
+	if current, _ := env.svr.registry.find(connectionB); current != nil {
+		t.Fatal("Connect escaped Quit admission and retained a user runtime")
+	}
+	if current, _ := env.root.registry.find(connectionB); current != nil {
+		t.Fatal("Connect escaped Quit admission and retained a root runtime")
+	}
+	if record := env.store.Snapshot().Resources[lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionB}]; record != nil && record.Phase != lifecycle.PhaseRemoved {
+		t.Fatalf("Connect escaped Quit admission and left Store state: %+v", record)
+	}
+}
+
+func TestFinalReviewEarlyConnectFailureLeavesNoStoreConnection(t *testing.T) {
+	store := &actionSyncStore{state: lifecycle.NewState()}
+	control := &handler.ConnectOptions{ConnectionID: "conn-no-side-effect", ManagerNamespace: "manager", WorkloadNamespace: "work"}
+	svr := &Server{resourceStore: store}
+	managerKey := lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager}
+	if err := store.Update(func(state *lifecycle.State) error {
+		state.Resources[managerKey] = &lifecycle.ResourceRecord{Key: managerKey, Scope: lifecycle.ScopeCluster, Phase: lifecycle.PhaseActive}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publishErr := errors.New("early SOCKS bind failure")
+	adapter := ConnectionAdapter{server: svr, publish: func(context.Context, *controlSessionOperation) error { return publishErr }}
+	manager := lifecycle.NewManager(store, map[lifecycle.Kind]lifecycle.Adapter{lifecycle.KindConnection: adapter})
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: control.ConnectionID}
+	operation := &controlSessionOperation{connect: control}
+	_, err := manager.Ensure(withControlSessionOperation(context.Background(), operation), lifecycle.ResourceRecord{
+		Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, RecoveryPolicy: lifecycle.Recreate,
+	})
+	if !errors.Is(err, publishErr) {
+		t.Fatalf("ensure error = %v, want early failure", err)
+	}
+	if record := store.Snapshot().Resources[connectionKey]; record != nil {
+		t.Fatalf("no-side-effect Connect fabricated Store ownership: %+v", record)
+	}
+	if record := store.Snapshot().Resources[lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: control.ConnectionID}]; record != nil {
+		t.Fatalf("no-side-effect Connect fabricated root record: %+v", record)
+	}
+}
+
+func TestFinalReviewConcurrentSameSourceSyncHasSingleOwner(t *testing.T) {
+	env := newActionSyncEnv(t)
+	env.cloneStarted = make(chan struct{})
+	env.cloneRelease = make(chan struct{})
+	errs := make(chan error, 2)
+	go func() { errs <- env.sync("deployments/a") }()
+	<-env.cloneStarted
+	go func() { errs <- env.sync("deployments/a") }()
+	close(env.cloneRelease)
+	var success, alreadyExists int
+	for range 2 {
+		err := <-errs
+		switch {
+		case err == nil:
+			success++
+		case errors.Is(err, lifecycle.ErrAlreadyExists):
+			alreadyExists++
+		default:
+			t.Fatalf("unexpected concurrent sync error: %v", err)
+		}
+	}
+	if success != 1 || alreadyExists != 1 {
+		t.Fatalf("concurrent sync success=%d AlreadyExists=%d", success, alreadyExists)
+	}
+	if got := len(env.control.GetSyncSessions()); got != 1 {
+		t.Fatalf("public sessions = %d, want one", got)
+	}
+	counts := map[string]int{}
+	for _, event := range env.Events() {
+		for _, prefix := range []string{"clone:", "worker:", "route:"} {
+			if len(event) >= len(prefix) && event[:len(prefix)] == prefix {
+				counts[prefix]++
+			}
+		}
+	}
+	for _, prefix := range []string{"clone:", "worker:", "route:"} {
+		if counts[prefix] != 1 {
+			t.Fatalf("events = %v, %s count = %d, want one", env.Events(), prefix, counts[prefix])
+		}
+	}
+}
+
 func TestFinalReviewStoreFallbackDoesNotSkipRootCleanup(t *testing.T) {
 	env := newConnectedSyncEnv(t, "conn-store-fallback-root")
 	env.control.RemoveSyncSession(env.sessionID)
@@ -130,6 +345,70 @@ func TestFinalReviewStoreFallbackDoesNotSkipRootCleanup(t *testing.T) {
 	env.AssertEvents("disconnect-data-plane", "cleanup-control")
 	if env.ConnectionExists("conn-store-fallback-root") {
 		t.Fatal("successful fallback retained runtime connection")
+	}
+}
+
+func TestFinalReviewProxyAndDisconnectSerializeDomainMutation(t *testing.T) {
+	env := newProductionAdmissionEnv(t)
+	defer env.rootRPC.Close()
+	ctx := context.Background()
+	connectionID := env.connect(ctx, "work-a", "manager-a")
+	env.manager.injectStarted = make(chan struct{})
+	env.manager.injectRelease = make(chan struct{})
+	proxyDone := make(chan error, 1)
+	go func() {
+		_, err := env.proxyError(ctx, "work-a", "manager-a", "concurrent")
+		proxyDone <- err
+	}()
+	<-env.manager.injectStarted
+	disconnectDone := make(chan error, 1)
+	go func() {
+		disconnectDone <- env.svr.Disconnect(&disconnectGraphStream{ctx: context.Background(), req: &rpc.DisconnectRequest{ConnectionID: &connectionID}})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		record := env.store.Snapshot().Resources[lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}]
+		if record != nil && (record.Phase == lifecycle.PhaseDeleting || record.Phase == lifecycle.PhaseRemoved) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Disconnect did not close Connection admission")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-disconnectDone:
+		if err != nil {
+			t.Fatalf("early Disconnect: %v", err)
+		}
+		disconnectDone = nil
+	case <-time.After(100 * time.Millisecond):
+		// Correct admission keeps Disconnect joined behind the in-flight Proxy.
+	}
+	close(env.manager.injectRelease)
+	if err := <-proxyDone; err != nil {
+		t.Fatalf("admitted Proxy failed: %v", err)
+	}
+	if disconnectDone != nil {
+		if err := <-disconnectDone; err != nil {
+			t.Fatalf("Disconnect after admitted Proxy: %v", err)
+		}
+	}
+	configMap, err := env.clientset.CoreV1().ConfigMaps("manager-a").Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var virtuals []controlplane.Virtual
+	if err = yaml.Unmarshal([]byte(configMap.Data[config.KeyEnvoy]), &virtuals); err != nil {
+		t.Fatal(err)
+	}
+	for _, virtual := range virtuals {
+		if len(virtual.Rules) != 0 {
+			t.Fatalf("Proxy published rules after graph cleanup: %+v", virtuals)
+		}
+	}
+	if current, _ := env.svr.registry.find(connectionID); current != nil {
+		t.Fatal("Disconnect lost the finalization race")
 	}
 }
 

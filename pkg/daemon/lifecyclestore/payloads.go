@@ -13,6 +13,12 @@ type RoutePayload struct {
 	ExtraNodeIP bool     `json:"ExtraNodeIP"`
 }
 
+// RouteRulePayload identifies one dynamic route and the root TUN operation.
+type RouteRulePayload struct {
+	CIDR   string `json:"CIDR"`
+	Device string `json:"Device"`
+}
+
 // ConnectionPayload contains the control-plane settings needed to replay a connection.
 type ConnectionPayload struct {
 	RequestRaw           []byte       `json:"RequestRaw,omitempty"`

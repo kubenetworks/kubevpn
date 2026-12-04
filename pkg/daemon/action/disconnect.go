@@ -167,25 +167,44 @@ func (svr *Server) validateConnectionGraphForCleanup(resources *lifecycle.Manage
 	}
 	snapshot := resources.Snapshot()
 	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: connectionID}
-	requirePresent := func(key lifecycle.ResourceKey) error {
-		record := snapshot.Resources[key]
-		if record == nil || record.Phase == lifecycle.PhaseRemoved {
-			return fmt.Errorf("live runtime requires non-removed Store record %s", key.String())
+	connectionRecord := snapshot.Resources[connectionKey]
+	if connectionRecord == nil || connectionRecord.Phase == lifecycle.PhaseRemoved {
+		if len(knownSessions) != 0 {
+			return fmt.Errorf("live sync runtime requires non-removed Store record %s", connectionKey.String())
 		}
+		// Legacy sync-free runtimes use the complete fallback below, which still
+		// performs proxy, root, and control cleanup.
 		return nil
 	}
-	if err := requirePresent(connectionKey); err != nil {
-		return err
+	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID}
+	dataPlane := snapshot.Resources[dataPlaneKey]
+	if connection != nil && dataPlane == nil {
+		return fmt.Errorf("live runtime requires Store record %s", dataPlaneKey.String())
 	}
-	if connection != nil {
-		if err := requirePresent(lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID}); err != nil {
-			return err
+	if connection != nil && dataPlane.Phase == lifecycle.PhaseRemoved && connectionRecord.Phase == lifecycle.PhaseActive {
+		return fmt.Errorf("active runtime requires non-removed Store record %s", dataPlaneKey.String())
+	}
+	if dataPlane != nil && dataPlane.Phase == lifecycle.PhaseRemoved {
+		for _, record := range snapshot.Resources {
+			if record.Phase == lifecycle.PhaseRemoved || record.Owner == nil || *record.Owner != connectionKey {
+				continue
+			}
+			for _, required := range record.Requires {
+				if required == dataPlaneKey {
+					return fmt.Errorf("pending dependent %s still requires removed Store record %s", record.Key.String(), dataPlaneKey.String())
+				}
+			}
 		}
 	}
 	for sessionID := range knownSessions {
 		for _, kind := range []lifecycle.Kind{lifecycle.KindSyncSession, lifecycle.KindSyncRoute, lifecycle.KindSyncClone} {
-			if err := requirePresent(lifecycle.ResourceKey{Kind: kind, ID: sessionID}); err != nil {
-				return err
+			key := lifecycle.ResourceKey{Kind: kind, ID: sessionID}
+			record := snapshot.Resources[key]
+			if record == nil {
+				return fmt.Errorf("live sync runtime requires Store record %s", key.String())
+			}
+			if record.Phase == lifecycle.PhaseRemoved && connectionRecord.Phase == lifecycle.PhaseActive {
+				return fmt.Errorf("active sync runtime requires non-removed Store record %s", key.String())
 			}
 		}
 	}
@@ -238,11 +257,13 @@ func (svr *Server) cleanupConnectionWithoutGraph(ctx context.Context, connection
 	if controller, ok := connection.(handler.ProxyController); ok {
 		errs = append(errs, controller.LeaveAllProxyResources(ctx))
 	}
-	rootErr := (resourceadapter.RootDataPlane{Client: rootDataPlaneClient{server: svr}}).Delete(ctx, &lifecycle.ResourceRecord{
-		Key: lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID},
-	})
-	if rootErr != nil {
-		errs = append(errs, rootErr)
+	if svr.GetClient != nil {
+		rootErr := (resourceadapter.RootDataPlane{Client: rootDataPlaneClient{server: svr}}).Delete(ctx, &lifecycle.ResourceRecord{
+			Key: lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: connectionID},
+		})
+		if rootErr != nil {
+			errs = append(errs, rootErr)
+		}
 	}
 	errs = append(errs, cleanupConnection(ctx, connection))
 	return errors.Join(errs...)

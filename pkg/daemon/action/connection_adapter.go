@@ -24,6 +24,15 @@ import (
 // controlSessionOperation carries the live RPC and prepared control session into
 // ConnectionAdapter.Ensure. It is operation-scoped so the Server-wide adapter
 // registry never retains a caller's stream, logger, or cancellation context.
+type connectionPublicationEvidence struct {
+	managerPartial  bool
+	rootEstablished bool
+}
+
+func (e connectionPublicationEvidence) hasSideEffects() bool {
+	return e.managerPartial || e.rootEstablished
+}
+
 type controlSessionOperation struct {
 	req           *rpc.ConnectRequest
 	resp          rpc.Daemon_ConnectServer
@@ -34,6 +43,7 @@ type controlSessionOperation struct {
 	resolvedBytes []byte
 	connResp      *grpc.BidiStreamingClient[rpc.ConnectRequest, rpc.ConnectResponse]
 	connRespMu    *sync.Mutex
+	evidence      connectionPublicationEvidence
 }
 
 type controlSessionOperationKey struct{}
@@ -73,7 +83,13 @@ func (a ConnectionAdapter) Ensure(ctx context.Context, record *lifecycle.Resourc
 		Health:    lifecycle.HealthUnknown,
 	}
 	publishErr := publish(ctx, operation)
-	graphErr := a.server.publishConnectionGraph(operation.connect)
+	if publishErr == nil {
+		operation.evidence.rootEstablished = true
+	}
+	if !operation.evidence.hasSideEffects() {
+		return lifecycle.Observation{}, publishErr
+	}
+	graphErr := a.server.publishConnectionGraph(operation.connect, operation.evidence)
 	if err := errors.Join(publishErr, graphErr); err != nil {
 		return base, err
 	}
@@ -172,7 +188,7 @@ func (svr *Server) prepareConnectionResource(control *handler.ConnectOptions) (l
 // publishConnectionGraph retains the root and optional SOCKS references created
 // by the existing connect flow. TrafficManager is a shared requirement and is
 // deliberately neither owned nor deleted here.
-func (svr *Server) publishConnectionGraph(control *handler.ConnectOptions) error {
+func (svr *Server) publishConnectionGraph(control *handler.ConnectOptions, evidence connectionPublicationEvidence) error {
 	if svr.resourceStore == nil {
 		return errors.New("connection lifecycle store is not initialized")
 	}
@@ -199,20 +215,22 @@ func (svr *Server) publishConnectionGraph(control *handler.ConnectOptions) error
 		if state.Resources[managerKey] == nil {
 			return fmt.Errorf("required resource %s not found", managerKey.String())
 		}
-		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{
-			Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: connectionResourceKeyPointer(connectionKey),
-			Phase: lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.Recreate,
-			ObjectRef: lifecycle.ObjectRef{Name: connectionID},
+		if evidence.rootEstablished {
+			state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{
+				Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: connectionResourceKeyPointer(connectionKey),
+				Phase: lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.Recreate,
+				ObjectRef: lifecycle.ObjectRef{Name: connectionID},
+			}
+			// Until proxy admission publishes per-attachment records, this owner-scoped
+			// aggregate preserves the existing leave-all-before-root teardown guarantee.
+			state.Resources[proxyKey] = &lifecycle.ResourceRecord{
+				Key: proxyKey, Scope: lifecycle.ScopeCluster, Owner: connectionResourceKeyPointer(connectionKey),
+				Requires: []lifecycle.ResourceKey{dataPlaneKey, managerKey}, Phase: lifecycle.PhaseActive,
+				Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly,
+				ObjectRef: lifecycle.ObjectRef{Namespace: control.GetManagerNamespace(), Name: config.ConfigMapPodTrafficManager},
+			}
 		}
-		// Until proxy admission publishes per-attachment records, this owner-scoped
-		// aggregate preserves the existing leave-all-before-root teardown guarantee.
-		state.Resources[proxyKey] = &lifecycle.ResourceRecord{
-			Key: proxyKey, Scope: lifecycle.ScopeCluster, Owner: connectionResourceKeyPointer(connectionKey),
-			Requires: []lifecycle.ResourceKey{dataPlaneKey, managerKey}, Phase: lifecycle.PhaseActive,
-			Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly,
-			ObjectRef: lifecycle.ObjectRef{Namespace: control.GetManagerNamespace(), Name: config.ConfigMapPodTrafficManager},
-		}
-		if control.GetSocksListenAddr() != "" {
+		if evidence.rootEstablished && control.GetSocksListenAddr() != "" {
 			state.Resources[socksKey] = &lifecycle.ResourceRecord{
 				Key: socksKey, Scope: lifecycle.ScopeDaemon, Owner: connectionResourceKeyPointer(connectionKey), Requires: []lifecycle.ResourceKey{dataPlaneKey},
 				Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.Recreate,
@@ -238,6 +256,15 @@ func (svr *Server) lifecycleAdapters() map[lifecycle.Kind]lifecycle.Adapter {
 		lifecycle.KindConnection: ConnectionAdapter{server: svr},
 		lifecycle.KindDataPlane:  resourceadapter.RootDataPlane{Client: rootDataPlaneClient{server: svr}},
 		lifecycle.KindProxyAttachment: resourceadapter.ProxyAttachment{
+			EnsureFunc: func(ctx context.Context, record *lifecycle.ResourceRecord) (lifecycle.Observation, error) {
+				operation := proxyAdmissionOperationFrom(ctx)
+				if operation == nil || operation.controller == nil {
+					return lifecycle.Observation{}, errors.New("proxy admission operation is required")
+				}
+				observation := lifecycle.Observation{ObjectRef: record.ObjectRef, Health: lifecycle.HealthHealthy, Revision: record.Revision}
+				err := operation.controller.CreateRemoteInboundPod(ctx, operation.namespace, operation.workloads, operation.headers, operation.portMap, operation.image, operation.tunV4, operation.tunV6)
+				return observation, err
+			},
 			Leave: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
 				if record.Owner == nil {
 					return errors.New("proxy attachment connection owner is required")
@@ -262,11 +289,11 @@ func (svr *Server) lifecycleAdapters() map[lifecycle.Kind]lifecycle.Adapter {
 			ObserveFunc: observeStoredConnectionResource,
 		},
 		lifecycle.KindRoute: resourceadapter.Route{
-			Apply: func(context.Context, *lifecycle.ResourceRecord) error {
-				return errors.New("route creation requires route admission")
+			Apply: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
+				return svr.applyStoredRoute(ctx, record, rpc.RouteType_ROUTE_ADD)
 			},
-			Remove: func(context.Context, *lifecycle.ResourceRecord) error {
-				return errors.New("route removal requires route admission metadata")
+			Remove: func(ctx context.Context, record *lifecycle.ResourceRecord) error {
+				return svr.applyStoredRoute(ctx, record, rpc.RouteType_ROUTE_DELETE)
 			},
 		},
 		lifecycle.KindSyncSession:    resourceadapter.SyncAdapter{Hooks: hooks},

@@ -310,7 +310,7 @@ func TestConnectionAdapterEnsureFailureRetainsRootCleanupReference(t *testing.T)
 	adapter := ConnectionAdapter{server: svr, publish: func(context.Context, *controlSessionOperation) error { return publishErr }}
 	manager := lifecycle.NewManager(store, map[lifecycle.Kind]lifecycle.Adapter{lifecycle.KindConnection: adapter})
 	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: control.ConnectionID}
-	operation := &controlSessionOperation{connect: control}
+	operation := &controlSessionOperation{connect: control, evidence: connectionPublicationEvidence{managerPartial: true, rootEstablished: true}}
 	_, err := manager.Ensure(withControlSessionOperation(context.Background(), operation), lifecycle.ResourceRecord{
 		Key: connectionKey, Scope: lifecycle.ScopeDaemon, Requires: []lifecycle.ResourceKey{managerKey}, RecoveryPolicy: lifecycle.Recreate,
 	})

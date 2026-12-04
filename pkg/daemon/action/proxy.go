@@ -20,6 +20,28 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
+type proxyAdmissionOperation struct {
+	controller handler.ProxyController
+	namespace  string
+	workloads  []string
+	headers    map[string]string
+	portMap    []string
+	image      string
+	tunV4      string
+	tunV6      string
+}
+
+type proxyAdmissionOperationKey struct{}
+
+func withProxyAdmissionOperation(ctx context.Context, operation *proxyAdmissionOperation) context.Context {
+	return context.WithValue(ctx, proxyAdmissionOperationKey{}, operation)
+}
+
+func proxyAdmissionOperationFrom(ctx context.Context) *proxyAdmissionOperation {
+	operation, _ := ctx.Value(proxyAdmissionOperationKey{}).(*proxyAdmissionOperation)
+	return operation
+}
+
 // Proxy
 //  1. if not connect to cluster
 //     1.1 connect to cluster
@@ -147,7 +169,20 @@ func (svr *Server) Proxy(resp rpc.Daemon_ProxyServer) (err error) {
 		return err
 	}
 	image := podList[0].Spec.Containers[0].Image
-	err = pc.CreateRemoteInboundPod(plog.WithLogger(cancel, logger), req.Namespace, workloads, req.Headers, req.PortMap, image, tunV4, tunV6)
+	resources, resourceErr := svr.lifecycleResources()
+	if resourceErr != nil {
+		return resourceErr
+	}
+	proxyKey := lifecycle.ResourceKey{Kind: lifecycle.KindProxyAttachment, ID: connectionID}
+	record := resources.Snapshot().Resources[proxyKey]
+	if record == nil || record.Phase == lifecycle.PhaseRemoved {
+		return fmt.Errorf("proxy attachment %s: %w", connectionID, config.ErrConnectionNotFound)
+	}
+	operation := &proxyAdmissionOperation{
+		controller: pc, namespace: req.Namespace, workloads: workloads, headers: req.Headers, portMap: req.PortMap,
+		image: image, tunV4: tunV4, tunV6: tunV6,
+	}
+	_, err = resources.Ensure(withProxyAdmissionOperation(plog.WithLogger(cancel, logger), operation), *record)
 	if err != nil {
 		plog.G(ctx).Errorf("Failed to inject inbound sidecar: %v", err)
 		return err

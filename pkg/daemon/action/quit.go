@@ -18,6 +18,8 @@ import (
 // Quit handles the Quit RPC, attempting every connection cleanup before stopping
 // the daemon. Failed user graphs remain CleanupPending for the next startup.
 func (svr *Server) Quit(resp rpc.Daemon_QuitServer) error {
+	releaseAdmission := svr.daemonGate.beginQuit()
+	defer releaseAdmission()
 	var sendFunc func(string) error
 	var level int32
 	if resp != nil {

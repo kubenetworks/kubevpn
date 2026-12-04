@@ -30,7 +30,8 @@ type Server struct {
 	// It never covers adapter, peer-daemon, or other RPC calls.
 	selectionMu sync.Mutex
 	// connectMu serializes connect decisions through cleanup, setup and publication.
-	connectMu sync.Mutex
+	connectMu  sync.Mutex
+	daemonGate daemonLifecycleGate
 	// persistMu serializes registry snapshots, full recovery batches, and persisted-state replacement.
 	persistMu sync.Mutex
 	// newDataSession substitutes privileged setup in daemon integration tests.
@@ -45,6 +46,8 @@ type Server struct {
 	resolveSyncSource func(context.Context, *handler.ConnectOptions, string, string) (string, string, error)
 	syncRuntimeMu     sync.Mutex
 	syncRuntimes      map[string]*syncRuntime
+	syncAdmissionMu   sync.Mutex
+	syncAdmission     map[string]*sync.Mutex
 
 	// SSH server state is independent of DNS and connection membership.
 	sshMu         sync.Mutex

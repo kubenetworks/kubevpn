@@ -208,6 +208,14 @@ func TestProxyDoesNotOverwriteConcurrentConnectionUse(t *testing.T) {
 	release := make(chan struct{})
 	controlB := &proxySelectionConnection{ConnectOptions: &handler.ConnectOptions{ConnectionID: "conn-b", ManagerNamespace: "manager"}, started: started, release: release}
 	store := selectionTestStore(controlA, controlB)
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: controlB.ConnectionID}
+	proxyKey := lifecycle.ResourceKey{Kind: lifecycle.KindProxyAttachment, ID: controlB.ConnectionID}
+	if err := store.Update(func(state *lifecycle.State) error {
+		state.Resources[proxyKey] = &lifecycle.ResourceRecord{Key: proxyKey, Scope: lifecycle.ScopeCluster, Owner: &connectionKey, Phase: lifecycle.PhaseActive}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	peer := &proxySelectionPeer{connectionID: controlB.ConnectionID}
 	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "proxy-selection.log")}
 	t.Cleanup(func() { _ = logFile.Close() })

@@ -2,13 +2,16 @@ package action
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 
 	"github.com/containernetworking/cni/pkg/types"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/tun"
 	netutil "github.com/wencaiwulue/kubevpn/v2/pkg/util/netutil"
 )
@@ -42,15 +45,40 @@ func (svr *Server) Route(ctx context.Context, req *rpc.RouteRequest) (*rpc.Route
 		if err != nil {
 			return nil, err
 		}
-		client, err := svr.GetClient(true)
+		resources, err := svr.lifecycleResources()
 		if err != nil {
 			return nil, err
 		}
-		return client.Route(ctx, &rpc.RouteRequest{
-			Cidr: ipNet.String(),
-			Type: req.Type,
-			Dev:  tunName,
-		})
+		connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: conn.GetConnectionID()}
+		dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: conn.GetConnectionID()}
+		routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindRoute, ID: lifecycle.StableID(conn.GetConnectionID(), ipNet.String())}
+		domain, err := marshalRouteDomain(ipNet.String(), tunName)
+		if err != nil {
+			return nil, err
+		}
+		switch req.Type {
+		case rpc.RouteType_ROUTE_ADD:
+			_, err = resources.Ensure(ctx, lifecycle.ResourceRecord{
+				Key: routeKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Requires: []lifecycle.ResourceKey{dataPlaneKey},
+				Phase: lifecycle.PhaseCreating, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.Recreate,
+				ObjectRef: lifecycle.ObjectRef{Name: tunName, Path: ipNet.String()}, DomainRef: domain,
+			})
+		case rpc.RouteType_ROUTE_DELETE:
+			stored := resources.Snapshot().Resources[routeKey]
+			if stored == nil || stored.Phase == lifecycle.PhaseRemoved {
+				// Compatibility for routes created before lifecycle persistence.
+				client, clientErr := svr.GetClient(true)
+				if clientErr != nil {
+					return nil, clientErr
+				}
+				return client.Route(ctx, &rpc.RouteRequest{Cidr: ipNet.String(), Type: req.Type, Dev: tunName})
+			}
+			err = resources.Delete(ctx, routeKey)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &rpc.RouteResponse{}, nil
 	}
 
 	_, ipNet, err := net.ParseCIDR(req.Cidr)
@@ -67,4 +95,28 @@ func (svr *Server) Route(ctx context.Context, req *rpc.RouteRequest) (*rpc.Route
 		return nil, err
 	}
 	return &rpc.RouteResponse{}, nil
+}
+
+func marshalRouteDomain(cidr, device string) (lifecycle.DomainRef, error) {
+	raw, err := json.Marshal(lifecyclestore.RouteRulePayload{CIDR: cidr, Device: device})
+	if err != nil {
+		return lifecycle.DomainRef{}, err
+	}
+	return lifecycle.DomainRef{Type: "route", Version: 1, Payload: raw}, nil
+}
+
+func (svr *Server) applyStoredRoute(ctx context.Context, record *lifecycle.ResourceRecord, routeType rpc.RouteType) error {
+	var payload lifecyclestore.RouteRulePayload
+	if err := json.Unmarshal(record.DomainRef.Payload, &payload); err != nil {
+		return fmt.Errorf("decode route %s: %w", record.Key.String(), err)
+	}
+	if payload.CIDR == "" || payload.Device == "" {
+		return fmt.Errorf("route %s has incomplete domain payload", record.Key.String())
+	}
+	client, err := svr.GetClient(true)
+	if err != nil {
+		return err
+	}
+	_, err = client.Route(ctx, &rpc.RouteRequest{Cidr: payload.CIDR, Type: routeType, Dev: payload.Device})
+	return err
 }

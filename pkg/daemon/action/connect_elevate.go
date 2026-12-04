@@ -26,6 +26,11 @@ import (
 const defaultSocksListen = "127.0.0.1:1080"
 
 func (svr *Server) redirectConnectToSudoDaemon(req *rpc.ConnectRequest, resp rpc.Daemon_ConnectServer, logger *log.Logger) (err error) {
+	releaseAdmission, err := svr.admitMutation()
+	if err != nil {
+		return err
+	}
+	defer releaseAdmission()
 	operation, err := svr.ensureControlSession(req, resp, logger)
 	if err != nil {
 		return err
@@ -271,6 +276,11 @@ func (svr *Server) forwardConnectToSudo(
 	if err != nil {
 		return err
 	}
+	if operation := controlSessionOperationFrom(ctx); operation != nil {
+		// Manager creation/upgrade may have committed cluster objects even when
+		// the following call or stream fails.
+		operation.evidence.managerPartial = true
+	}
 	if err := connect.CreateOutboundPod(ctx); err != nil {
 		return err
 	}
@@ -302,6 +312,11 @@ func (svr *Server) forwardConnectToSudo(
 	err = cr.Send(req)
 	if err != nil {
 		return err
+	}
+	if operation := controlSessionOperationFrom(ctx); operation != nil {
+		// Once the root request is dispatched, a stream failure cannot prove that
+		// no DataSession was established. Retain the idempotent root cleanup ref.
+		operation.evidence.rootEstablished = true
 	}
 	err = grpcutil.CopyGRPCStream[rpc.ConnectResponse](cr, resp)
 	if err != nil {
