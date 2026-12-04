@@ -271,13 +271,18 @@ func (svr *Server) restoreSyncRuntimes(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("decode connection for sync session %s: %w", key.ID, err))
 			continue
 		}
-		kubeconfig := []byte(request.GetKubeconfigBytes())
-		if len(kubeconfig) == 0 && control.GetFactory() != nil {
+		var kubeconfig []byte
+		if control.GetFactory() != nil {
+			// The retained Factory carries the live SSH-rewritten endpoint. Raw
+			// request bytes predate that rewrite and may be unreachable alone.
 			kubeconfig, _, err = util.ConvertToKubeConfigBytes(control.GetFactory())
 			if err != nil {
 				errs = append(errs, fmt.Errorf("serialize kubeconfig for sync session %s: %w", key.ID, err))
 				continue
 			}
+		}
+		if len(kubeconfig) == 0 {
+			kubeconfig = []byte(request.GetKubeconfigBytes())
 		}
 		if len(kubeconfig) == 0 {
 			errs = append(errs, fmt.Errorf("sync session %s has no kubeconfig for clone cleanup", key.ID))

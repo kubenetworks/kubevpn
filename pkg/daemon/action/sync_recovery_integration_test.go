@@ -28,6 +28,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
 // syncRecoveryEnv drives the real Sync/Unsync RPCs and lifecycle Manager while
@@ -406,6 +407,47 @@ func TestSyncRecoveryRetainsCloneDeletionOwnership(t *testing.T) {
 	}
 	if env.sessionCount() != 0 || env.cloneExists("deployments/b") || env.routeExists("deployments/b") {
 		t.Fatal("Manager did not clean remaining session B")
+	}
+}
+
+func TestFinalReviewRecoveredSyncUsesRetainedSSHResolvedFactory(t *testing.T) {
+	env := newSyncRecoveryEnv(t)
+	if err := env.sync("deployments/a"); err != nil {
+		t.Fatal(err)
+	}
+	originalKubeconfig := strings.Replace(string(env.kubeconfig), env.cluster.URL, "http://127.0.0.1:1", 1)
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{
+		ConnectionID: actionSyncConnectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: originalKubeconfig,
+	})
+	control := &handler.ConnectOptions{
+		ConnectionID: actionSyncConnectionID, ManagerNamespace: "manager", WorkloadNamespace: "work", OwnerID: "owner", RequestRaw: raw,
+	}
+	// The retained control Factory represents the live SSH-rewritten endpoint.
+	if err := control.InitClient(util.InitFactoryByBytes(env.kubeconfig, "work")); err != nil {
+		t.Fatal(err)
+	}
+	next := env.newServer(control)
+	if err := next.restoreSyncRuntimes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	env.svr = next
+	env.control = control
+	options := control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")]
+	if options == nil {
+		t.Fatal("recovered sync session is missing")
+	}
+	restConfig, err := options.GetFactory().ToRESTConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restConfig.Host != env.cluster.URL {
+		t.Fatalf("recovered sync endpoint = %q, want retained SSH endpoint %q", restConfig.Host, env.cluster.URL)
+	}
+	if err = env.unsync("deployments/a"); err != nil {
+		t.Fatalf("unsync through retained SSH endpoint: %v", err)
+	}
+	if env.cloneExists("deployments/a") {
+		t.Fatal("unsync left the clone behind")
 	}
 }
 

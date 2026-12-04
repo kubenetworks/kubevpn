@@ -2,6 +2,7 @@ package action
 
 import (
 	"context"
+	"errors"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/grpcutil"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
@@ -52,10 +53,12 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 				plog.G(ctx).Infof("Data plane already established for connection %s", req.ConnectionID)
 				return resp.Send(&rpc.ConnectResponse{ConnectionID: req.ConnectionID})
 			}
+			// Cleanup is a join barrier; retire the old identity only after it
+			// succeeds so the same instance remains available for an explicit retry.
+			if cleanupErr := existing.Cleanup(context.WithoutCancel(ctx)); cleanupErr != nil {
+				return cleanupErr
+			}
 			svr.registry.removeInstance(existing)
-			// Cleanup is a join barrier; never wait for network/DNS teardown with
-			// the registry lock held, and never allocate the replacement before it finishes.
-			existing.Cleanup(context.WithoutCancel(ctx))
 		}
 	}
 
@@ -97,7 +100,15 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 	}
 	defer func() {
 		if err != nil {
-			ds.Cleanup(cleanupCtx)
+			cleanupErr := ds.Cleanup(cleanupCtx)
+			if cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+				// DoConnect may have allocated a partial network stack. Keep that
+				// exact instance for cleanup retry instead of allocating a duplicate.
+				if req.ConnectionID != "" && ds.Context() != nil {
+					svr.registry.add(ds, false)
+				}
+			}
 			session.Cancel()
 		}
 	}()

@@ -41,6 +41,7 @@ func (svr *Server) ConnectionList(ctx context.Context, req *rpc.ConnectionListRe
 	for _, c := range connections {
 		list = append(list, svr.buildConnectionStatus(ctx, c, ips))
 	}
+	list, currentID = svr.mergeStoreOnlyConnectionStatus(list, currentID, nil)
 	return &rpc.ConnectionListResponse{List: list, CurrentConnectionID: currentID}, nil
 }
 

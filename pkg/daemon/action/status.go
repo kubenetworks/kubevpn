@@ -2,6 +2,7 @@ package action
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/controlplane"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
@@ -56,6 +58,7 @@ func (svr *Server) Status(ctx context.Context, req *rpc.StatusRequest) (*rpc.Sta
 			}(options)
 		}
 		wg.Wait()
+		list, currentID = svr.mergeStoreOnlyConnectionStatus(list, currentID, req.ConnectionIDs)
 		return &rpc.StatusResponse{List: list, CurrentConnectionID: currentID}, nil
 	}
 
@@ -80,7 +83,56 @@ func (svr *Server) Status(ctx context.Context, req *rpc.StatusRequest) (*rpc.Sta
 		}(i, options)
 	}
 	wg.Wait()
+	list, currentID = svr.mergeStoreOnlyConnectionStatus(list, currentID, nil)
 	return &rpc.StatusResponse{List: list, CurrentConnectionID: currentID}, nil
+}
+
+// mergeStoreOnlyConnectionStatus preserves retry visibility after failed replay.
+// Store-only entries never invoke runtime adapters or recover resources.
+func (svr *Server) mergeStoreOnlyConnectionStatus(list []*rpc.Status, currentID string, requested []string) ([]*rpc.Status, string) {
+	if svr.IsSudo || svr.resourceStore == nil {
+		return list, currentID
+	}
+	state := svr.resourceStore.Snapshot()
+	if currentID == "" {
+		currentID = state.CurrentConnectionID
+	}
+	selected := map[string]struct{}{}
+	for _, id := range requested {
+		selected[id] = struct{}{}
+	}
+	present := map[string]struct{}{}
+	for _, entry := range list {
+		present[entry.GetConnectionID()] = struct{}{}
+	}
+	for _, key := range state.SortedKeys() {
+		record := state.Resources[key]
+		if key.Kind != lifecycle.KindConnection || record == nil || record.Phase == lifecycle.PhaseRemoved {
+			continue
+		}
+		if _, ok := present[key.ID]; ok {
+			continue
+		}
+		if len(selected) != 0 {
+			if _, ok := selected[key.ID]; !ok {
+				continue
+			}
+		}
+		entry := &rpc.Status{ConnectionID: key.ID, Status: StatusFailed, Health: string(record.Health)}
+		if entry.Health == "" {
+			entry.Health = string(lifecycle.HealthUnknown)
+		}
+		if record.DomainRef.Type == "connection" {
+			var payload lifecyclestore.ConnectionPayload
+			if json.Unmarshal(record.DomainRef.Payload, &payload) == nil {
+				entry.Namespace = payload.WorkloadNamespace
+				entry.Kubeconfig = payload.OriginKubeconfigPath
+			}
+		}
+		applyConnectionResourceStatus(entry, record)
+		list = append(list, entry)
+	}
+	return list, currentID
 }
 
 func resolveTunIP(connect handler.Connection, ips map[string]tunIP) (v4, v6 string) {

@@ -2,6 +2,7 @@ package action
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -14,9 +15,12 @@ import (
 	"github.com/sirupsen/logrus"
 	xproxy "golang.org/x/net/proxy"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
 func portAccepting(addr string) bool {
@@ -158,6 +162,79 @@ func TestManagedSocksProxy_ListenerExitClearsStateAndReconnects(t *testing.T) {
 		t.Fatalf("replacement SOCKS listener is not serving: %q", addr)
 	}
 	connect.Cleanup(context.Background())
+}
+
+func TestFinalReviewManagedSocksEnableOnReuseSurvivesRestart(t *testing.T) {
+	svr, control, req := recoveryUserFixture(t, recoveryGRPCClient(t, &recoveryPeer{state: StatusOk}))
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: control.ConnectionID}
+	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: control.ConnectionID}
+	payload, err := json.Marshal(lifecyclestore.ConnectionPayload{
+		RequestRaw: control.GetRequestRaw(), ConnectionID: control.ConnectionID, ManagerNamespace: "default", WorkloadNamespace: "default", OwnerID: control.GetOwnerID(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = svr.resourceStore.Update(func(state *lifecycle.State) error {
+		state.Resources[connectionKey].DomainRef = lifecycle.DomainRef{Type: "connection", Version: 1, Payload: payload}
+		state.Resources[connectionKey].RecoveryPolicy = lifecycle.Recreate
+		state.Resources[dataPlaneKey] = &lifecycle.ResourceRecord{Key: dataPlaneKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Phase: lifecycle.PhaseActive, RecoveryPolicy: lifecycle.Recreate}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconnect := proto.Clone(req).(*rpc.ConnectRequest)
+	reconnect.EnableSocks = true
+	reconnect.SocksEgress = true
+	reconnect.SocksListen = "127.0.0.1:0"
+	if err = svr.redirectConnectToSudoDaemon(reconnect, &fakeConnectServer{ctx: context.Background()}, logrus.New()); err != nil {
+		t.Fatal(err)
+	}
+	addr := control.GetSocksListenAddr()
+	if addr == "" || !waitFor(func() bool { return portAccepting(addr) }, 3*time.Second) {
+		t.Fatalf("reused connection SOCKS listener is not serving: %q", addr)
+	}
+	state := svr.resourceStore.Snapshot()
+	storedConnection := state.Resources[connectionKey]
+	var storedPayload lifecyclestore.ConnectionPayload
+	if err = json.Unmarshal(storedConnection.DomainRef.Payload, &storedPayload); err != nil {
+		t.Fatal(err)
+	}
+	persistedRequest := &rpc.ConnectRequest{}
+	if err = proto.Unmarshal(storedPayload.RequestRaw, persistedRequest); err != nil {
+		t.Fatal(err)
+	}
+	if !persistedRequest.GetEnableSocks() || !persistedRequest.GetSocksEgress() {
+		t.Fatalf("stored Connect request lost SOCKS enablement: %+v", persistedRequest)
+	}
+	socksKey := lifecycle.ResourceKey{Kind: lifecycle.KindManagedSOCKS, ID: control.ConnectionID}
+	storedSocks := state.Resources[socksKey]
+	if storedSocks == nil || storedSocks.Phase != lifecycle.PhaseActive {
+		t.Fatalf("stored ManagedSOCKS = %+v", storedSocks)
+	}
+	var socksPayload lifecyclestore.SocksPayload
+	if err = json.Unmarshal(storedSocks.DomainRef.Payload, &socksPayload); err != nil {
+		t.Fatal(err)
+	}
+	if socksPayload.SocksListenAddr != addr || !socksPayload.SocksEgress {
+		t.Fatalf("stored listener config = %+v, want %q", socksPayload, addr)
+	}
+
+	control.ReplaceSocksStop(nil)
+	restored := &handler.ConnectOptions{ConnectionID: control.ConnectionID, RequestRaw: storedPayload.RequestRaw}
+	if err = reconcileManagedSocksProxy(context.Background(), restored, persistedRequest, true); err != nil {
+		t.Fatal(err)
+	}
+	first := restored.GetSocksListenAddr()
+	if first == "" || !waitFor(func() bool { return portAccepting(first) }, 3*time.Second) {
+		t.Fatalf("SOCKS was not recovered exactly once: %q", first)
+	}
+	if err = reconcileManagedSocksProxy(context.Background(), restored, persistedRequest, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.GetSocksListenAddr(); got != first {
+		t.Fatalf("duplicate recovery moved listener from %q to %q", first, got)
+	}
+	restored.Cleanup(context.Background())
 }
 
 func TestManagedSocksProxy_RestorePortConflictKeepsVPNRecovery(t *testing.T) {

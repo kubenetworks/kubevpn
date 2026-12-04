@@ -140,7 +140,24 @@ func TestClusterHostCleanupAlwaysFallsBackToRoot(t *testing.T) {
 // admission, recovery, and Uninstall paths against an isolated real API server.
 // It requires privileges for the real root data plane. The only domain fault
 // injection is one SyncClone delete error; no clone/route implementation is replaced.
+const clusterAcceptanceIsolatedChild = "KUBEVPN_CLUSTER_ACCEPTANCE_ISOLATED_CHILD"
+
 func TestResourceLifecycleClusterAcceptance(t *testing.T) {
+	if os.Getenv(clusterAcceptanceIsolatedChild) != "1" {
+		home := t.TempDir()
+		command := osexec.Command(os.Args[0], "-test.run=^TestResourceLifecycleClusterAcceptance$", "-test.v")
+		command.Env = clusterAcceptanceIsolatedEnvironment(os.Environ(), home)
+		output, err := command.CombinedOutput()
+		t.Logf("isolated acceptance child output:\n%s", output)
+		if strings.Contains(string(output), "--- SKIP: TestResourceLifecycleClusterAcceptance") {
+			t.Skip("isolated real-cluster acceptance prerequisites are unavailable")
+		}
+		if err != nil {
+			t.Fatalf("isolated real-cluster acceptance child: %v", err)
+		}
+		return
+	}
+	assertClusterAcceptanceHomeIsolation(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	clientset, kubeconfig, expectedHost, expectedContext := clusterAcceptanceClient(t, ctx)
@@ -261,6 +278,44 @@ func TestResourceLifecycleClusterAcceptance(t *testing.T) {
 		_, err = env.clientset.AppsV1().Deployments(env.managerNamespaces[workload]).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
 		if !apierrors.IsNotFound(err) {
 			t.Fatalf("manager %s still exists after explicit uninstall: %v", workload, err)
+		}
+	}
+}
+
+func clusterAcceptanceIsolatedEnvironment(environment []string, home string) []string {
+	result := make([]string, 0, len(environment)+4)
+	for _, entry := range environment {
+		name, _, _ := strings.Cut(entry, "=")
+		switch name {
+		case "HOME", "USERPROFILE", "KUBECONFIG", clusterAcceptanceIsolatedChild:
+			continue
+		}
+		result = append(result, entry)
+	}
+	return append(result,
+		"HOME="+home, "USERPROFILE="+home,
+		"KUBECONFIG="+filepath.Join(home, "ambient-must-not-be-used"),
+		clusterAcceptanceIsolatedChild+"=1",
+	)
+}
+
+func assertClusterAcceptanceHomeIsolation(t *testing.T) {
+	t.Helper()
+	home := os.Getenv("HOME")
+	if home == "" || home != os.Getenv("USERPROFILE") {
+		t.Fatalf("isolated HOME/USERPROFILE are not established before initialization: %q/%q", home, os.Getenv("USERPROFILE"))
+	}
+	paths := map[string]string{
+		"config": config.GetConfigFile(), "legacy Store": config.GetDBPath(), "lifecycle Store": config.GetLifecycleStorePath(),
+		"temp": config.GetTempPath(), "process references": config.GetProcessReferencePath(),
+		"user log": config.GetDaemonLogPath(false), "root log": config.GetDaemonLogPath(true),
+		"user socket": config.GetSockPath(false), "root socket": config.GetSockPath(true),
+		"user pid": config.GetPidPath(false), "root pid": config.GetPidPath(true), "syncthing": config.GetSyncthingPath(),
+	}
+	for owner, path := range paths {
+		relative, err := filepath.Rel(home, path)
+		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+			t.Fatalf("%s path %q escapes pre-initialization HOME %q", owner, path, home)
 		}
 	}
 }
@@ -403,8 +458,6 @@ type clusterLifecycleEnv struct {
 func newClusterLifecycleEnv(t *testing.T, testCtx context.Context, clientset kubernetes.Interface, kubeconfig []byte, expectedHost, expectedContext string) *clusterLifecycleEnv {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
 	t.Setenv("KUBECONFIG", filepath.Join(home, "ambient-must-not-be-used"))
 	originalProcessAlive := sudoProcessAlive
 	sudoProcessAlive = func() bool { return true }

@@ -2,6 +2,7 @@ package action
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -15,8 +16,10 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/cluster/manager"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/grpcutil"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/localproxy"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
@@ -59,8 +62,19 @@ func (svr *Server) redirectConnectToSudoDaemon(req *rpc.ConnectRequest, resp rpc
 		// The temporary session is torn down on return, so a replacement SOCKS
 		// listener must be owned by the retained control session instead.
 		socksCtx := plog.WithLogger(context.Background(), logger)
+		control, ok := existing.(*handler.ConnectOptions)
+		if !ok {
+			return fmt.Errorf("connection %s is not a control session", existing.GetConnectionID())
+		}
+		previousSocks := control.GetSocksListenAddr()
 		if err = reconcileManagedSocksProxy(socksCtx, existing, req, isConnectionRestore(resp.Context())); err != nil {
 			return err
+		}
+		if previousSocks == "" && control.GetSocksListenAddr() != "" {
+			if err = svr.persistManagedSocksConfiguration(existing); err != nil {
+				control.ReplaceSocksStop(nil)
+				return err
+			}
 		}
 		if err = svr.selectConnection(existing); err != nil {
 			return err
@@ -398,6 +412,73 @@ func updateManagedSocksRequest(control *handler.ConnectOptions, req *rpc.Connect
 	}
 	control.SetRequestRaw(raw)
 	return nil
+}
+
+func (svr *Server) persistManagedSocksConfiguration(existing handler.Connection) error {
+	control, ok := existing.(*handler.ConnectOptions)
+	if !ok {
+		return fmt.Errorf("connection %s is not a control session", existing.GetConnectionID())
+	}
+	if svr.resourceStore == nil {
+		return errors.New("connection lifecycle store is not initialized")
+	}
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: control.GetConnectionID()}
+	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: control.GetConnectionID()}
+	socksKey := lifecycle.ResourceKey{Kind: lifecycle.KindManagedSOCKS, ID: control.GetConnectionID()}
+	snapshot := svr.resourceStore.Snapshot()
+	connectionRecord := snapshot.Resources[connectionKey]
+	if connectionRecord == nil || connectionRecord.Phase == lifecycle.PhaseRemoved {
+		return fmt.Errorf("persist SOCKS for connection %s: %w", connectionKey.ID, config.ErrConnectionNotFound)
+	}
+	var payload lifecyclestore.ConnectionPayload
+	if len(connectionRecord.DomainRef.Payload) != 0 {
+		if err := json.Unmarshal(connectionRecord.DomainRef.Payload, &payload); err != nil {
+			return fmt.Errorf("decode connection payload for SOCKS: %w", err)
+		}
+	}
+	payload.RequestRaw = control.GetRequestRaw()
+	payload.ConnectionID = control.GetConnectionID()
+	payload.ManagerNamespace = control.GetManagerNamespace()
+	payload.WorkloadNamespace = control.GetWorkloadNamespace()
+	payload.OriginKubeconfigPath = control.GetOriginKubeconfigPath()
+	payload.OwnerID = control.GetOwnerID()
+	connectionRaw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	socksRaw, err := json.Marshal(lifecyclestore.SocksPayload{SocksListenAddr: control.GetSocksListenAddr(), SocksEgress: control.GetSocksEgress()})
+	if err != nil {
+		return err
+	}
+	expectedConnectionRevision := connectionRecord.Revision
+	var expectedSocksRevision uint64
+	existingSocks := snapshot.Resources[socksKey]
+	if existingSocks != nil {
+		expectedSocksRevision = existingSocks.Revision
+	}
+	return svr.resourceStore.Update(func(state *lifecycle.State) error {
+		connection := state.Resources[connectionKey]
+		if connection == nil || connection.Revision != expectedConnectionRevision {
+			return fmt.Errorf("persist SOCKS connection revision: %w", lifecycle.ErrResourceConflict)
+		}
+		socks := state.Resources[socksKey]
+		if existingSocks == nil && socks != nil || existingSocks != nil && (socks == nil || socks.Revision != expectedSocksRevision) {
+			return fmt.Errorf("persist SOCKS child revision: %w", lifecycle.ErrResourceConflict)
+		}
+		connection.DomainRef = lifecycle.DomainRef{Type: "connection", Version: 1, Payload: connectionRaw}
+		connection.Revision++
+		requires := []lifecycle.ResourceKey{}
+		if state.Resources[dataPlaneKey] != nil {
+			requires = append(requires, dataPlaneKey)
+		}
+		state.Resources[socksKey] = &lifecycle.ResourceRecord{
+			Key: socksKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Requires: requires,
+			Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.Recreate,
+			Revision: expectedSocksRevision + 1, ObjectRef: lifecycle.ObjectRef{Name: control.GetSocksListenAddr()},
+			DomainRef: lifecycle.DomainRef{Type: "socks", Version: 1, Payload: socksRaw},
+		}
+		return nil
+	})
 }
 
 func prepareManagedSocksProxyForConnect(ctx context.Context, connect *handler.ConnectOptions, req *rpc.ConnectRequest, restore bool) (*preparedSocksProxy, error) {

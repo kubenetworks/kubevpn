@@ -159,6 +159,42 @@ func newFinalReviewRouteServer(store lifecycle.Store, client rpc.DaemonClient) (
 	return svr, control
 }
 
+func TestFinalReviewOnlineQueriesIncludeStoreOnlyConnections(t *testing.T) {
+	for _, phase := range []lifecycle.Phase{lifecycle.PhaseCleanupPending, lifecycle.PhaseActive} {
+		t.Run(string(phase), func(t *testing.T) {
+			store := &actionSyncStore{state: lifecycle.NewState()}
+			key := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: "store-only"}
+			lastError := "replay failed: retained cleanup cause"
+			if err := store.Update(func(state *lifecycle.State) error {
+				state.CurrentConnectionID = key.ID
+				state.Resources[key] = &lifecycle.ResourceRecord{Key: key, Scope: lifecycle.ScopeDaemon, Phase: phase, Health: lifecycle.HealthUnhealthy, LastError: lastError}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			svr := &Server{resourceStore: store, resources: lifecycle.NewManager(store, nil), sudoHealth: map[string]tunIP{}}
+			status, err := svr.Status(context.Background(), &rpc.StatusRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(status.GetList()) != 1 {
+				t.Fatalf("Store-only Status list = %+v", status.GetList())
+			}
+			entry := status.GetList()[0]
+			if entry.GetConnectionID() != key.ID || entry.GetLifecyclePhase() != string(phase) || entry.GetHealth() != string(lifecycle.HealthUnhealthy) || entry.GetLastError() != lastError {
+				t.Fatalf("Store-only Status entry = %+v", entry)
+			}
+			list, err := svr.ConnectionList(context.Background(), &rpc.ConnectionListRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(list.GetList()) != 1 || list.GetList()[0].GetLastError() != lastError || list.GetCurrentConnectionID() != key.ID {
+				t.Fatalf("Store-only ConnectionList = %+v", list)
+			}
+		})
+	}
+}
+
 func TestFinalReviewRouteAddRestartAndDeleteUseCanonicalRecords(t *testing.T) {
 	store := &actionSyncStore{state: lifecycle.NewState()}
 	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: "route-connection"}
