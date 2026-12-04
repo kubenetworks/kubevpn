@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,12 +42,18 @@ type actionSyncStore struct {
 	state         lifecycle.State
 	failUpdate    error
 	failUpdateKey lifecycle.ResourceKey
+	snapshotHook  func(lifecycle.State)
 }
 
 func (s *actionSyncStore) Snapshot() lifecycle.State {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.state.Clone()
+	state := s.state.Clone()
+	hook := s.snapshotHook
+	s.mu.Unlock()
+	if hook != nil {
+		hook(state)
+	}
+	return state
 }
 
 func (s *actionSyncStore) Update(fn func(*lifecycle.State) error) error {
@@ -209,6 +216,14 @@ func newActionSyncEnv(t *testing.T) *actionSyncEnv {
 			return observation, nil
 		},
 		EnsureRoute: func(_ context.Context, record *lifecycle.ResourceRecord) error {
+			if env.cloneStarted != nil {
+				select {
+				case <-env.cloneStarted:
+				default:
+					close(env.cloneStarted)
+				}
+				<-env.cloneRelease
+			}
 			source := actionSyncPayload(t, record).Source
 			env.record("route:" + source)
 			if env.routeFailures[source] {
@@ -676,6 +691,188 @@ func TestSyncRecoveryReusedMetadataPreservesRequestedAlias(t *testing.T) {
 	}
 	if err = env.unsync(requested); err != nil {
 		t.Fatalf("reused metadata unsync by requested alias: %v", err)
+	}
+}
+
+func TestSyncRecoverySkipsSessionDeletedAfterStaleSnapshot(t *testing.T) {
+	const requested = "deploy/authors"
+	const canonical = "deployments/authors"
+	env := newSyncRecoveryEnv(t)
+	env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+		if source != requested && source != canonical {
+			return "", "", fmt.Errorf("unexpected source %s", source)
+		}
+		return canonical, "uid-authors", nil
+	}
+	if err := env.sync(requested); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{
+		ConnectionID: actionSyncConnectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: string(env.kubeconfig),
+	})
+	control := &handler.ConnectOptions{
+		ConnectionID: actionSyncConnectionID, ManagerNamespace: "manager", WorkloadNamespace: "work", OwnerID: "owner", RequestRaw: raw,
+	}
+	if err := control.InitClient(util.InitFactoryByBytes(env.kubeconfig, "work")); err != nil {
+		t.Fatal(err)
+	}
+	next := env.newServer(control)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	recoveryRead := make(chan struct{})
+	allowRecovery := make(chan struct{})
+	var blockFirstRead atomic.Bool
+	blockFirstRead.Store(true)
+	env.store.snapshotHook = func(lifecycle.State) {
+		if blockFirstRead.CompareAndSwap(true, false) {
+			close(recoveryRead)
+			<-allowRecovery
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- next.restoreSyncRuntimes(context.Background()) }()
+	select {
+	case <-recoveryRead:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery did not take its initial Active snapshot")
+	}
+	if err := env.unsync(requested); err != nil {
+		t.Fatalf("delete while recovery held the stale snapshot: %v", err)
+	}
+	close(allowRecovery)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery did not finish after deletion")
+	}
+	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+	if got := env.manager.Snapshot().Resources[sessionKey].Phase; got != lifecycle.PhaseRemoved {
+		t.Errorf("deleted session phase=%s, want Removed", got)
+	}
+	if next.getSyncRuntime(sessionID) != nil || control.GetSyncSessions()[sessionID] != nil {
+		t.Error("recovery resurrected a session deleted after its stale snapshot")
+	}
+}
+
+func TestSyncUnsyncSerializesPublicationAndDeletion(t *testing.T) {
+	const requested = "deploy/authors"
+	const canonical = "deployments.apps/authors"
+	env := newActionSyncEnv(t)
+	env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+		if source != requested && source != canonical {
+			return "", "", fmt.Errorf("unexpected source %s", source)
+		}
+		return canonical, "uid-authors", nil
+	}
+	if err := env.sync(requested); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+	store := env.svr.resourceStore.(*actionSyncStore)
+	if err := store.Update(func(state *lifecycle.State) error {
+		state.Resources[sessionKey].Phase = lifecycle.PhaseCleanupPending
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.cloneStarted = make(chan struct{})
+	env.cloneRelease = make(chan struct{})
+	syncDone := make(chan error, 1)
+	go func() { syncDone <- env.sync(requested) }()
+	select {
+	case <-env.cloneStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sync did not block inside EnsureGraph")
+	}
+	postGraph := make(chan struct{})
+	allowPublish := make(chan struct{})
+	var blockPostGraph atomic.Bool
+	blockPostGraph.Store(true)
+	store.snapshotHook = func(state lifecycle.State) {
+		if state.Resources[sessionKey].Phase == lifecycle.PhaseActive && blockPostGraph.CompareAndSwap(true, false) {
+			close(postGraph)
+			<-allowPublish
+		}
+	}
+	close(env.cloneRelease)
+	select {
+	case <-postGraph:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sync did not reach the post-EnsureGraph publication barrier")
+	}
+	unsyncDone := make(chan error, 1)
+	go func() { unsyncDone <- env.unsync(requested) }()
+	// Without session admission, Unsync can delete after EnsureGraph but before
+	// SetSyncSession. With admission it must wait for the complete Sync publish.
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for !slices.Contains(env.Events(), "leave:"+canonical) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(allowPublish)
+	if err := <-syncDone; err != nil {
+		t.Errorf("Sync failed during publication/delete serialization: %v", err)
+	}
+	if err := <-unsyncDone; err != nil {
+		t.Errorf("Unsync failed during publication/delete serialization: %v", err)
+	}
+	if got := env.manager.Snapshot().Resources[sessionKey].Phase; got != lifecycle.PhaseRemoved {
+		t.Errorf("session phase after serialized Sync/Unsync=%s, want Removed", got)
+	}
+	if env.control.GetSyncSessions()[sessionID] != nil || env.svr.getSyncRuntime(sessionID) != nil {
+		t.Error("Store/public/runtime state diverged after serialized Sync/Unsync")
+	}
+}
+
+func TestUnsyncCanonicalizesWithinCandidateNamespace(t *testing.T) {
+	const original = "deploy/authors"
+	const retryAlias = "deployment/authors"
+	const canonical = "deployments.apps/authors"
+	env := newActionSyncEnv(t)
+	env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, namespace string, source string) (string, string, error) {
+		if source == "deployments.apps/other" {
+			return source, "uid-other", nil
+		}
+		if source != original && source != retryAlias && source != canonical {
+			return "", "", fmt.Errorf("unexpected source %s", source)
+		}
+		if namespace == "work" {
+			return "", "", errors.New("connection namespace lookup failed")
+		}
+		if namespace != "session-ns" {
+			return "", "", fmt.Errorf("unexpected namespace %s", namespace)
+		}
+		return canonical, "uid-authors", nil
+	}
+	if err := env.syncInNamespace("work", "deployments.apps/other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.syncInNamespace("session-ns", original); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+	store := env.svr.resourceStore.(*actionSyncStore)
+	if err := store.Update(func(state *lifecycle.State) error {
+		state.Resources[sessionKey].Phase = lifecycle.PhaseCleanupPending
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.syncInNamespace("session-ns", retryAlias); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.unsync(retryAlias); err != nil {
+		t.Fatalf("unsync retry alias through session namespace: %v", err)
+	}
+	if env.control.GetSyncSessions()[sessionID] != nil {
+		t.Error("retry alias did not clean the session in its own namespace")
+	}
+	otherID := lifecycle.StableID(actionSyncConnectionID, "deployments.apps/other")
+	if env.control.GetSyncSessions()[otherID] == nil {
+		t.Error("canonical unsync deleted a session from the connection namespace")
 	}
 }
 

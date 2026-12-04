@@ -94,8 +94,12 @@ Connection deletion closes new child admission, joins admitted readers, and reje
 Ensure/Observe operations rather than allowing a clone to appear during teardown. Proxy injection and
 Route Ensure/Delete hold that Connection read admission through both the domain RPC and Store
 publication. Same-source Sync additionally holds a per-session lock across UID/Store validation,
-runtime installation, graph Ensure, and public publication. A daemon-wide terminal gate closes new
-user/root Connect and Sync mutations before Quit target enumeration and joins admitted work.
+runtime installation, graph Ensure, and public publication. Unsync uses that identical per-session
+admission for fresh selection revalidation, graph deletion, and public/runtime removal; Recovery uses
+it for fresh session/payload/clone reads before replacement publication. These per-session locks are
+not Store locks and never wrap lifecycle Store transactions around RPC or Kubernetes calls, preserving
+the Store/root lock ordering. A daemon-wide terminal gate closes new user/root Connect and Sync
+mutations before Quit target enumeration and joins admitted work.
 
 Connection publication is evidence-based: an early failure before manager/root work leaves no
 Connection or child record; a manager-partial failure retains only the Connection reference; once the
@@ -153,7 +157,10 @@ connect path with their persisted OwnerID and RequestRaw, restores CurrentConnec
 active dynamic Routes through `RestoreAndReconcile`. Route recovery resolves the current TUN device
 from the owning Connection and fresh root health rather than trusting a stored name that may have
 changed, and persists the refreshed device before deletion. Startup then rebuilds
-sync runtime deletion ownership from DomainRefs and ObjectRefs. Recovered sync clients serialize the
+sync runtime deletion ownership from DomainRefs and ObjectRefs. The initial sync snapshot only
+enumerates candidates; after acquiring each session's admission lock, recovery re-reads the current
+session, payload, and clone, skips missing/Removed records, and publishes fresh options only when
+runtime is still absent. Recovered sync clients serialize the
 retained control Factory first because it carries the SSH-rewritten endpoint; original RequestRaw is
 only a fallback. It does not start Syncthing. Active
 sync graphs are observed and retained as Active/Unhealthy; pending graphs are retried from the session

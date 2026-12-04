@@ -230,24 +230,45 @@ func (svr *Server) restoreSyncRuntimes(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("sync session %s has no canonical source", key.ID))
 			continue
 		}
-		if record.Owner == nil {
-			errs = append(errs, fmt.Errorf("sync session %s has no connection owner", key.ID))
-			continue
-		}
-		connection, _ := svr.registry.find(record.Owner.ID)
-		control, ok := connection.(*handler.ConnectOptions)
-		if !ok {
-			errs = append(errs, fmt.Errorf("restore sync session %s: %w", key.ID, config.ErrConnectionNotFound))
-			continue
-		}
-		controller, ok := connection.(handler.ProxyController)
-		if !ok {
-			errs = append(errs, fmt.Errorf("sync session %s owner is not a control session", key.ID))
-			continue
-		}
 		func() {
 			unlock := svr.lockSyncAdmission(key.ID)
 			defer unlock()
+			// The pre-lock snapshot is only an enumeration hint. Re-read every
+			// record after admission so a completed Unsync cannot be resurrected.
+			snapshot = svr.resources.Snapshot()
+			record = snapshot.Resources[key]
+			if record == nil || record.Phase == lifecycle.PhaseRemoved {
+				return
+			}
+			payload, err = syncPayload(record)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("decode sync session %s: %w", key.ID, err))
+				return
+			}
+			if payload.SessionID == "" {
+				payload.SessionID = key.ID
+			}
+			if payload.SessionID != key.ID {
+				errs = append(errs, fmt.Errorf("sync session %s has mismatched payload ID %s", key.ID, payload.SessionID))
+				return
+			}
+			if payload.Source == "" && len(payload.Workloads) == 1 {
+				payload.Source = payload.Workloads[0]
+			}
+			if payload.Source == "" || record.Owner == nil {
+				return
+			}
+			connection, _ := svr.registry.find(record.Owner.ID)
+			control, ok := connection.(*handler.ConnectOptions)
+			if !ok {
+				errs = append(errs, fmt.Errorf("restore sync session %s: %w", key.ID, config.ErrConnectionNotFound))
+				return
+			}
+			controller, ok := connection.(handler.ProxyController)
+			if !ok {
+				errs = append(errs, fmt.Errorf("sync session %s owner is not a control session", key.ID))
+				return
+			}
 			if svr.getSyncRuntime(key.ID) != nil {
 				return
 			}
