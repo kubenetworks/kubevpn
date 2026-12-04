@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -336,7 +337,9 @@ func initSyncStatusControl(t *testing.T, control *handler.ConnectOptions) {
 	}))
 	t.Cleanup(func() {
 		// Stop the ConfigMap informer before disconnecting its httptest server.
-		_ = control.Cleanup(context.Background())
+		if err := control.Cleanup(context.Background()); err != nil {
+			t.Errorf("stop ConfigMap informer during cleanup: %v", err)
+		}
 		server.CloseClientConnections()
 		server.Close()
 	})
@@ -505,6 +508,121 @@ func TestSyncRetryKeepsPublishedAliasAfterStoreFailure(t *testing.T) {
 	}
 }
 
+func TestSyncRetryWithoutRuntimePublishesPreviousIdentityAtomically(t *testing.T) {
+	const original = "deploy/authors"
+	const retryAlias = "deployment/authors"
+	const canonical = "deployments.apps/authors"
+	env := newActionSyncEnv(t)
+	env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+		if source != original && source != retryAlias && source != canonical {
+			return "", "", fmt.Errorf("unexpected source %s", source)
+		}
+		return canonical, "uid-authors", nil
+	}
+	if err := env.sync(original); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+	store := env.svr.resourceStore.(*actionSyncStore)
+	if err := store.Update(func(state *lifecycle.State) error {
+		state.Resources[sessionKey].Phase = lifecycle.PhaseCleanupPending
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retained := env.control.GetSyncSessions()[sessionID]
+	if retained == nil {
+		t.Fatal("missing retained public metadata")
+	}
+	env.svr.removeSyncRuntime(sessionID)
+	if env.svr.getSyncRuntime(sessionID) != nil {
+		t.Fatal("failed to remove runtime for reconstruction test")
+	}
+	if err := env.sync(retryAlias); err != nil {
+		t.Fatalf("retry without runtime: %v", err)
+	}
+
+	payload := actionSyncPayload(t, env.manager.Snapshot().Resources[sessionKey])
+	if payload.Source != canonical || !slices.Equal(payload.Workloads, []string{original}) {
+		t.Errorf("rebuilt runtime did not inherit previous payload identity: %+v", payload)
+	}
+	published := env.control.GetSyncSessions()[sessionID]
+	if published == retained {
+		t.Error("successful runtime rebuild retained the old public pointer")
+	}
+	if published == nil || env.svr.getSyncRuntime(sessionID).options != published {
+		t.Error("runtime and public metadata were not atomically replaced by the same options")
+	}
+	if published != nil && !slices.Equal(published.RequestWorkloads, []string{original}) {
+		t.Errorf("replacement display=%v, want original %q", published.RequestWorkloads, original)
+	}
+	if !slices.Equal(retained.RequestWorkloads, []string{original}) || !slices.Equal(retained.Workloads, []string{canonical}) {
+		t.Errorf("retry mutated retained public options: %+v", retained)
+	}
+	initSyncStatusControl(t, env.control)
+	_, syncs, err := buildProxyAndSyncStatus(context.Background(), env.control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syncs) != 1 || syncs[0].Workload != original {
+		t.Errorf("rebuilt status lost previous alias: %+v", syncs)
+	}
+	if err = env.unsync(original); err != nil {
+		t.Fatalf("unsync rebuilt session by previous alias: %v", err)
+	}
+	if env.control.GetSyncSessions()[sessionID] != nil {
+		t.Error("previous alias did not clean rebuilt session")
+	}
+}
+
+func TestSyncAcceptedAliasesCanUnsync(t *testing.T) {
+	const original = "deploy/authors"
+	const retryAlias = "deployment/authors"
+	const canonical = "deployments.apps/authors"
+	for _, cleanupAlias := range []string{original, retryAlias} {
+		t.Run(cleanupAlias, func(t *testing.T) {
+			env := newActionSyncEnv(t)
+			env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+				if source != original && source != retryAlias && source != canonical {
+					return "", "", fmt.Errorf("unexpected source %s", source)
+				}
+				return canonical, "uid-authors", nil
+			}
+			if err := env.sync(original); err != nil {
+				t.Fatal(err)
+			}
+			sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+			sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+			store := env.svr.resourceStore.(*actionSyncStore)
+			if err := store.Update(func(state *lifecycle.State) error {
+				state.Resources[sessionKey].Phase = lifecycle.PhaseCleanupPending
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.sync(retryAlias); err != nil {
+				t.Fatal(err)
+			}
+			if options := env.control.GetSyncSessions()[sessionID]; options == nil || !slices.Equal(options.RequestWorkloads, []string{original}) {
+				t.Fatalf("retry changed published display: %+v", options)
+			}
+			if err := env.unsync("unknown-resource"); err != nil {
+				t.Fatalf("unknown selector must remain a no-op: %v", err)
+			}
+			if env.control.GetSyncSessions()[sessionID] == nil {
+				t.Fatal("unknown selector removed a session")
+			}
+			if err := env.unsync(cleanupAlias); err != nil {
+				t.Fatalf("unsync by accepted alias %q: %v", cleanupAlias, err)
+			}
+			if env.control.GetSyncSessions()[sessionID] != nil {
+				t.Errorf("accepted alias %q did not clean the session", cleanupAlias)
+			}
+		})
+	}
+}
+
 func TestSyncRecoveryReusedMetadataPreservesRequestedAlias(t *testing.T) {
 	const requested = "deploy/authors"
 	const canonical = "deployments/authors"
@@ -538,11 +656,15 @@ func TestSyncRecoveryReusedMetadataPreservesRequestedAlias(t *testing.T) {
 	}
 	env.svr = next
 	env.control = control
-	if got := control.GetSyncSessions()[sessionID]; got != reused {
-		t.Fatalf("recovery replaced reused metadata options: got %p want %p", got, reused)
+	published := control.GetSyncSessions()[sessionID]
+	if published == reused {
+		t.Fatal("recovery mutated the already published options in place")
 	}
-	if !slices.Equal(reused.Workloads, []string{canonical}) {
-		t.Fatalf("reused runtime source is not canonical: %v", reused.Workloads)
+	if !slices.Equal(reused.Workloads, []string{requested}) || reused.RequestWorkloads != nil {
+		t.Fatalf("recovery mutated retained public metadata: %+v", reused)
+	}
+	if published == nil || !slices.Equal(published.Workloads, []string{canonical}) {
+		t.Fatalf("replacement runtime source is not canonical: %+v", published)
 	}
 	initSyncStatusControl(t, control)
 	_, syncs, err := buildProxyAndSyncStatus(context.Background(), control)
@@ -554,6 +676,55 @@ func TestSyncRecoveryReusedMetadataPreservesRequestedAlias(t *testing.T) {
 	}
 	if err = env.unsync(requested); err != nil {
 		t.Fatalf("reused metadata unsync by requested alias: %v", err)
+	}
+}
+
+func TestSyncRecoveryWaitsForSyncAdmission(t *testing.T) {
+	const requested = "deploy/authors"
+	const canonical = "deployments/authors"
+	env := newSyncRecoveryEnv(t)
+	env.svr.resolveSyncSource = func(_ context.Context, _ *handler.ConnectOptions, _ string, source string) (string, string, error) {
+		if source != requested && source != canonical {
+			return "", "", fmt.Errorf("unexpected source %s", source)
+		}
+		return canonical, "uid-authors", nil
+	}
+	if err := env.sync(requested); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{
+		ConnectionID: actionSyncConnectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: string(env.kubeconfig),
+	})
+	control := &handler.ConnectOptions{
+		ConnectionID: actionSyncConnectionID, ManagerNamespace: "manager", WorkloadNamespace: "work", OwnerID: "owner", RequestRaw: raw,
+	}
+	if err := control.InitClient(util.InitFactoryByBytes(env.kubeconfig, "work")); err != nil {
+		t.Fatal(err)
+	}
+	next := env.newServer(control)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	unlock := next.lockSyncAdmission(sessionID)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(unlock) }
+	defer release()
+	done := make(chan error, 1)
+	go func() { done <- next.restoreSyncRuntimes(context.Background()) }()
+	select {
+	case err := <-done:
+		t.Fatalf("recovery published while sync admission was held: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if next.getSyncRuntime(sessionID) != nil {
+		t.Fatal("recovery published runtime before admission was released")
+	}
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery did not finish after admission was released")
 	}
 }
 

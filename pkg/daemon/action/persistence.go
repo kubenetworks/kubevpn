@@ -245,99 +245,97 @@ func (svr *Server) restoreSyncRuntimes(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("sync session %s owner is not a control session", key.ID))
 			continue
 		}
-		if svr.getSyncRuntime(key.ID) != nil {
-			continue
-		}
+		func() {
+			unlock := svr.lockSyncAdmission(key.ID)
+			defer unlock()
+			if svr.getSyncRuntime(key.ID) != nil {
+				return
+			}
 
-		options := control.GetSyncSessions()[key.ID]
-		if options == nil {
-			options = syncOptionsFromPayload(payload)
-		}
-		if len(options.RequestWorkloads) == 0 && len(payload.Workloads) == 1 {
-			// Restored metadata may predate the display field. Initialize it before
-			// this runtime is published without replacing an existing identity.
-			options.RequestWorkloads = slices.Clone(payload.Workloads)
-		}
-		options.Workloads = []string{payload.Source}
-		options.ConnectionID = record.Owner.ID
-		options.SyncSessionID = key.ID
-		options.OwnerID = control.GetOwnerID()
-		// Legacy payloads repeat the complete historical source→clone map in each
-		// per-source record. Rebuild ownership only from this session's graph refs.
-		options.TargetWorkloadNames = map[string]string{}
-		if options.WorkloadNamespace == "" {
-			options.WorkloadNamespace = payload.WorkloadNamespace
-		}
-		if options.WorkloadNamespace == "" {
-			options.WorkloadNamespace = control.GetWorkloadNamespace()
-		}
-		var request rpc.ConnectRequest
-		if err = proto.Unmarshal(control.GetRequestRaw(), &request); err != nil {
-			errs = append(errs, fmt.Errorf("decode connection for sync session %s: %w", key.ID, err))
-			continue
-		}
-		var kubeconfig []byte
-		if control.GetFactory() != nil {
-			// The retained Factory carries the live SSH-rewritten endpoint. Raw
-			// request bytes predate that rewrite and may be unreachable alone.
-			kubeconfig, _, err = util.ConvertToKubeConfigBytes(control.GetFactory())
-			if err != nil {
-				errs = append(errs, fmt.Errorf("serialize kubeconfig for sync session %s: %w", key.ID, err))
-				continue
+			// Never mutate metadata already visible through GetSyncSessions. Build a
+			// fresh options object and atomically replace it only after reconstruction.
+			options := syncOptionsFromPayload(payload)
+			options.Workloads = []string{payload.Source}
+			options.ConnectionID = record.Owner.ID
+			options.SyncSessionID = key.ID
+			options.OwnerID = control.GetOwnerID()
+			// Legacy payloads repeat the complete historical source→clone map in each
+			// per-source record. Rebuild ownership only from this session's graph refs.
+			options.TargetWorkloadNames = map[string]string{}
+			if options.WorkloadNamespace == "" {
+				options.WorkloadNamespace = payload.WorkloadNamespace
 			}
-		}
-		if len(kubeconfig) == 0 {
-			kubeconfig = []byte(request.GetKubeconfigBytes())
-		}
-		if len(kubeconfig) == 0 {
-			errs = append(errs, fmt.Errorf("sync session %s has no kubeconfig for clone cleanup", key.ID))
-			continue
-		}
-		sessionCtx, cancel := context.WithCancel(ctx)
-		sourceSession := &SessionLifecycle{Ctx: sessionCtx, Cancel: cancel}
-		options.SetContext(sourceSession.Ctx)
-		options.SetRouteController(controller)
-		options.AddRollbackFunc(func() error {
-			sourceSession.Teardown()
-			return nil
-		})
-		if err = options.InitClient(util.InitFactoryByBytes(kubeconfig, options.WorkloadNamespace)); err != nil {
-			sourceSession.Teardown()
-			errs = append(errs, fmt.Errorf("init client for sync session %s: %w", key.ID, err))
-			continue
-		}
-		runtime := &syncRuntime{options: options, controller: controller, session: sourceSession, image: request.GetImage()}
-		clone := snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: key.ID}]
-		if clone != nil && clone.Phase != lifecycle.PhaseRemoved {
-			adoptSyncClone(runtime, payload.Source, clone)
-		}
-		if (clone == nil || clone.Phase != lifecycle.PhaseRemoved) && options.TargetWorkloadNames[payload.Source] == "" && !payload.CloneRef.IsZero() {
-			adoptSyncClone(runtime, payload.Source, &lifecycle.ResourceRecord{ObjectRef: payload.CloneRef, Phase: lifecycle.PhaseActive})
-		}
-		control.SetSyncSession(key.ID, options)
-		svr.setSyncRuntime(key.ID, runtime)
-		if clone == nil && !payload.CloneRef.IsZero() {
-			cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: key.ID}
-			cloneRef := payload.CloneRef
-			if target := options.TargetWorkloadNames[payload.Source]; cloneRef.Path == "" && target != "" {
-				cloneRef = syncCloneReference(payload.WorkloadNamespace, target).ObjectRef
-				cloneRef.UID = payload.CloneRef.UID
+			if options.WorkloadNamespace == "" {
+				options.WorkloadNamespace = control.GetWorkloadNamespace()
 			}
-			if err = svr.resourceStore.Update(func(state *lifecycle.State) error {
-				if state.Resources[cloneKey] != nil {
-					return nil
+			var request rpc.ConnectRequest
+			if err = proto.Unmarshal(control.GetRequestRaw(), &request); err != nil {
+				errs = append(errs, fmt.Errorf("decode connection for sync session %s: %w", key.ID, err))
+				return
+			}
+			var kubeconfig []byte
+			if control.GetFactory() != nil {
+				// The retained Factory carries the live SSH-rewritten endpoint. Raw
+				// request bytes predate that rewrite and may be unreachable alone.
+				kubeconfig, _, err = util.ConvertToKubeConfigBytes(control.GetFactory())
+				if err != nil {
+					errs = append(errs, fmt.Errorf("serialize kubeconfig for sync session %s: %w", key.ID, err))
+					return
 				}
-				owner := key
-				state.Resources[cloneKey] = &lifecycle.ResourceRecord{
-					Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: &owner, Phase: lifecycle.PhaseActive,
-					Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, ObjectRef: cloneRef,
-					DomainRef: lifecycle.DomainRef{Type: record.DomainRef.Type, Version: record.DomainRef.Version, Payload: bytes.Clone(record.DomainRef.Payload)},
-				}
+			}
+			if len(kubeconfig) == 0 {
+				kubeconfig = []byte(request.GetKubeconfigBytes())
+			}
+			if len(kubeconfig) == 0 {
+				errs = append(errs, fmt.Errorf("sync session %s has no kubeconfig for clone cleanup", key.ID))
+				return
+			}
+			sessionCtx, cancel := context.WithCancel(ctx)
+			sourceSession := &SessionLifecycle{Ctx: sessionCtx, Cancel: cancel}
+			options.SetContext(sourceSession.Ctx)
+			options.SetRouteController(controller)
+			options.AddRollbackFunc(func() error {
+				sourceSession.Teardown()
 				return nil
-			}); err != nil {
-				errs = append(errs, fmt.Errorf("restore legacy clone record for sync session %s: %w", key.ID, err))
+			})
+			if err = options.InitClient(util.InitFactoryByBytes(kubeconfig, options.WorkloadNamespace)); err != nil {
+				sourceSession.Teardown()
+				errs = append(errs, fmt.Errorf("init client for sync session %s: %w", key.ID, err))
+				return
 			}
-		}
+			runtime := &syncRuntime{options: options, controller: controller, session: sourceSession, image: request.GetImage()}
+			clone := snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: key.ID}]
+			if clone != nil && clone.Phase != lifecycle.PhaseRemoved {
+				adoptSyncClone(runtime, payload.Source, clone)
+			}
+			if (clone == nil || clone.Phase != lifecycle.PhaseRemoved) && options.TargetWorkloadNames[payload.Source] == "" && !payload.CloneRef.IsZero() {
+				adoptSyncClone(runtime, payload.Source, &lifecycle.ResourceRecord{ObjectRef: payload.CloneRef, Phase: lifecycle.PhaseActive})
+			}
+			control.SetSyncSession(key.ID, options)
+			svr.setSyncRuntime(key.ID, runtime)
+			if clone == nil && !payload.CloneRef.IsZero() {
+				cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: key.ID}
+				cloneRef := payload.CloneRef
+				if target := options.TargetWorkloadNames[payload.Source]; cloneRef.Path == "" && target != "" {
+					cloneRef = syncCloneReference(payload.WorkloadNamespace, target).ObjectRef
+					cloneRef.UID = payload.CloneRef.UID
+				}
+				if err = svr.resourceStore.Update(func(state *lifecycle.State) error {
+					if state.Resources[cloneKey] != nil {
+						return nil
+					}
+					owner := key
+					state.Resources[cloneKey] = &lifecycle.ResourceRecord{
+						Key: cloneKey, Scope: lifecycle.ScopeCluster, Owner: &owner, Phase: lifecycle.PhaseActive,
+						Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, ObjectRef: cloneRef,
+						DomainRef: lifecycle.DomainRef{Type: record.DomainRef.Type, Version: record.DomainRef.Version, Payload: bytes.Clone(record.DomainRef.Payload)},
+					}
+					return nil
+				}); err != nil {
+					errs = append(errs, fmt.Errorf("restore legacy clone record for sync session %s: %w", key.ID, err))
+				}
+			}
+		}()
 	}
 
 	connections, _ := svr.registry.snapshot()
@@ -364,9 +362,7 @@ func syncOptionsFromPayload(payload lifecyclestore.SyncPayload) *handler.SyncOpt
 		TargetContainer: payload.TargetContainer, TargetImage: payload.TargetImage, TargetWorkloadNames: payload.TargetWorkloadNames,
 		OriginKubeconfigPath: payload.OriginKubeconfigPath, LocalDir: payload.LocalDir, RemoteDir: payload.RemoteDir,
 	})
-	if len(payload.Workloads) == 1 {
-		options.RequestWorkloads = slices.Clone(payload.Workloads)
-	}
+	options.RequestWorkloads = syncDisplayIdentity(payload.Source, payload.Workloads)
 	if payload.Source != "" {
 		options.Workloads = []string{payload.Source}
 	}

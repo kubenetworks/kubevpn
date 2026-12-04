@@ -35,9 +35,41 @@ func (svr *Server) Unsync(resp rpc.Daemon_UnsyncServer) error {
 	if err != nil {
 		return err
 	}
-	selected, err := selectSyncSessions(resources.Snapshot(), conn.GetConnectionID(), controller.GetSyncSessions(), req.Workloads)
-	if err != nil {
-		return err
+	snapshot := resources.Snapshot()
+	selected := map[string]struct{}{}
+	if len(req.Workloads) == 0 {
+		selected, err = selectSyncSessions(snapshot, conn.GetConnectionID(), controller.GetSyncSessions(), nil)
+		if err != nil {
+			return err
+		}
+	}
+	for _, workload := range req.Workloads {
+		matches, selectErr := selectSyncSessions(snapshot, conn.GetConnectionID(), controller.GetSyncSessions(), []string{workload})
+		if selectErr != nil {
+			return selectErr
+		}
+		if len(matches) == 0 {
+			if control, ok := conn.(*handler.ConnectOptions); ok {
+				resolve := svr.resolveSyncSource
+				if resolve == nil {
+					resolve = resolveSyncSource
+				}
+				canonical, _, resolveErr := resolve(ctx, control, control.GetWorkloadNamespace(), workload)
+				if resolveErr != nil {
+					// Preserve the historical unknown-selector no-op. Canonicalization is
+					// only a fallback after literal source/clone matching found nothing.
+					logger.Debugf("Failed to resolve unsync workload %q: %v", workload, resolveErr)
+				} else if canonical != "" {
+					matches, selectErr = selectSyncSessions(snapshot, conn.GetConnectionID(), controller.GetSyncSessions(), []string{canonical})
+					if selectErr != nil {
+						return selectErr
+					}
+				}
+			}
+		}
+		for id := range matches {
+			selected[id] = struct{}{}
+		}
 	}
 	var errs []error
 	for _, sessionID := range slices.Sorted(maps.Keys(selected)) {

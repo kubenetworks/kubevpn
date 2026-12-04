@@ -127,6 +127,7 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 	}
 	connectionID := control.GetConnectionID()
 	sessionID := lifecycle.StableID(connectionID, canonical)
+	displayRequests := []string{workload}
 	unlock := svr.lockSyncAdmission(sessionID)
 	defer unlock()
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
@@ -146,6 +147,7 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 		if previous.SourceUID != uid {
 			return fmt.Errorf("sync source %s changed UID: %w", canonical, lifecycle.ErrResourceConflict)
 		}
+		displayRequests = previous.Workloads
 		if existing.Phase == lifecycle.PhaseActive && existing.OperationID != operationID {
 			return fmt.Errorf("sync source %s: %w", canonical, lifecycle.ErrAlreadyExists)
 		}
@@ -161,15 +163,16 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 	}
 
 	runtime := svr.getSyncRuntime(sessionID)
+	rebuiltRuntime := existing != nil && existing.Phase != lifecycle.PhaseRemoved && runtime == nil
 	if existing != nil && existing.Phase != lifecycle.PhaseRemoved && runtime != nil {
 		// A retry of the same pending session keeps its clone, workers and parent.
 		// Never replace them with an empty runtime that would generate another clone.
 		adoptSyncClone(runtime, canonical, existingClone)
 	} else {
 		options := newSyncOptions(req, canonical)
-		// Publish the first request alias as the session's immutable display
-		// identity before the runtime becomes visible to status or retry paths.
-		options.RequestWorkloads = []string{workload}
+		// Only a genuinely new session uses the current request for display. A
+		// rebuilt runtime inherits the persisted identity before publication.
+		options.RequestWorkloads = syncDisplayIdentity(canonical, displayRequests)
 		sessionCtx, cancel := context.WithCancel(parent.Ctx)
 		sourceSession := &SessionLifecycle{Ctx: sessionCtx, Cancel: cancel}
 		options.SetContext(sourceSession.Ctx)
@@ -193,10 +196,7 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 	options.SyncSessionID = sessionID
 	options.OwnerID = control.GetOwnerID()
 
-	presented := options.RequestWorkloads
-	if len(presented) == 0 {
-		presented = options.Workloads
-	}
+	presented := syncDisplayIdentity(canonical, options.RequestWorkloads)
 	extraRoute := handler.ParseExtraRouteFromRPC(req.ExtraRoute)
 	payload := lifecyclestore.SyncPayload{
 		WorkloadNamespace: req.Namespace, ManagerNamespace: control.GetManagerNamespace(),
@@ -246,10 +246,17 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 		options.TargetWorkloadNames = map[string]string{}
 	}
 	options.TargetWorkloadNames[canonical] = clone.ObjectRef.Path
-	if control.GetSyncSessions()[sessionID] == nil {
+	if rebuiltRuntime || control.GetSyncSessions()[sessionID] == nil {
 		controller.SetSyncSession(sessionID, options)
 	}
 	return nil
+}
+
+func syncDisplayIdentity(canonical string, requested []string) []string {
+	if len(requested) == 1 {
+		return slices.Clone(requested)
+	}
+	return []string{canonical}
 }
 
 func newSyncOptions(req *rpc.SyncRequest, canonical string) *handler.SyncOptions {
