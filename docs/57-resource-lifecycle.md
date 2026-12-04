@@ -165,7 +165,11 @@ The temp-file reaper runs only after successful state loading. Startup removes o
 unreferenced regular files; user quit forces removal of unreferenced files. Store references and live
 alias ProcessSession file references protect files throughout dependency execution. Each file-backed
 reference records PID and process start time; dead or PID-reused identities are reaped, active and
-unverifiable identities fail closed, and ProcessSession remains outside Store. Symlinks,
+unverifiable identities fail closed, and ProcessSession remains outside Store. Before executing an
+alias child, `cmd/kubevpn/main.go` discovers the validated record owned by its actual parent PID and
+publishes the same paths under the child's own PID/start-time identity. Killing only the alias parent
+therefore cannot reap credentials still used by a blocked child; normal child Close releases the
+inherited record on success and error exits. Symlinks,
 directories, and other non-regular entries are not followed or recursively removed. Root quit neither
 opens the user Store nor deletes user-owned temp files.
 

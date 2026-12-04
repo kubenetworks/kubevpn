@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -130,6 +131,70 @@ func currentProcessReferenceIdentity() (int, int64, error) {
 		return 0, 0, err
 	}
 	return pid, start, nil
+}
+
+// InheritProcessFileReferences creates a child-owned copy of the validated
+// foreground reference whose PID is this process's actual parent. A parent that
+// has already exited is safe to inherit from because the original record carries
+// its start-time identity; live PID reuse can only add protection, never remove it.
+func InheritProcessFileReferences(referenceDir string) (*ProcessSession, error) {
+	if referenceDir == "" {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(referenceDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read inherited process references: %w", err)
+	}
+	parentPID := os.Getppid()
+	var inherited []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") || !entry.Type().IsRegular() {
+			continue
+		}
+		path := filepath.Join(referenceDir, name)
+		data, readErr := os.ReadFile(path)
+		if errors.Is(readErr, os.ErrNotExist) {
+			continue
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("read inherited process reference %s: %w", path, readErr)
+		}
+		var record processReferenceRecord
+		if err = json.Unmarshal(data, &record); err != nil {
+			return nil, fmt.Errorf("decode inherited process reference %s: %w", path, err)
+		}
+		if record.PID != parentPID {
+			continue
+		}
+		if record.ID == "" || record.ID+".json" != name || record.StartTime <= 0 {
+			return nil, fmt.Errorf("inherited process reference %s has invalid identity", path)
+		}
+		if _, err = processReferenceLive(record); err != nil {
+			return nil, fmt.Errorf("validate inherited process reference %s: %w", path, err)
+		}
+		if len(inherited) != 0 {
+			return nil, errors.New("multiple process references identify the alias parent")
+		}
+		inherited = append(inherited, record.Paths...)
+	}
+	if len(inherited) == 0 {
+		return nil, nil
+	}
+	child := StartProcess(ResourceKey{Kind: KindProcessSession, ID: "inherited-alias-child"}, referenceDir)
+	for _, path := range inherited {
+		if path == "" {
+			continue
+		}
+		if err = child.AddFileReference(filepath.Clean(path)); err != nil {
+			_ = child.Close(context.Background())
+			return nil, fmt.Errorf("inherit process file reference: %w", err)
+		}
+	}
+	return child, nil
 }
 
 func writeProcessReferenceRecord(path string, record processReferenceRecord) (err error) {
