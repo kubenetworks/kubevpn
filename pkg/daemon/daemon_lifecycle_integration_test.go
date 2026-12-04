@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +16,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
@@ -209,6 +213,74 @@ func TestIntegration_VersionRetirementExitWindow(t *testing.T) {
 	}
 	if result.Error != "" {
 		t.Fatalf("daemon was not relaunched after version retirement: %s", result.Error)
+	}
+}
+
+func TestIntegration_QuitStopsDaemonWithoutReentrantDeadlock(t *testing.T) {
+	home := newDaemonTestHome(t)
+	const id = "quit"
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = daemonHelperEnv(home, "instance")
+	cmd.Env = append(cmd.Env, "KUBEVPN_DAEMON_INSTANCE_ID="+id)
+	logFile, err := os.Create(filepath.Join(home, id+".log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	if err = cmd.Start(); err != nil {
+		_ = logFile.Close()
+		t.Fatalf("start daemon: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		_ = logFile.Close()
+	})
+
+	sockPath := filepath.Join(home, ".kubevpn", "daemon", config.SockPath)
+	waitForDaemonIdentity(t, sockPath, id)
+	conn, err := grpc.NewClient("unix:"+sockPath, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	stream, err := rpc.NewDaemonClient(conn).Quit(ctx)
+	if err != nil {
+		t.Fatalf("open quit stream: %v", err)
+	}
+	if err = stream.Send(&rpc.QuitRequest{}); err != nil {
+		t.Fatalf("send quit request: %v", err)
+	}
+	if err = stream.CloseSend(); err != nil {
+		t.Fatalf("close quit request stream: %v", err)
+	}
+	for {
+		_, err = stream.Recv()
+		if errors.Is(err, io.EOF) || status.Code(err) == codes.Unavailable {
+			break
+		}
+		if err != nil {
+			t.Fatalf("quit stream did not close when the daemon shut down: %v", err)
+		}
+	}
+	select {
+	case err = <-done:
+		waited = true
+		if err != nil {
+			t.Fatalf("daemon exited with an error after quit: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon process did not exit after quit")
 	}
 }
 

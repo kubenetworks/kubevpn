@@ -125,10 +125,11 @@ func (o *SvrOption) Start(ctx context.Context) error {
 	handler := createDowngradingHandler(svr, http.HandlerFunc(http.DefaultServeMux.ServeHTTP))
 	downgradingServer.Handler = h2c.NewHandler(handler, &h2Server)
 	o.uptime = time.Now().Unix()
-	// remember to close http server, otherwise daemon will not quit successfully
+	// Cancel is invoked by Quit after resource cleanup. It must only shut down
+	// the server: calling Quit here would re-enter beginQuit while the outer Quit
+	// still holds the daemon admission write lock, deadlocking before Close.
 	cleanup := func() {
 		o.svr.Cancel = nil
-		_ = o.svr.Quit(nil)
 		_ = downgradingServer.Close()
 		closeLogging()
 	}
@@ -143,13 +144,15 @@ func (o *SvrOption) Start(ctx context.Context) error {
 	return downgradingServer.Serve(lis)
 }
 
-// Stop cancels the server context and invokes the server's cleanup callback to shut down gracefully.
+// Stop cancels the server context and runs the same resource cleanup as a Quit
+// RPC. Quit invokes Cancel to close the server; a non-nil Cancel also makes Stop
+// idempotent after an RPC-initiated shutdown.
 func (o *SvrOption) Stop() {
 	if o.cancel != nil {
 		o.cancel()
 	}
 	if o.svr != nil && o.svr.Cancel != nil {
-		o.svr.Cancel()
+		_ = o.svr.Quit(nil)
 	}
 }
 
