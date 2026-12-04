@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -22,6 +24,9 @@ type ProcessSession struct {
 	processID     int
 	processStart  int64
 	identityErr   error
+	lock          *processReferenceLock
+	lockErr       error
+	inherited     []*processReferenceLock
 	mu            sync.Mutex
 	closed        bool
 	cleanups      []func(context.Context) error
@@ -35,8 +40,43 @@ func StartProcess(key ResourceKey, referenceDir ...string) *ProcessSession {
 	if len(referenceDir) != 0 && referenceDir[0] != "" {
 		session.referenceID = uuid.NewString()
 		session.referencePath = filepath.Join(referenceDir[0], session.referenceID+".json")
+		session.lock, session.lockErr = acquireProcessReferenceLock(referenceDir[0], session.referenceID, session.processID, session.processStart)
 	}
 	return session
+}
+
+// ApplyToCommand configures inherited execution-participant locks. The lock file
+// descriptor/handle is transferred atomically with process creation, so parent
+// death cannot open a gap before the child publishes its own reference.
+func (p *ProcessSession) ApplyToCommand(cmd *exec.Cmd) error {
+	if cmd == nil {
+		return errors.New("child command is nil")
+	}
+	if p.lockErr != nil {
+		return p.lockErr
+	}
+	locks := currentInheritedProcessLocks()
+	if p.lock != nil {
+		locks = append(locks, p.lock)
+	}
+	if len(locks) == 0 {
+		return nil
+	}
+	environment := cmd.Env
+	if environment == nil {
+		environment = os.Environ()
+	}
+	var descriptors []string
+	for _, lock := range locks {
+		descriptor, err := addInheritedProcessLock(cmd, lock.file)
+		if err != nil {
+			return fmt.Errorf("inherit process reference lock: %w", err)
+		}
+		descriptors = append(descriptors, fmt.Sprintf("%s=%s=%d=%d", lock.id, descriptor, lock.pid, lock.startTime))
+	}
+	environment = appendProcessEnvironment(environment, processReferenceLockEnvironment, strings.Join(descriptors, ";"))
+	cmd.Env = appendProcessEnvironment(environment, processReferenceDirectoryEnvironment, filepath.Dir(locks[0].path))
+	return nil
 }
 
 // AddCleanup registers fn to run in reverse registration order during Close.
@@ -75,6 +115,9 @@ func (p *ProcessSession) AddFileReference(path string) error {
 	if p.identityErr != nil {
 		return fmt.Errorf("identify process reference owner: %w", p.identityErr)
 	}
+	if p.lockErr != nil {
+		return fmt.Errorf("lock process reference owner: %w", p.lockErr)
+	}
 	record := processReferenceRecord{ID: p.referenceID, Paths: next, PID: p.processID, StartTime: p.processStart}
 	if err := writeProcessReferenceRecord(p.referencePath, record); err != nil {
 		return err
@@ -106,6 +149,16 @@ func (p *ProcessSession) Close(ctx context.Context) error {
 		if err := os.Remove(p.referencePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("remove process reference: %w", err))
 		}
+	}
+	if p.lock != nil {
+		errs = append(errs, p.lock.close(true))
+	}
+	if len(p.inherited) != 0 {
+		unregisterInheritedProcessLocks(p.inherited)
+		for _, lock := range p.inherited {
+			errs = append(errs, lock.close(false))
+		}
+		p.inherited = nil
 	}
 	return errors.Join(errs...)
 }

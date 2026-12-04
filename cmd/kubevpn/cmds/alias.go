@@ -136,6 +136,9 @@ func CmdAlias(f cmdutil.Factory) *cobra.Command {
 			}
 			for _, conf := range materialized {
 				c := exec.Command(name, conf.Flags...)
+				if err = process.ApplyToCommand(c); err != nil {
+					return err
+				}
 				c.Stdout = os.Stdout
 				c.Stdin = os.Stdin
 				c.Stderr = os.Stderr

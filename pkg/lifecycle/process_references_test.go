@@ -36,8 +36,14 @@ func TestProcessSessionFileReferencesAreAtomicPrivateAndReleased(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("process reference files=%d, want one per-process file", len(entries))
+	recordCount := 0
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) == ".json" {
+			recordCount++
+		}
+	}
+	if recordCount != 1 {
+		t.Fatalf("process reference records=%d, want one per-process file", recordCount)
 	}
 	name := entries[0].Name()
 	if id, parseErr := uuid.Parse(name[:len(name)-len(".json")]); parseErr != nil || id == uuid.Nil {
@@ -160,6 +166,9 @@ func writeFinalReviewProcessReference(t *testing.T, dir string, id string, pid i
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(filepath.Join(dir, id+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, id+".lock"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

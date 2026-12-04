@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/shirou/gopsutil/v4/process"
 )
 
@@ -69,14 +71,23 @@ func ProcessFileReferences(dir string) (map[string]struct{}, error) {
 			continue
 		}
 		live, liveErr := processReferenceLive(record)
+		if !live && liveErr == nil {
+			var held bool
+			held, liveErr = processReferenceLockHeld(path)
+			if held {
+				live = true
+			}
+		}
 		if liveErr != nil {
+			// Identity or lock uncertainty must preserve both the record and paths.
+			live = true
 			errs = append(errs, fmt.Errorf("validate process reference %s: %w", path, liveErr))
 		}
 		if !live {
-			if liveErr == nil {
-				if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-					errs = append(errs, fmt.Errorf("reap process reference %s: %w", path, removeErr))
-				}
+			if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("reap process reference %s: %w", path, removeErr))
+			} else {
+				_ = os.Remove(strings.TrimSuffix(path, ".json") + ".lock")
 			}
 			continue
 		}
@@ -137,59 +148,90 @@ func currentProcessReferenceIdentity() (int, int64, error) {
 // foreground reference whose PID is this process's actual parent. A parent that
 // has already exited is safe to inherit from because the original record carries
 // its start-time identity; live PID reuse can only add protection, never remove it.
+const processReferenceDirectoryEnvironment = "KUBEVPN_PROCESS_REFERENCE_DIRECTORY"
+
 func InheritProcessFileReferences(referenceDir string) (*ProcessSession, error) {
-	if referenceDir == "" {
+	raw := os.Getenv(processReferenceLockEnvironment)
+	if raw == "" {
 		return nil, nil
 	}
-	entries, err := os.ReadDir(referenceDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	if inheritedDir := os.Getenv(processReferenceDirectoryEnvironment); inheritedDir == "" || filepath.Clean(inheritedDir) != filepath.Clean(referenceDir) {
+		return nil, errors.New("inherited process reference directory is missing or inconsistent")
 	}
-	if err != nil {
-		return nil, fmt.Errorf("read inherited process references: %w", err)
-	}
-	parentPID := os.Getppid()
+	var locks []*processReferenceLock
 	var inherited []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") || !entry.Type().IsRegular() {
-			continue
+	closeLocks := func() {
+		for _, lock := range locks {
+			_ = lock.close(false)
 		}
-		path := filepath.Join(referenceDir, name)
-		data, readErr := os.ReadFile(path)
-		if errors.Is(readErr, os.ErrNotExist) {
-			continue
+	}
+	for _, descriptor := range strings.Split(raw, ";") {
+		parts := strings.Split(descriptor, "=")
+		if len(parts) != 4 || uuid.Validate(parts[0]) != nil {
+			closeLocks()
+			return nil, errors.New("invalid inherited process reference descriptor")
 		}
+		id := parts[0]
+		fd, parseErr := strconv.Atoi(parts[1])
+		pid, pidErr := strconv.Atoi(parts[2])
+		start, startErr := strconv.ParseInt(parts[3], 10, 64)
+		if parseErr != nil || pidErr != nil || startErr != nil || fd <= 0 || pid <= 0 || start <= 0 {
+			closeLocks()
+			return nil, errors.New("invalid inherited process reference identity or handle")
+		}
+		lock := &processReferenceLock{id: id, path: filepath.Join(referenceDir, id+".lock"), pid: pid, startTime: start}
+		lock.file = os.NewFile(uintptr(fd), lock.path)
+		if lock.file == nil {
+			closeLocks()
+			return nil, errors.New("inherited process reference handle is unavailable")
+		}
+		inheritedInfo, inheritedErr := lock.file.Stat()
+		lockInfo, lockErr := os.Stat(lock.path)
+		if inheritedErr != nil || lockErr != nil || !os.SameFile(inheritedInfo, lockInfo) {
+			_ = lock.close(false)
+			closeLocks()
+			return nil, errors.New("inherited descriptor does not identify the process reference lock")
+		}
+		locks = append(locks, lock)
+
+		recordPath := filepath.Join(referenceDir, id+".json")
+		data, readErr := os.ReadFile(recordPath)
 		if readErr != nil {
-			return nil, fmt.Errorf("read inherited process reference %s: %w", path, readErr)
+			closeLocks()
+			return nil, fmt.Errorf("read inherited process reference: %w", readErr)
 		}
 		var record processReferenceRecord
-		if err = json.Unmarshal(data, &record); err != nil {
-			return nil, fmt.Errorf("decode inherited process reference %s: %w", path, err)
+		if err := json.Unmarshal(data, &record); err != nil {
+			closeLocks()
+			return nil, fmt.Errorf("decode inherited process reference: %w", err)
 		}
-		if record.PID != parentPID {
-			continue
+		if record.ID != id || record.PID != pid || record.StartTime != start {
+			closeLocks()
+			return nil, errors.New("inherited process identity does not match the alias parent")
 		}
-		if record.ID == "" || record.ID+".json" != name || record.StartTime <= 0 {
-			return nil, fmt.Errorf("inherited process reference %s has invalid identity", path)
-		}
-		if _, err = processReferenceLive(record); err != nil {
-			return nil, fmt.Errorf("validate inherited process reference %s: %w", path, err)
-		}
-		if len(inherited) != 0 {
-			return nil, errors.New("multiple process references identify the alias parent")
+		if _, err := processReferenceLive(record); err != nil {
+			closeLocks()
+			return nil, fmt.Errorf("validate inherited process identity: %w", err)
 		}
 		inherited = append(inherited, record.Paths...)
 	}
-	if len(inherited) == 0 {
+	if len(locks) == 0 {
 		return nil, nil
 	}
 	child := StartProcess(ResourceKey{Kind: KindProcessSession, ID: "inherited-alias-child"}, referenceDir)
+	child.inherited = locks
+	registerInheritedProcessLocks(locks)
+	seen := map[string]struct{}{}
 	for _, path := range inherited {
-		if path == "" {
+		path = filepath.Clean(path)
+		if path == "." {
 			continue
 		}
-		if err = child.AddFileReference(filepath.Clean(path)); err != nil {
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		if err := child.AddFileReference(path); err != nil {
 			_ = child.Close(context.Background())
 			return nil, fmt.Errorf("inherit process file reference: %w", err)
 		}

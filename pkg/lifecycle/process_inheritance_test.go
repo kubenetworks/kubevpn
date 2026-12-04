@@ -28,6 +28,9 @@ func TestFinalReviewProcessInheritanceHelper(t *testing.T) {
 		}
 		child := exec.Command(os.Args[0], "-test.run=^TestFinalReviewProcessInheritanceHelper$")
 		child.Env = append(os.Environ(), processInheritanceRole+"=child")
+		if err := parent.ApplyToCommand(child); err != nil {
+			os.Exit(2)
+		}
 		if err := child.Start(); err != nil {
 			os.Exit(2)
 		}
@@ -36,8 +39,17 @@ func TestFinalReviewProcessInheritanceHelper(t *testing.T) {
 			time.Sleep(time.Second)
 		}
 	case "child":
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "allow-inherit")); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		inherited, err := InheritProcessFileReferences(dir)
 		if err != nil || inherited == nil {
+			if err != nil {
+				_ = os.WriteFile(filepath.Join(dir, "child-error"), []byte(err.Error()), 0o600)
+			}
 			os.Exit(2)
 		}
 		if err = os.WriteFile(filepath.Join(dir, "inherited"), nil, 0o600); err != nil {
@@ -73,15 +85,28 @@ func TestFinalReviewChildReferenceSurvivesAliasParentDeath(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_ = parent.Process.Kill()
+		_ = os.WriteFile(filepath.Join(dir, "allow-inherit"), nil, 0o600)
 		_ = os.WriteFile(filepath.Join(dir, "release"), nil, 0o600)
 	})
-	waitFinalReviewFile(t, filepath.Join(dir, "inherited"))
+	waitFinalReviewFile(t, filepath.Join(dir, "child.pid"))
 	if err := parent.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = parent.Process.Wait()
 
+	// Force reaping after parent death but before the child is allowed to publish.
 	references, err := ProcessFileReferences(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := references[path]; !ok {
+		t.Fatalf("early parent death allowed reaping of a live child's credential: %v", references)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "allow-inherit"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFinalReviewFile(t, filepath.Join(dir, "inherited"))
+	references, err = ProcessFileReferences(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,5 +137,6 @@ func waitFinalReviewFile(t *testing.T, path string) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %s", path)
+	diagnostic, _ := os.ReadFile(filepath.Join(filepath.Dir(path), "child-error"))
+	t.Fatalf("timed out waiting for %s: %s", path, diagnostic)
 }

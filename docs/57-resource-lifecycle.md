@@ -166,10 +166,13 @@ unreferenced regular files; user quit forces removal of unreferenced files. Stor
 alias ProcessSession file references protect files throughout dependency execution. Each file-backed
 reference records PID and process start time; dead or PID-reused identities are reaped, active and
 unverifiable identities fail closed, and ProcessSession remains outside Store. Before executing an
-alias child, `cmd/kubevpn/main.go` discovers the validated record owned by its actual parent PID and
-publishes the same paths under the child's own PID/start-time identity. Killing only the alias parent
-therefore cannot reap credentials still used by a blocked child; normal child Close releases the
-inherited record on success and error exits. Symlinks,
+alias child, `ProcessSession.ApplyToCommand` atomically transfers each parent's held lock as an
+inherited file descriptor (Unix) or handle (Windows `AdditionalInheritedHandles`) together with the
+record's immutable PID/start identity. `cmd/kubevpn/main.go` validates descriptor/file identity and
+republishes the paths under the child's own identity. Reaping a dead/PID-reused record first tests that
+lock; any held lock or validation error preserves the record and paths. Thus parent death before child
+publication has no grace-period race, and the last participant Close/exit releases protection.
+Platforms without inherited locks fail closed and do not publish alias references. Symlinks,
 directories, and other non-regular entries are not followed or recursively removed. Root quit neither
 opens the user Store nor deletes user-owned temp files.
 
