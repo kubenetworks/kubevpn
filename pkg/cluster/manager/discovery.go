@@ -112,7 +112,7 @@ func List(ctx context.Context, clientset kubernetes.Interface, namespace string)
 func DetectPodExists(ctx context.Context, clientset kubernetes.Interface, namespace string) (bool, error) {
 	label := fields.OneTermEqualSelector("app", config.ConfigMapPodTrafficManager).String()
 	var list *corev1.PodList
-	err := retryAPIRead(func() error {
+	err := retryAPIRead(ctx, func() error {
 		var e error
 		list, e = clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 			LabelSelector: label,

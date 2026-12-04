@@ -185,6 +185,13 @@ func buildTunnelCommand(ctx context.Context, executable, managerService, nodeNam
 	return cmd
 }
 
+func tunnelRestartDelay(current time.Duration, stable bool) (wait, next time.Duration) {
+	if stable || current <= 0 {
+		current = time.Second
+	}
+	return current, min(current*2, 10*time.Second)
+}
+
 func maintainTunnel(ctx context.Context, opts Options) {
 	backoff := time.Second
 	for ctx.Err() == nil {
@@ -203,8 +210,10 @@ func maintainTunnel(ctx context.Context, opts Options) {
 		}
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
+		started := time.Time{}
 		err = cmd.Start()
 		if err == nil {
+			started = time.Now()
 			plog.G(ctx).Infof("[node-agent] tunnel to %s started", managerService)
 			err = cmd.Wait()
 		}
@@ -212,14 +221,16 @@ func maintainTunnel(ctx context.Context, opts Options) {
 		if ctx.Err() != nil {
 			return
 		}
+		stable := !started.IsZero() && time.Since(started) >= time.Minute
+		wait, next := tunnelRestartDelay(backoff, stable)
 		plog.G(ctx).Warnf("[node-agent] tunnel exited, reconnecting: %v", err)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(backoff):
+		case <-timer.C:
 		}
-		if backoff < 10*time.Second {
-			backoff *= 2
-		}
+		backoff = next
 	}
 }

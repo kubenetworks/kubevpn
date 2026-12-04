@@ -164,7 +164,13 @@ func (d *tunDevice) pumpTunSingle(ctx context.Context, errLabel string, dispatch
 			// Likely transient (e.g. macOS route-listener ENOBUFS surfaced once); the fd usually
 			// stays usable, so back off briefly and retry instead of tearing down the data plane.
 			plog.G(ctx).Warnf("%s TUN read error (%d/%d), retrying: %v", errLabel, consecutiveErrors, maxConsecutiveTunReadErrors, err)
-			time.Sleep(tunReadErrorBackoff)
+			timer := time.NewTimer(tunReadErrorBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			continue
 		}
 		consecutiveErrors = 0
