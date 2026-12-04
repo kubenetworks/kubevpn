@@ -147,12 +147,9 @@ type actionSyncEnv struct {
 	events []string
 }
 
-func newActionSyncEnv(t *testing.T, stores ...lifecycle.Store) *actionSyncEnv {
+func newActionSyncEnv(t *testing.T) *actionSyncEnv {
 	t.Helper()
-	var store lifecycle.Store = &actionSyncStore{state: lifecycle.NewState()}
-	if len(stores) != 0 {
-		store = stores[0]
-	}
+	store := &actionSyncStore{state: lifecycle.NewState()}
 	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: actionSyncConnectionID}
 	managerKey := lifecycle.ResourceKey{Kind: lifecycle.KindTrafficManager, ID: "manager/" + config.ConfigMapPodTrafficManager}
 	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: actionSyncConnectionID}

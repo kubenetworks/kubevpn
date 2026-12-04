@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -352,41 +353,58 @@ func copyPrivateFile(sourcePath, destinationPath string) (err error) {
 		return err
 	}
 	defer source.Close()
-
-	destination, err := os.OpenFile(destinationPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if errors.Is(err, os.ErrExist) {
-		sourceContent, readErr := io.ReadAll(source)
-		if readErr != nil {
-			return readErr
-		}
-		backupContent, readErr := os.ReadFile(destinationPath)
-		if readErr != nil {
-			return readErr
-		}
-		if !bytes.Equal(sourceContent, backupContent) {
-			return fmt.Errorf("legacy backup %s differs from source", destinationPath)
-		}
-		if chmodErr := os.Chmod(destinationPath, 0600); chmodErr != nil {
-			return fmt.Errorf("secure legacy backup: %w", chmodErr)
-		}
-		return nil
+	if _, statErr := os.Lstat(destinationPath); statErr == nil {
+		return verifyExistingLegacyBackup(sourcePath, destinationPath)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
 	}
+
+	destination, err := os.CreateTemp(filepath.Dir(destinationPath), ".legacy-backup-*")
 	if err != nil {
 		return err
 	}
+	tempPath := destination.Name()
 	defer func() {
-		if closeErr := destination.Close(); err == nil && closeErr != nil {
-			err = fmt.Errorf("close legacy backup: %w", closeErr)
-		}
-		if err != nil {
-			_ = os.Remove(destinationPath)
-		}
+		_ = destination.Close()
+		_ = os.Remove(tempPath)
 	}()
+	if err = destination.Chmod(0600); err != nil {
+		return fmt.Errorf("secure legacy backup: %w", err)
+	}
 	if _, err = io.Copy(destination, source); err != nil {
 		return fmt.Errorf("copy legacy backup: %w", err)
 	}
 	if err = destination.Sync(); err != nil {
 		return fmt.Errorf("sync legacy backup: %w", err)
+	}
+	if err = destination.Close(); err != nil {
+		return fmt.Errorf("close legacy backup: %w", err)
+	}
+	// Hard-link publication is atomic and no-clobber on the same filesystem. The
+	// temporary inode remains private while it is populated and is then unlinked.
+	if err = os.Link(tempPath, destinationPath); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return verifyExistingLegacyBackup(sourcePath, destinationPath)
+		}
+		return fmt.Errorf("publish legacy backup: %w", err)
+	}
+	return nil
+}
+
+func verifyExistingLegacyBackup(sourcePath, destinationPath string) error {
+	sourceContent, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return err
+	}
+	backupContent, err := os.ReadFile(destinationPath)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(sourceContent, backupContent) {
+		return fmt.Errorf("legacy backup %s differs from source", destinationPath)
+	}
+	if err = os.Chmod(destinationPath, 0600); err != nil {
+		return fmt.Errorf("secure legacy backup: %w", err)
 	}
 	return nil
 }

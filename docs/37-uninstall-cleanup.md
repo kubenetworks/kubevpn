@@ -130,7 +130,7 @@ not a blanket success path.
 | File | Purpose |
 |---|---|
 | `pkg/daemon/action/uninstall.go` | `Uninstall` RPC + package `Uninstall` + `cleanupLocalContainer` |
-| `cmd/kubevpn/cmds/uninstall.go` | CLI: disconnect then uninstall |
+| `cmd/kubevpn/cmds/uninstall.go` | CLI: one Uninstall RPC owns connection-graph then shared-manager cleanup |
 | `pkg/handler/cleaner.go` | `ConnectOptions.Cleanup`, `cleanupControlPlane`, `executeRollbackFuncs` |
 | `pkg/handler/data_session.go` | `DataSession.Cleanup`, `cleanupDataPlane`, `setupSignalHandler` |
 | `pkg/handler/session_base.go` | `SessionBase.cleanup` (shared mutex gate), `AddRollbackFunc`, `getRollbackFuncs` |

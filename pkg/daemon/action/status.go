@@ -27,11 +27,25 @@ const (
 	StatusUnhealthy = "unhealthy"
 )
 
+type querySudoHealthKey struct{}
+
+func withQuerySudoHealth(ctx context.Context, ips map[string]tunIP) context.Context {
+	return context.WithValue(ctx, querySudoHealthKey{}, ips)
+}
+
+func querySudoHealth(ctx context.Context, svr *Server) map[string]tunIP {
+	if ips, ok := ctx.Value(querySudoHealthKey{}).(map[string]tunIP); ok {
+		return ips
+	}
+	return svr.sudoHealthSnapshot(ctx)
+}
+
 // Status handles the Status RPC, reporting connection and proxy state.
 func (svr *Server) Status(ctx context.Context, req *rpc.StatusRequest) (*rpc.StatusResponse, error) {
 	var ips map[string]tunIP
 	if !svr.IsSudo {
 		ips = svr.sudoHealthSnapshot(ctx)
+		ctx = withQuerySudoHealth(ctx, ips)
 	}
 
 	if len(req.ConnectionIDs) != 0 {

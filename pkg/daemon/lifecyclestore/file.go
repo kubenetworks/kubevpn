@@ -27,6 +27,23 @@ type FileStore struct {
 
 var renameFile = os.Rename
 
+// fileStoreOperations contains only same-process filesystem seams. Production
+// uses os.File directly; focused tests inject each failure boundary.
+var fileStoreOperations = struct {
+	mkdirAll   func(string, os.FileMode) error
+	createTemp func(string, string) (*os.File, error)
+	chmod      func(*os.File, os.FileMode) error
+	write      func(*os.File, []byte) (int, error)
+	sync       func(*os.File) error
+	close      func(*os.File) error
+}{
+	mkdirAll: os.MkdirAll, createTemp: os.CreateTemp,
+	chmod: func(f *os.File, mode os.FileMode) error { return f.Chmod(mode) },
+	write: func(f *os.File, data []byte) (int, error) { return f.Write(data) },
+	sync:  func(f *os.File) error { return f.Sync() },
+	close: func(f *os.File) error { return f.Close() },
+}
+
 func Open(path string) (*FileStore, error) {
 	state, err := Read(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -77,6 +94,9 @@ func (f *FileStore) Snapshot() lifecycle.State {
 }
 
 func (f *FileStore) Update(fn func(*lifecycle.State) error) error {
+	if fn == nil {
+		return errors.New("lifecycle store update callback is nil")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -112,28 +132,28 @@ func writeStateFile(path string, state lifecycle.State) error {
 }
 
 func atomicWrite(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := fileStoreOperations.mkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".resources-*")
+	file, err := fileStoreOperations.createTemp(filepath.Dir(path), ".resources-*")
 	if err != nil {
 		return err
 	}
 	temp := file.Name()
 	defer os.Remove(temp)
-	if err := file.Chmod(0600); err != nil {
+	if err := fileStoreOperations.chmod(file, 0600); err != nil {
 		file.Close()
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
+	if _, err := fileStoreOperations.write(file, data); err != nil {
 		file.Close()
 		return err
 	}
-	if err := file.Sync(); err != nil {
+	if err := fileStoreOperations.sync(file); err != nil {
 		file.Close()
 		return err
 	}
-	if err := file.Close(); err != nil {
+	if err := fileStoreOperations.close(file); err != nil {
 		return err
 	}
 	return renameFile(temp, path)

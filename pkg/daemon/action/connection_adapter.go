@@ -120,7 +120,7 @@ func (a ConnectionAdapter) Observe(ctx context.Context, record *lifecycle.Resour
 	}
 	observation.ObjectRef = lifecycle.ObjectRef{Name: control.GetConnectionID(), Path: control.GetOriginKubeconfigPath()}
 	observation.Health = lifecycle.HealthHealthy
-	v4, v6 := resolveTunIP(control, a.server.sudoHealthSnapshot(ctx))
+	v4, v6 := resolveTunIP(control, querySudoHealth(ctx, a.server))
 	observation.Attributes = map[string]string{
 		"ConnectionID":      control.GetConnectionID(),
 		"OwnerID":           control.GetOwnerID(),

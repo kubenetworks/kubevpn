@@ -55,6 +55,7 @@ TrafficManager (shared, no Connection owner)
     Connection
     ├── DataPlaneRef
     ├── ManagedSOCKS (0..1)
+    ├── Route[] ───────────Requires──> DataPlaneRef
     ├── ProxyAttachment[] ──Requires──> DataPlaneRef + TrafficManager
     └── SyncSession[]
         ├── SyncClone
@@ -90,7 +91,17 @@ completion.
 
 Store result writebacks compare Revision. A stale adapter result cannot overwrite newer state.
 Connection deletion closes new child admission, joins admitted readers, and rejects later child
-Ensure/Observe operations rather than allowing a clone to appear during teardown.
+Ensure/Observe operations rather than allowing a clone to appear during teardown. Proxy injection and
+Route Ensure/Delete hold that Connection read admission through both the domain RPC and Store
+publication. Same-source Sync additionally holds a per-session lock across UID/Store validation,
+runtime installation, graph Ensure, and public publication. A daemon-wide terminal gate closes new
+user/root Connect and Sync mutations before Quit target enumeration and joins admitted work.
+
+Connection publication is evidence-based: an early failure before manager/root work leaves no
+Connection or child record; a manager-partial failure retains only the Connection reference; once the
+root request is dispatched, the DataPlaneRef remains available for idempotent cleanup after a stream
+failure. Cleanup of a live runtime with missing required Store records fails closed instead of
+finalizing a no-op graph deletion.
 
 ## 5. Adapter contract
 
@@ -109,15 +120,17 @@ fresh observation by itself.
 
 `SyncAdapter`, `SyncCloneAdapter`, and `SyncRouteAdapter` deliberately separate worker, clone, and
 route side effects. `RootDataPlane` uses the real root Disconnect RPC. `TrafficManagerAdapter` is the
-explicit shared-manager deletion boundary. Proxy and SOCKS creation stay in their existing admission
-flows; their adapters own deletion/observation. Manager Store transactions never contain RPC,
+explicit shared-manager deletion boundary. Proxy creation runs through its admitted Adapter.Ensure;
+SOCKS listener setup stays in connection admission and atomically persists both ConnectionPayload and
+ManagedSOCKS after publication. Route adapters replay normalized CIDR/device records through the root
+Route RPC and remove those records through the same graph. Manager Store transactions never contain RPC,
 Kubernetes, Docker, SSH, or adapter calls.
 
 ## 6. Store v2, atomicity, and migration
 
 The on-disk snapshot contains `SchemaVersion=2`, `CurrentConnectionID`, sorted `ResourceRecord`
-values, and `StoreRevision`. Versioned DomainRefs include `ConnectionPayload`, `SyncPayload`, and
-`SocksPayload`; arbitrary unversioned maps are not the persistence contract.
+values, and `StoreRevision`. Versioned DomainRefs include `ConnectionPayload`, `SyncPayload`,
+`SocksPayload`, and `RouteRulePayload`; arbitrary unversioned maps are not the persistence contract.
 
 `FileStore.Update` clones and validates the complete graph under one lock, increments StoreRevision,
 writes a 0600 same-directory temporary file, syncs and closes it, then atomically renames it. Invalid
@@ -129,13 +142,17 @@ Legacy JSON is migration input only. Migration preserves RequestRaw, OwnerID, SO
 identified SyncSession, and historical per-source sync mappings. Ambiguous IDs, missing RequestRaw,
 null records, empty documents, and future schema versions fail closed. The legacy source is not
 rewritten as a side effect of normal connect/disconnect/quit. A failed or partial restore cannot
-authorize orphan deletion.
+authorize orphan deletion. The v1 backup is copied into a private same-directory temporary inode,
+synced and closed, then published with atomic no-clobber hard-link semantics; a partial or different
+existing backup is preserved and migration fails.
 
 ## 7. Restart, recovery, and local reaping
 
 Startup validates/opens Store v2 first, replays non-Removed Connections through the normal user/root
 connect path with their persisted OwnerID and RequestRaw, restores CurrentConnectionID, and rebuilds
-sync runtime deletion ownership from DomainRefs and ObjectRefs. It does not start Syncthing. Active
+sync runtime deletion ownership from DomainRefs and ObjectRefs. Recovered sync clients serialize the
+retained control Factory first because it carries the SSH-rewritten endpoint; original RequestRaw is
+only a fallback. It does not start Syncthing. Active
 sync graphs are observed and retained as Active/Unhealthy; pending graphs are retried from the session
 root. Root orphan reconciliation runs only after complete authoritative recovery. Live but unhealthy
 root sessions are not replaced merely because they are unhealthy; terminal canceled sessions are
@@ -143,7 +160,9 @@ joined and recreated.
 
 The temp-file reaper runs only after successful state loading. Startup removes only stale,
 unreferenced regular files; user quit forces removal of unreferenced files. Store references and live
-alias ProcessSession file references protect files throughout dependency execution. Symlinks,
+alias ProcessSession file references protect files throughout dependency execution. Each file-backed
+reference records PID and process start time; dead or PID-reused identities are reaped, active and
+unverifiable identities fail closed, and ProcessSession remains outside Store. Symlinks,
 directories, and other non-regular entries are not followed or recursively removed. Root quit neither
 opens the user Store nor deletes user-owned temp files.
 
@@ -157,7 +176,7 @@ opens the user Store nor deletes user-owned temp files.
 | `reset` | Deliberate all-owner manager state reset; does not fabricate other users' local records |
 | `sync` | Ensure an independent SyncSession graph per canonical source |
 | `unsync` | Delete only selected source/clone sessions |
-| `status` / `connection list` | Snapshot plus live observation; no Store writes or recovery side effects |
+| `status` / `connection list` | Merge runtime and non-Removed Store-only phase/health/LastError; share one cold root probe; no Store writes or recovery |
 | `connection use` | Persist and publish exact-instance current selection |
 | `route add/delete` | Current Connection route admission; `route search` remains local/read-only |
 | `logs` | Shared LogReader; direct local read by default, no daemon autostart |
@@ -174,7 +193,7 @@ the user daemon.
 
 - Duplicate source: `AlreadyExists=53`.
 - Identity/revision conflict: `ResourceConflict=54`.
-- Partial disconnect/quit/uninstall cleanup: `CleanupFailed=92`; original causes remain joined.
+- Partial disconnect/unsync/quit/uninstall cleanup: `CleanupFailed=92`; original causes remain joined.
 - Ctrl-C remains `130`.
 - A completed data-plane disconnect does not hide a failed cluster cleanup or produce blanket success.
 
@@ -209,7 +228,10 @@ connections, manager injection, exact root-session reuse, status, and an injecte
 no claim about production admission rests on the graph-story publication seam.
 
 The cluster test uses production Connect/Sync/Disconnect/Uninstall and the real root data plane, so it
-requires elevated TUN/route/DNS privileges. It selects and serializes one explicit CurrentContext and
+requires elevated TUN/route/DNS privileges. The parent test re-executes exactly this test in a child
+process with HOME, USERPROFILE, and an isolated KUBECONFIG established before package initialization.
+Before cluster or host setup, the child asserts every config-derived Store/log/temp/reference/socket/PID
+path is under that isolated HOME; child skips are propagated as skips, not success. It selects and serializes one explicit CurrentContext and
 uses those exact bytes for discovery, retained control requests, observed root RPC requests, sync
 factories, and uninstall. Discovery uses a 30-second REST timeout (shortened to the remaining test
 deadline), and API operations use the test context where supported.

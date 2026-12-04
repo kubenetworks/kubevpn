@@ -36,6 +36,7 @@ func (svr *Server) ConnectionList(ctx context.Context, req *rpc.ConnectionListRe
 	var ips map[string]tunIP
 	if !svr.IsSudo {
 		ips = svr.sudoHealthSnapshot(ctx)
+		ctx = withQuerySudoHealth(ctx, ips)
 	}
 	var list []*rpc.Status
 	for _, c := range connections {

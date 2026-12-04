@@ -122,19 +122,25 @@ func (s *productionDataSession) DoConnect(ctx context.Context) error {
 }
 func (s *productionDataSession) Context() context.Context        { return s.ctx }
 func (s *productionDataSession) GetLastHeartbeat() time.Time     { return s.heartbeat }
-func (s *productionDataSession) GetLocalTunIP() (string, string) { return "198.18.0.2", "" }
+func (s *productionDataSession) GetLocalTunIP() (string, string) { return "127.0.0.1", "" }
 func (s *productionDataSession) StatusSnapshot(context.Context) (handler.SessionStatus, error) {
 	return handler.SessionStatus{}, nil
 }
 
 type productionRootTransport struct {
 	*resourceLifecycleRoot
-	connects atomic.Int32
+	connects    atomic.Int32
+	statusCalls atomic.Int32
 }
 
 func (r *productionRootTransport) Connect(stream rpc.Daemon_ConnectServer) error {
 	r.connects.Add(1)
 	return r.Server.Connect(stream)
+}
+
+func (r *productionRootTransport) Status(ctx context.Context, req *rpc.StatusRequest) (*rpc.StatusResponse, error) {
+	r.statusCalls.Add(1)
+	return r.Server.Status(ctx, req)
 }
 
 func newProductionAdmissionEnv(t *testing.T) *productionAdmissionEnv {

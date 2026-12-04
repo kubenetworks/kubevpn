@@ -72,7 +72,7 @@ func Stream(ctx context.Context, opts Options, send func(string) error) error {
 
 	keep := makeLogFilter(opts.ConnectionID, opts.Tun)
 	if err := readInitialSnapshots(ctx, sources, keep, send); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			return nil
 		}
 		return err

@@ -2,6 +2,7 @@ package logfile
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +10,34 @@ import (
 
 	"github.com/hpcloud/tail"
 )
+
+func TestFinalReviewInitialSendCancellationRequiresCanceledContext(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error()+" sender error", func(t *testing.T) {
+			dir := t.TempDir()
+			user := filepath.Join(dir, "user.log")
+			root := filepath.Join(dir, "root.log")
+			writeLogFile(t, user, "line\n")
+			writeLogFile(t, root, "")
+			err := Stream(context.Background(), Options{Lines: 1, UserPath: user, RootPath: root}, func(string) error { return cause })
+			if !errors.Is(err, cause) {
+				t.Fatalf("Stream error = %v, want sender cause %v", err, cause)
+			}
+		})
+		t.Run(cause.Error()+" actual context", func(t *testing.T) {
+			dir := t.TempDir()
+			user := filepath.Join(dir, "user.log")
+			root := filepath.Join(dir, "root.log")
+			writeLogFile(t, user, "line\n")
+			writeLogFile(t, root, "")
+			ctx, cancel := context.WithCancelCause(context.Background())
+			cancel(cause)
+			if err := Stream(ctx, Options{Lines: 1, UserPath: user, RootPath: root}, func(string) error { return nil }); err != nil {
+				t.Fatalf("Stream with %v context returned %v", cause, err)
+			}
+		})
+	}
+}
 
 func TestStreamFollowEmitsInitialPartialLinesInSourceOrder(t *testing.T) {
 	dir := t.TempDir()

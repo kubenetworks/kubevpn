@@ -49,7 +49,10 @@ func (svr *Server) Unsync(resp rpc.Daemon_UnsyncServer) error {
 		controller.RemoveSyncSession(sessionID)
 		svr.removeSyncRuntime(sessionID)
 	}
-	return errors.Join(errs...)
+	if joined := errors.Join(errs...); joined != nil {
+		return errors.Join(config.ErrCleanupFailed, joined)
+	}
+	return nil
 }
 
 func selectSyncSessions(snapshot lifecycle.State, connectionID string, options map[string]*handler.SyncOptions, workloads []string) (map[string]struct{}, error) {

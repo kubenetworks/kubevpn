@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	stdruntime "runtime"
 	"unsafe"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -171,13 +170,6 @@ func replaceKubeconfigFile(kubeconfigBytes []byte, path string) (string, error) 
 	}
 	if err = f.Close(); err != nil {
 		return "", err
-	}
-	if stdruntime.GOOS == "windows" {
-		// os.Rename cannot replace an existing path on Windows. Removing the
-		// directory entry still avoids following a symlink or modifying its inode.
-		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return "", err
-		}
 	}
 	if err = os.Rename(tempPath, path); err != nil {
 		return "", err

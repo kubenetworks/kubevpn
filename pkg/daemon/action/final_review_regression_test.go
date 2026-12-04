@@ -21,6 +21,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/util/exitcode"
 )
 
 func TestFinalReviewDisconnectRejectsIncompleteRuntimeGraph(t *testing.T) {
@@ -123,15 +124,21 @@ func assertFinalReviewIncompleteGraphPreserved(t *testing.T, env *disconnectGrap
 	}
 }
 
+type finalReviewRouteCall struct {
+	CIDR   string
+	Type   rpc.RouteType
+	Device string
+}
+
 type finalReviewRouteClient struct {
 	rpc.DaemonClient
 	mu    sync.Mutex
-	calls []rpc.RouteRequest
+	calls []finalReviewRouteCall
 }
 
 func (c *finalReviewRouteClient) Route(_ context.Context, req *rpc.RouteRequest, _ ...grpc.CallOption) (*rpc.RouteResponse, error) {
 	c.mu.Lock()
-	c.calls = append(c.calls, *req)
+	c.calls = append(c.calls, finalReviewRouteCall{CIDR: req.GetCidr(), Type: req.GetType(), Device: req.GetDev()})
 	c.mu.Unlock()
 	return &rpc.RouteResponse{}, nil
 }
@@ -140,10 +147,10 @@ func (c *finalReviewRouteClient) Status(context.Context, *rpc.StatusRequest, ...
 	return &rpc.StatusResponse{List: []*rpc.Status{{ConnectionID: "route-connection", IPv4: "127.0.0.1", Status: StatusOk}}}, nil
 }
 
-func (c *finalReviewRouteClient) requests() []rpc.RouteRequest {
+func (c *finalReviewRouteClient) requests() []finalReviewRouteCall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]rpc.RouteRequest(nil), c.calls...)
+	return append([]finalReviewRouteCall(nil), c.calls...)
 }
 
 func newFinalReviewRouteServer(store lifecycle.Store, client rpc.DaemonClient) (*Server, *handler.ConnectOptions) {
@@ -157,6 +164,43 @@ func newFinalReviewRouteServer(store lifecycle.Store, client rpc.DaemonClient) (
 	}
 	svr.resources = lifecycle.NewManager(store, svr.lifecycleAdapters())
 	return svr, control
+}
+
+func TestFinalReviewUnsyncClassifiesPartialCleanup(t *testing.T) {
+	env := newActionSyncEnv(t)
+	if err := env.sync("deployments/a"); err != nil {
+		t.Fatal(err)
+	}
+	env.deleteFailures["deployments/a"] = true
+	err := env.unsync("deployments/a")
+	if !errors.Is(err, config.ErrCleanupFailed) || !strings.Contains(err.Error(), "injected route deletion failure") {
+		t.Fatalf("Unsync error = %v, want CleanupFailed and original cause", err)
+	}
+	if got := exitcode.FromError(err); got != exitcode.CleanupFailed {
+		t.Fatalf("Unsync exit code = %d, want %d", got, exitcode.CleanupFailed)
+	}
+	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] == nil {
+		t.Fatal("failed Unsync discarded retry ownership")
+	}
+}
+
+func TestFinalReviewColdStatusSharesSingleRootProbe(t *testing.T) {
+	env := newProductionAdmissionEnv(t)
+	defer env.rootRPC.Close()
+	ctx := context.Background()
+	env.connect(ctx, "work-a", "manager-a")
+	env.connect(ctx, "work-b", "manager-b")
+	env.svr.healthMu.Lock()
+	env.svr.sudoHealth = nil
+	env.svr.healthMu.Unlock()
+	before := env.rootTransport.statusCalls.Load()
+	status, err := env.userClient.Status(ctx, &rpc.StatusRequest{})
+	if err != nil || len(status.GetList()) != 2 {
+		t.Fatalf("cold two-connection Status = %+v, %v", status, err)
+	}
+	if got := env.rootTransport.statusCalls.Load() - before; got != 1 {
+		t.Fatalf("cold two-connection Status performed %d root probes, want one", got)
+	}
 }
 
 func TestFinalReviewOnlineQueriesIncludeStoreOnlyConnections(t *testing.T) {
@@ -223,7 +267,7 @@ func TestFinalReviewRouteAddRestartAndDeleteUseCanonicalRecords(t *testing.T) {
 	restarted, _ := newFinalReviewRouteServer(store, client)
 	_ = restarted.resources.Recover(ctx)
 	requests := client.requests()
-	if len(requests) != 2 || requests[1].Type != rpc.RouteType_ROUTE_ADD || requests[1].Cidr != "192.0.2.0/24" {
+	if len(requests) != 2 || requests[1].Type != rpc.RouteType_ROUTE_ADD || requests[1].CIDR != "192.0.2.0/24" {
 		t.Fatalf("route recovery requests = %+v, want exactly one replayed add", requests)
 	}
 	if _, err := restarted.Route(ctx, &rpc.RouteRequest{Cidr: "192.0.2.0/24", Type: rpc.RouteType_ROUTE_DELETE}); err != nil {
