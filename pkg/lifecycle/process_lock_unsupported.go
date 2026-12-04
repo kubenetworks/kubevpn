@@ -13,6 +13,10 @@ var errProcessLockUnsupported = errors.New("atomic process-reference inheritance
 func lockProcessReferenceFile(*os.File) error   { return errProcessLockUnsupported }
 func unlockProcessReferenceFile(*os.File) error { return nil }
 func isProcessReferenceLockHeld(error) bool     { return false }
+func processHasLiveParticipant(processReferenceRecord) (bool, error) {
+	return false, errProcessLockUnsupported
+}
+func inheritedProcessLockUnlockOnClose() bool { return false }
 func addInheritedProcessLock(*exec.Cmd, *os.File) (string, error) {
 	return "", errProcessLockUnsupported
 }

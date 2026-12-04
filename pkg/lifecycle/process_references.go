@@ -78,6 +78,9 @@ func ProcessFileReferences(dir string) (map[string]struct{}, error) {
 				live = true
 			}
 		}
+		if !live && liveErr == nil {
+			live, liveErr = processHasLiveParticipant(record)
+		}
 		if liveErr != nil {
 			// Identity or lock uncertainty must preserve both the record and paths.
 			live = true
@@ -179,7 +182,7 @@ func InheritProcessFileReferences(referenceDir string) (*ProcessSession, error) 
 			closeLocks()
 			return nil, errors.New("invalid inherited process reference identity or handle")
 		}
-		lock := &processReferenceLock{id: id, path: filepath.Join(referenceDir, id+".lock"), pid: pid, startTime: start}
+		lock := &processReferenceLock{id: id, path: filepath.Join(referenceDir, id+".lock"), pid: pid, startTime: start, unlockOnClose: inheritedProcessLockUnlockOnClose()}
 		lock.file = os.NewFile(uintptr(fd), lock.path)
 		if lock.file == nil {
 			closeLocks()

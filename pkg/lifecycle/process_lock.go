@@ -12,11 +12,12 @@ import (
 const processReferenceLockEnvironment = "KUBEVPN_PROCESS_REFERENCE_LOCKS"
 
 type processReferenceLock struct {
-	id        string
-	path      string
-	file      *os.File
-	pid       int
-	startTime int64
+	id            string
+	path          string
+	file          *os.File
+	pid           int
+	startTime     int64
+	unlockOnClose bool
 }
 
 func acquireProcessReferenceLock(dir, id string, pid int, startTime int64) (*processReferenceLock, error) {
@@ -32,14 +33,17 @@ func acquireProcessReferenceLock(dir, id string, pid int, startTime int64) (*pro
 		_ = file.Close()
 		return nil, err
 	}
-	return &processReferenceLock{id: id, path: path, file: file, pid: pid, startTime: startTime}, nil
+	return &processReferenceLock{id: id, path: path, file: file, pid: pid, startTime: startTime, unlockOnClose: true}, nil
 }
 
 func (l *processReferenceLock) close(remove bool) error {
 	if l == nil || l.file == nil {
 		return nil
 	}
-	unlockErr := unlockProcessReferenceFile(l.file)
+	var unlockErr error
+	if l.unlockOnClose {
+		unlockErr = unlockProcessReferenceFile(l.file)
+	}
 	closeErr := l.file.Close()
 	l.file = nil
 	var removeErr error

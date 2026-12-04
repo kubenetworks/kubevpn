@@ -168,9 +168,12 @@ reference records PID and process start time; dead or PID-reused identities are 
 unverifiable identities fail closed, and ProcessSession remains outside Store. Before executing an
 alias child, `ProcessSession.ApplyToCommand` atomically transfers each parent's held lock as an
 inherited file descriptor (Unix) or handle (Windows `AdditionalInheritedHandles`) together with the
-record's immutable PID/start identity. `cmd/kubevpn/main.go` validates descriptor/file identity and
-republishes the paths under the child's own identity. Reaping a dead/PID-reused record first tests that
-lock; any held lock or validation error preserves the record and paths. Thus parent death before child
+record's immutable PID/start identity. Unix retains the inherited open-file-description lock. Windows
+`LockFileEx` ownership is process-scoped, so a child only closes the inherited handle and reaping a
+dead/PID-reused parent additionally checks the Windows process tree for live descendants before
+removing its record. `cmd/kubevpn/main.go` validates descriptor/file identity and
+republishes the paths under the child's own identity. Held locks, live descendants, or validation errors
+preserve the record and paths. Thus parent death before child
 publication has no grace-period race, and the last participant Close/exit releases protection.
 Platforms without inherited locks fail closed and do not publish alias references. Symlinks,
 directories, and other non-regular entries are not followed or recursively removed. Root quit neither
