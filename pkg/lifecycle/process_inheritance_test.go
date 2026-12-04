@@ -2,13 +2,15 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
+
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 const processInheritanceRole = "KUBEVPN_TEST_PROCESS_INHERITANCE_ROLE"
@@ -34,7 +36,25 @@ func TestFinalReviewProcessInheritanceHelper(t *testing.T) {
 		if err := child.Start(); err != nil {
 			os.Exit(2)
 		}
-		_ = os.WriteFile(filepath.Join(dir, "child.pid"), []byte(strconv.Itoa(child.Process.Pid)), 0o600)
+		childHandle, identityErr := process.NewProcess(int32(child.Process.Pid))
+		if identityErr != nil {
+			os.Exit(2)
+		}
+		childStart, identityErr := childHandle.CreateTime()
+		if identityErr != nil {
+			os.Exit(2)
+		}
+		identity, identityErr := json.Marshal(processReferenceRecord{PID: child.Process.Pid, StartTime: childStart})
+		if identityErr != nil {
+			os.Exit(2)
+		}
+		identityPath := filepath.Join(dir, "child.pid")
+		if identityErr = os.WriteFile(identityPath+".tmp", identity, 0o600); identityErr != nil {
+			os.Exit(2)
+		}
+		if identityErr = os.Rename(identityPath+".tmp", identityPath); identityErr != nil {
+			os.Exit(2)
+		}
 		for {
 			time.Sleep(time.Second)
 		}
@@ -89,6 +109,14 @@ func TestFinalReviewChildReferenceSurvivesAliasParentDeath(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(dir, "release"), nil, 0o600)
 	})
 	waitFinalReviewFile(t, filepath.Join(dir, "child.pid"))
+	identity, err := os.ReadFile(filepath.Join(dir, "child.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childIdentity processReferenceRecord
+	if err = json.Unmarshal(identity, &childIdentity); err != nil {
+		t.Fatal(err)
+	}
 	if err := parent.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +144,7 @@ func TestFinalReviewChildReferenceSurvivesAliasParentDeath(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(dir, "release"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	waitFinalReviewFile(t, filepath.Join(dir, "child-done"))
+	waitFinalReviewProcessExit(t, dir, childIdentity)
 	references, err = ProcessFileReferences(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +152,27 @@ func TestFinalReviewChildReferenceSurvivesAliasParentDeath(t *testing.T) {
 	if len(references) != 0 {
 		t.Fatalf("released child reference did not converge: %v", references)
 	}
+}
+
+func waitFinalReviewProcessExit(t *testing.T, dir string, record processReferenceRecord) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		live, err := processReferenceLive(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !live {
+			if _, err = os.Stat(filepath.Join(dir, "child-done")); err != nil {
+				diagnostic, _ := os.ReadFile(filepath.Join(dir, "child-error"))
+				t.Fatalf("child exited without completing Close: %v: %s", err, diagnostic)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	diagnostic, _ := os.ReadFile(filepath.Join(dir, "child-error"))
+	t.Fatalf("timed out waiting for child process %d to exit: %s", record.PID, diagnostic)
 }
 
 func waitFinalReviewFile(t *testing.T, path string) {
