@@ -3,6 +3,7 @@ package cmds
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"k8s.io/client-go/tools/clientcmd"
@@ -23,6 +24,10 @@ func parseAliasKubeconfig(conf Config) ([]byte, []string, error) {
 	var inlineSeen, pathSeen bool
 	for i := 0; i < len(conf.Flags); i++ {
 		arg := conf.Flags[i]
+		if arg == "--" {
+			remaining = append(remaining, conf.Flags[i:]...)
+			break
+		}
 		switch {
 		case arg == "--kubeconfig" || strings.HasPrefix(arg, "--kubeconfig="):
 			pathSeen = true
@@ -32,7 +37,7 @@ func parseAliasKubeconfig(conf Config) ([]byte, []string, error) {
 				return nil, nil, fmt.Errorf("alias %q: only one inline kubeconfig is allowed", conf.Name)
 			}
 			inlineSeen = true
-			if i+1 >= len(conf.Flags) || strings.HasPrefix(conf.Flags[i+1], "--") {
+			if i+1 >= len(conf.Flags) {
 				return nil, nil, fmt.Errorf("alias %q: --kubeconfig-json requires a value", conf.Name)
 			}
 			i++
@@ -77,7 +82,12 @@ func materializeAliasKubeconfig(conf Config) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("alias %q: materialize kubeconfig: %w", conf.Name, err)
 	}
-	conf.Flags = append(conf.Flags, "--kubeconfig="+path)
+	kubeconfigArg := "--kubeconfig=" + path
+	if separator := slices.Index(conf.Flags, "--"); separator >= 0 {
+		conf.Flags = slices.Insert(conf.Flags, separator, kubeconfigArg)
+	} else {
+		conf.Flags = append(conf.Flags, kubeconfigArg)
+	}
 	return conf, nil
 }
 

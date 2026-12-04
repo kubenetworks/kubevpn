@@ -112,10 +112,19 @@ func CmdAlias(f cmdutil.Factory) *cobra.Command {
 				return err
 			}
 			for _, conf := range configs {
-				conf, err = materializeAliasKubeconfig(conf)
+				_, _, err = parseAliasKubeconfig(conf)
 				if err != nil {
 					return err
 				}
+			}
+			materialized := make([]Config, len(configs))
+			for i, conf := range configs {
+				materialized[i], err = materializeAliasKubeconfig(conf)
+				if err != nil {
+					return err
+				}
+			}
+			for _, conf := range materialized {
 				c := exec.Command(name, conf.Flags...)
 				c.Stdout = os.Stdout
 				c.Stdin = os.Stdin

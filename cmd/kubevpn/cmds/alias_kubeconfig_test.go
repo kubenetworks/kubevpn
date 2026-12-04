@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -26,6 +27,8 @@ const (
 	aliasMaterializeHelperEnv = "KUBEVPN_TEST_ALIAS_MATERIALIZE_HELPER"
 	aliasExecutionHelperEnv   = "KUBEVPN_TEST_ALIAS_EXECUTION_HELPER"
 	aliasExecutionConfigEnv   = "KUBEVPN_TEST_ALIAS_EXECUTION_CONFIG"
+	aliasDependencyHelperEnv  = "KUBEVPN_TEST_ALIAS_DEPENDENCY_HELPER"
+	aliasDependencyMarkerEnv  = "KUBEVPN_TEST_ALIAS_DEPENDENCY_MARKER"
 )
 
 var (
@@ -219,7 +222,65 @@ func TestAliasInlineWithoutInlineReturnsCopiedFlags(t *testing.T) {
 	}
 }
 
+func TestAliasInlineStopsAtBareRunArgumentSeparator(t *testing.T) {
+	raw := string(validTestKubeconfigJSON(t))
+	for _, tt := range []struct {
+		name      string
+		flags     []string
+		want      string
+		remaining []string
+	}{
+		{
+			name: "inline before separator and run args unchanged",
+			flags: []string{
+				"connect", "--kubeconfig-json=" + raw, "--",
+				"--kubeconfig-json={container-malformed-value", "--kubeconfig=/container/config", "container-arg",
+			},
+			want: raw,
+			remaining: []string{
+				"connect", "--", "--kubeconfig-json={container-malformed-value",
+				"--kubeconfig=/container/config", "container-arg",
+			},
+		},
+		{
+			name:      "inline only after separator is a run arg",
+			flags:     []string{"connect", "--", "--kubeconfig-json=" + raw},
+			remaining: []string{"connect", "--", "--kubeconfig-json=" + raw},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, remaining, err := parseAliasKubeconfig(Config{Name: "dev", Flags: tt.flags})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Fatalf("inline bytes=%q, want %q", got, tt.want)
+			}
+			if !slices.Equal(remaining, tt.remaining) {
+				t.Fatalf("remaining=%v, want %v", remaining, tt.remaining)
+			}
+		})
+	}
+}
+
+func TestAliasInlineAcceptsYAMLDocumentMarkerInBothForms(t *testing.T) {
+	raw := []byte("---\n" + string(validTestKubeconfigJSON(t)))
+	for _, flags := range [][]string{
+		{"connect", "--kubeconfig-json=" + string(raw)},
+		{"connect", "--kubeconfig-json", string(raw)},
+	} {
+		got, remaining, err := parseAliasKubeconfig(Config{Name: "dev", Flags: flags})
+		if err != nil {
+			t.Fatalf("parse YAML document marker: %v", err)
+		}
+		if !bytes.Equal(got, raw) || !slices.Equal(remaining, []string{"connect"}) {
+			t.Fatalf("bytes=%q remaining=%v", got, remaining)
+		}
+	}
+}
+
 func TestOrdinaryCommandsExposeStandardKubeconfigOnly(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing-kubeconfig"))
 	root := NewKubeVPNCommand()
 	if root.PersistentFlags().Lookup("kubeconfig") == nil {
 		t.Fatal("root command lost standard --kubeconfig")
@@ -303,6 +364,21 @@ func TestAliasExecutionMaterializesInlineKubeconfig(t *testing.T) {
 				t.Fatalf("helper kubeconfig=%q, want stable path %q", *aliasExecutionKubeconfig, wantPath)
 			}
 			assertMaterializedKubeconfig(t, *aliasExecutionKubeconfig, validTestKubeconfigJSON(t))
+			wantArgv := []string{
+				"-test.run=^TestAliasExecutionMaterializesInlineKubeconfig$",
+				"-alias-helper-child",
+				"--kubeconfig=" + wantPath,
+				"--",
+				"container-arg",
+				"--kubeconfig-json=container-owned-value",
+				"--kubeconfig=/container/config",
+			}
+			if !slices.Equal(os.Args[1:], wantArgv) {
+				t.Fatalf("helper argv=%q, want %q", os.Args[1:], wantArgv)
+			}
+			if slices.Contains(stdflag.Args(), "--kubeconfig="+wantPath) {
+				t.Fatalf("materialized credential path leaked into run args: %q", stdflag.Args())
+			}
 			fmt.Println("alias helper received private materialized kubeconfig")
 			return
 		}
@@ -325,6 +401,10 @@ func TestAliasExecutionMaterializesInlineKubeconfig(t *testing.T) {
 			"-alias-helper-child",
 			"--kubeconfig-json",
 			string(raw),
+			"--",
+			"container-arg",
+			"--kubeconfig-json=container-owned-value",
+			"--kubeconfig=/container/config",
 		},
 	})
 	if err != nil {
@@ -354,12 +434,87 @@ func TestAliasExecutionMaterializesInlineKubeconfig(t *testing.T) {
 			t.Fatalf("alias execution output missing %q:\n%s", want, got)
 		}
 	}
-	for _, forbidden := range []string{string(raw), "secret-token", "certificate-authority-data", "--kubeconfig-json"} {
+	for _, forbidden := range []string{string(raw), "secret-token", "certificate-authority-data"} {
 		if strings.Contains(got, forbidden) {
 			t.Fatalf("alias execution output leaked %q:\n%s", forbidden, got)
 		}
 	}
 	assertMaterializedKubeconfig(t, wantPath, raw)
+}
+
+func TestAliasDependencyValidationPreventsAllChildExecution(t *testing.T) {
+	if os.Getenv(aliasDependencyHelperEnv) == "1" {
+		if *aliasExecutionChild {
+			if err := os.WriteFile(os.Getenv(aliasDependencyMarkerEnv), []byte("jumper started"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+
+		cmd := CmdAlias(nil)
+		cmd.SetArgs([]string{"--kubevpnconfig", os.Getenv(aliasExecutionConfigEnv), "dev"})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), `alias "dev": invalid inline kubeconfig`) {
+			t.Fatalf("dependency execution error=%v, want sanitized dev parse failure", err)
+		}
+		if strings.Contains(err.Error(), "secret-dependency-token") {
+			t.Fatalf("dependency error leaked malformed inline value: %v", err)
+		}
+		if _, statErr := os.Stat(os.Getenv(aliasDependencyMarkerEnv)); !os.IsNotExist(statErr) {
+			t.Fatalf("jumper child started before dev validation: stat error=%v", statErr)
+		}
+		return
+	}
+
+	home := t.TempDir()
+	jumperYAML, err := yaml.Marshal(Config{
+		Name: "jumper",
+		Flags: []string{
+			"-test.run=^TestAliasDependencyValidationPreventsAllChildExecution$",
+			"-alias-helper-child",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	devYAML, err := yaml.Marshal(Config{
+		Name:  "dev",
+		Needs: "jumper",
+		Flags: []string{
+			"-test.run=^TestAliasDependencyValidationPreventsAllChildExecution$",
+			"-alias-helper-child",
+			"--kubeconfig-json={secret-dependency-token",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasYAML := append(jumperYAML, []byte("---\n")...)
+	aliasYAML = append(aliasYAML, devYAML...)
+	aliasPath := filepath.Join(home, "aliases.yaml")
+	if err = os.WriteFile(aliasPath, aliasYAML, 0600); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(home, "jumper-started")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAliasDependencyValidationPreventsAllChildExecution$", "-test.v")
+	cmd.Env = append(os.Environ(),
+		"HOME="+home,
+		"USERPROFILE="+home,
+		"KUBECONFIG="+filepath.Join(home, "missing-kubeconfig"),
+		aliasDependencyHelperEnv+"=1",
+		aliasDependencyMarkerEnv+"="+markerPath,
+		aliasExecutionConfigEnv+"="+aliasPath,
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("dependency validation helper failed: %v\n%s", err, output)
+	}
+	if strings.Contains(string(output), "Command:") {
+		t.Fatalf("a child command was printed before all dependencies validated:\n%s", output)
+	}
+	if _, err = os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("jumper marker exists or stat failed: %v", err)
+	}
 }
 
 func assertMaterializedKubeconfig(t *testing.T, path string, want []byte) {
@@ -368,7 +523,7 @@ func assertMaterializedKubeconfig(t *testing.T, path string, want []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != config.FileModePrivateFile {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != config.FileModePrivateFile {
 		t.Fatalf("mode=%o, want %o", info.Mode().Perm(), config.FileModePrivateFile)
 	}
 	got, err := os.ReadFile(path)

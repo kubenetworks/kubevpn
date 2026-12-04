@@ -77,15 +77,15 @@ GetConfigs(configs, name)
 
 ## 4. Execution (`CmdAlias.RunE`)
 
-For each resolved `Config` in order:
+Execution has three phases:
 
-1. `materializeAliasKubeconfig(conf)` — uses the shared alias parser to validate and remove any
-   inline `--kubeconfig-json`, materializes it when present, and appends the resulting standard
-   `--kubeconfig=<path>` argument (§5).
-2. Build `exec.Command(self, conf.Flags...)` where `self = os.Executable()` — i.e. **kubevpn
-   re-execs itself** as a child with the alias's flags, wiring through stdio.
-3. Print `Name` / `Description` / `Command`, then `c.Run()`.
-4. Any child error aborts the chain.
+1. Parse every resolved `Config`, including all `Needs` dependencies. If any config is invalid, no
+   child process starts.
+2. After every config parses successfully, call `materializeAliasKubeconfig(conf)` for each config
+   to remove inline kubeconfig syntax and add the resulting standard `--kubeconfig=<path>` argument
+   in the correct argv position (§5).
+3. Execute the materialized configs sequentially with `exec.Command(self, conf.Flags...)`, wiring
+   through stdio and printing `Name` / `Description` / `Command`. Any child error aborts the chain.
 
 So `alias` is a thin orchestrator: it does not embed connect logic, it just shells out to
 `kubevpn <flags>` in the right order.
@@ -95,16 +95,21 @@ So `alias` is a thin orchestrator: it does not embed connect logic, it just shel
 `parseAliasKubeconfig` is the shared, alias-only parser. It accepts both
 `--kubeconfig-json=<value>` and two consecutive elements (`--kubeconfig-json`, `<value>`), validates
 the value with `clientcmd.Load`, and returns the remaining flags without mutating the source
-`Config`. Duplicate or empty inline values, malformed kubeconfigs, and any combination of inline
-and path-based kubeconfig flags are rejected. Errors identify the alias without echoing its inline
-credentials. Alias names used in materialized paths must be non-empty base names without path
-separators or traversal elements.
+`Config`. A bare `--` ends alias flag processing: it and all following elements are preserved as
+child run arguments, so kubeconfig-looking values after it are not parsed as alias configuration.
+Duplicate or empty inline values, malformed kubeconfigs, and any combination of inline and
+path-based kubeconfig flags before the separator are rejected. Errors identify the alias without
+echoing its inline credentials. Alias names used in materialized paths must be non-empty base names
+without path separators or traversal elements.
 
 `materializeAliasKubeconfig` writes validated bytes through `util.ConvertToTempKubeconfigFile` to
-`~/.kubevpn/temp/<AliasName>` (`config.GetTempPath()` + alias name), with mode `0600`, and appends
-`--kubeconfig=<that file>`. Naming the temp file by alias keeps each alias's materialized kubeconfig
-stable and distinct. The printed `Command` contains only this materialized path, never the original
-inline value.
+`~/.kubevpn/temp/<AliasName>` (`config.GetTempPath()` + alias name), with mode `0600`. It inserts
+`--kubeconfig=<that file>` immediately before the first bare `--`, or at the end when no separator
+exists, so container/run arguments never receive the credential path. Explicit-path writes create a
+private same-directory temporary file, sync and close it, then rename it over the destination rather
+than following a symlink or rewriting an existing inode. Naming the temp file by alias keeps each
+alias's materialized kubeconfig stable and distinct. The printed `Command` contains only this
+materialized path, never the original inline value.
 
 There is no root-command inline flag or conversion path. This keeps the feature scoped to
 self-contained alias YAML while ordinary commands continue to use `--kubeconfig`.

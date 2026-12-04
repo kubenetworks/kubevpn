@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
+	stdruntime "runtime"
 	"unsafe"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -118,16 +120,13 @@ func GetAPIServerFromKubeConfigBytes(kubeconfigBytes []byte) *net.IPNet {
 
 // ConvertToTempKubeconfigFile writes kubeconfig bytes to a temp file and returns the path.
 func ConvertToTempKubeconfigFile(kubeconfigBytes []byte, path string) (string, error) {
-	var f *os.File
-	var err error
-	if path == "" {
-		// os.CreateTemp guarantees an atomically-unique name so concurrent writers
-		// (root daemon Connect + user daemon Sync) for the same cluster never derive
-		// the same path and race on truncating a file owned by another user.
-		f, err = os.CreateTemp(config.GetTempPath(), GenKubeconfigTempPattern(kubeconfigBytes))
-	} else {
-		f, err = os.Create(path)
+	if path != "" {
+		return replaceKubeconfigFile(kubeconfigBytes, path)
 	}
+	// os.CreateTemp guarantees an atomically-unique name so concurrent writers
+	// (root daemon Connect + user daemon Sync) for the same cluster never derive
+	// the same path and race on truncating a file owned by another user.
+	f, err := os.CreateTemp(config.GetTempPath(), GenKubeconfigTempPattern(kubeconfigBytes))
 	if err != nil {
 		return "", err
 	}
@@ -146,6 +145,44 @@ func ConvertToTempKubeconfigFile(kubeconfigBytes []byte, path string) (string, e
 		return "", err
 	}
 	return f.Name(), nil
+}
+
+// replaceKubeconfigFile writes a private temporary inode beside path and atomically
+// renames it over path, never following an existing symlink or exposing new content
+// through an existing file's permissions.
+func replaceKubeconfigFile(kubeconfigBytes []byte, path string) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tempPath := f.Name()
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(tempPath)
+	}()
+	if err = f.Chmod(config.FileModePrivateFile); err != nil {
+		return "", err
+	}
+	if _, err = f.Write(kubeconfigBytes); err != nil {
+		return "", err
+	}
+	if err = f.Sync(); err != nil {
+		return "", err
+	}
+	if err = f.Close(); err != nil {
+		return "", err
+	}
+	if stdruntime.GOOS == "windows" {
+		// os.Rename cannot replace an existing path on Windows. Removing the
+		// directory entry still avoids following a symlink or modifying its inode.
+		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	if err = os.Rename(tempPath, path); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // InitFactoryByPath creates a kubectl Factory from an explicit kubeconfig file path and namespace.
