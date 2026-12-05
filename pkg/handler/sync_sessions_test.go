@@ -75,6 +75,44 @@ func TestControlSessionTracksIndependentSyncSessions(t *testing.T) {
 	}
 }
 
+func TestControlSessionStatusPreservesSyncNamespaces(t *testing.T) {
+	client := fake.NewSimpleClientset(&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: config.ConfigMapPodTrafficManager, Namespace: "manager",
+	}})
+	c := &ConnectOptions{ManagerNamespace: "manager", SessionBase: SessionBase{K8sClient: K8sClient{clientset: client}}}
+	defer c.getConfigMapStore().Stop()
+	if err := c.EnsureConfigMapSynced(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c.SetSyncSession("session-a", &SyncOptions{
+		WorkloadNamespace: "team-a", Workloads: []string{"deployments/z"},
+		TargetWorkloadNames: map[string]string{"deployments/z": "deployments/z-sync-a"},
+	})
+	c.SetSyncSession("session-b", &SyncOptions{
+		WorkloadNamespace: "team-b", Workloads: []string{"deployments/a"},
+		TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync-b"},
+	})
+
+	snapshot, err := c.StatusSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Syncs) != 2 {
+		t.Fatalf("sync count = %d, want 2", len(snapshot.Syncs))
+	}
+	if snapshot.Syncs[0].WorkloadNamespace != "team-a" || snapshot.Syncs[1].WorkloadNamespace != "team-b" {
+		t.Fatalf("per-session namespaces = %q, %q", snapshot.Syncs[0].WorkloadNamespace, snapshot.Syncs[1].WorkloadNamespace)
+	}
+	snapshot.Syncs[0].WorkloadNamespace = "mutated"
+	again, err := c.StatusSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Syncs[0].WorkloadNamespace != "team-a" {
+		t.Fatalf("snapshot aliases session namespace: %q", again.Syncs[0].WorkloadNamespace)
+	}
+}
+
 func TestDataSessionHasNoSyncSessions(t *testing.T) {
 	sessions := (&DataSession{}).GetSyncSessions()
 	if sessions == nil || len(sessions) != 0 {

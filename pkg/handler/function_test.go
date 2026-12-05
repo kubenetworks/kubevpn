@@ -153,6 +153,7 @@ func TestFunctions(t *testing.T) {
 	t.Run("11-central-sync-mesh/kubevpnSyncWithServiceMeshStatus", u.checkSyncWithServiceMeshStatus)
 	t.Run("11-central-sync-mesh/commonTest", u.commonTest)
 	t.Run("11-central-sync-mesh/kubevpnUnSync", u.kubevpnUnSync)
+	t.Run("11-central-sync/statusNamespaces", u.checkCrossNamespaceSyncStatus)
 	t.Run("11-central-sync/kubevpnQuit", u.kubevpnQuit)
 
 	// 12) test mode run
