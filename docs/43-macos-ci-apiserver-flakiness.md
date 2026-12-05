@@ -81,7 +81,9 @@ if it still happens.
 The macOS Pod Ready wait is bounded by `build/ci/wait_for_pods.sh`: 15 minutes by
 default, with a 20-minute workflow step hard limit. Timeout prints Pod status and
 descriptions and fails the job instead of restarting a fresh one-hour wait forever.
-Set `POD_WAIT_DEADLINE_SECONDS` only for deliberate local diagnostics.
+Every kubectl invocation has an outer watchdog; diagnostic commands have an independent
+10-second timeout by default. Set `POD_WAIT_DEADLINE_SECONDS` and
+`POD_DIAGNOSTIC_TIMEOUT_SECONDS` only for deliberate local diagnostics.
 
 ## 5. Limitations
 
