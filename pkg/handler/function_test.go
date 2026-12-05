@@ -58,6 +58,7 @@ func TestFunctions(t *testing.T) {
 	u := &ut{}
 	// 1) test connect
 	t.Run("01-connect/init", u.init)
+	t.Run("01-connect/multiUserProxyRoutes", u.multiUserProxyRoutes)
 	t.Run("01-connect/kubevpnConnect", u.kubevpnConnect)
 	t.Run("01-connect/commonTest", u.commonTest)
 	t.Run("01-connect/checkConnectStatus", u.checkConnectStatus)
