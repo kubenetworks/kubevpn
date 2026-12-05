@@ -184,3 +184,57 @@ func TestAgentOrigins_ServicePortsSharingTargetUseDistinctFallbacks(t *testing.T
 		t.Fatalf("missing Service fallback routes: %v", wantFallbacks)
 	}
 }
+
+func TestAgentOrigins_UDPFirstValidRuleSkipsEmptyIPv4(t *testing.T) {
+	virtual := &Virtual{
+		Namespace: "default", UID: "deployments.apps.reviews.nodes.node-a",
+		Ports: []ContainerPort{{ContainerPort: 9081, Protocol: "UDP"}},
+		AgentOrigins: []*AgentOrigin{{PodUID: "uid-1", PodIP: "10.244.0.5", Ports: []AgentOriginPort{
+			{ContainerPort: 9081, Protocol: "UDP", AgentListenerPort: 20002},
+		}}},
+		Rules: []*Rule{
+			{
+				OwnerID: "owner-a", LocalTunIPv4: "", LocalTunIPv6: "2001:db8::1", IsAgent: true,
+				Headers: map[string]string{"env": "alice"}, PortMap: map[int32]string{9081: "19081"},
+			},
+			{
+				OwnerID: "owner-b", LocalTunIPv4: "198.18.0.2", LocalTunIPv6: "2001:db8::2", IsAgent: true,
+				Headers: map[string]string{"env": "bob"}, PortMap: map[int32]string{9081: "29081"},
+			},
+		},
+	}
+	listeners, _, _, _ := To(virtual, true, logrus.NewEntry(logrus.New()))
+	type observation struct {
+		count            int
+		address, cluster string
+	}
+	got := map[string]observation{}
+	for _, resource := range listeners {
+		l := resource.(*listener.Listener)
+		socket := l.Address.GetSocketAddress()
+		if socket.GetProtocol() != core.SocketAddress_UDP {
+			continue
+		}
+		observed := got[l.Name]
+		observed.count++
+		observed.address = socket.GetAddress()
+		observed.cluster = udpProxyCluster(t, l)
+		got[l.Name] = observed
+	}
+	want := map[string]observation{
+		"default_deployments.apps.reviews.nodes.node-a_20002_UDP": {
+			count: 1, address: "0.0.0.0", cluster: "198.18.0.2_29081",
+		},
+		"default_deployments.apps.reviews.nodes.node-a_20002_UDP_v6": {
+			count: 1, address: "::", cluster: "2001:db8::1_19081",
+		},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("UDP listeners = %v, want exactly IPv4 and IPv6 listeners", got)
+	}
+	for name, expected := range want {
+		if got[name] != expected {
+			t.Errorf("UDP listener %s = %+v, want %+v (IPv4 first valid is Bob; IPv6 first valid is Alice)", name, got[name], expected)
+		}
+	}
+}

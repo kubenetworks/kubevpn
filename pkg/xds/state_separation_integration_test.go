@@ -27,6 +27,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/controlplane"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
+	netutil "github.com/wencaiwulue/kubevpn/v2/pkg/util/netutil"
 )
 
 func TestIntegration_StateSeparation_PublisherFeedsXDSWithoutMutatingDesired(t *testing.T) {
@@ -116,45 +117,61 @@ func TestIntegration_StateSeparation_PublisherFeedsXDSWithoutMutatingDesired(t *
 		}
 		udpCounts[l.Name]++
 		udpAddresses[l.Name] = socket.GetAddress()
-		proxyConfig := &udpproxyv3.UdpProxyConfig{}
-		if err := l.ListenerFilters[0].GetTypedConfig().UnmarshalTo(proxyConfig); err != nil {
-			t.Fatalf("decode UDP proxy config for %s: %v", l.Name, err)
-		}
-		proxyRoute := &udpproxyv3.Route{}
-		if err := proxyConfig.GetMatcher().GetOnNoMatch().GetAction().GetTypedConfig().UnmarshalTo(proxyRoute); err != nil {
-			t.Fatalf("decode UDP route for %s: %v", l.Name, err)
-		}
-		udpClusters[l.Name] = proxyRoute.GetCluster()
+		udpClusters[l.Name] = udpProxyCluster(t, l)
 	}
-	var expectedUDPListeners int
+	// Keep the expected origins, ports, and listener names independent of the
+	// generated AgentOrigins so deleting an origin's UDP port cannot vacuously pass.
+	wantOriginUDP := map[string]int32{"uid-1": 20002, "uid-2": 20004}
 	for _, origin := range derived[0].AgentOrigins {
+		listenPort, knownOrigin := wantOriginUDP[origin.PodUID]
+		found := false
 		for _, port := range origin.Ports {
-			if port.Protocol != corev1.ProtocolUDP {
-				continue
-			}
-			baseName := fmt.Sprintf("%s_%s_%d_UDP", derived[0].Namespace, derived[0].UID, port.AgentListenerPort)
-			for _, family := range []struct {
-				suffix, address, cluster string
-			}{
-				{suffix: "", address: "0.0.0.0", cluster: "198.18.0.1_19081"},
-				{suffix: "_v6", address: "::", cluster: "2001:db8::1_19081"},
-			} {
-				name := baseName + family.suffix
-				expectedUDPListeners++
-				if udpCounts[name] != 1 {
-					t.Errorf("UDP listener %s count = %d, want exactly one per origin/family", name, udpCounts[name])
-				}
-				if udpAddresses[name] != family.address {
-					t.Errorf("UDP listener %s address = %q, want %q", name, udpAddresses[name], family.address)
-				}
-				if udpClusters[name] != family.cluster {
-					t.Errorf("UDP listener %s cluster = %q, want deterministic first rule %q", name, udpClusters[name], family.cluster)
-				}
+			if port.ContainerPort == 9081 && port.Protocol == corev1.ProtocolUDP && port.AgentListenerPort == listenPort {
+				found = true
+				break
 			}
 		}
+		if !knownOrigin || !found {
+			t.Errorf("origin %s does not contain its required UDP 9081 listener %d: %+v", origin.PodUID, listenPort, origin.Ports)
+		}
+		delete(wantOriginUDP, origin.PodUID)
 	}
-	if len(udpCounts) != expectedUDPListeners {
-		t.Errorf("UDP listener names = %v, want %d unique origin/family listeners", udpCounts, expectedUDPListeners)
+	if len(wantOriginUDP) != 0 {
+		t.Errorf("missing required origin UDP ports: %v", wantOriginUDP)
+	}
+	expectedUDPListeners := map[string]struct {
+		address, cluster string
+	}{
+		"default_deployments.apps.reviews.nodes.node-a_20002_UDP":    {address: "0.0.0.0", cluster: "198.18.0.1_19081"},
+		"default_deployments.apps.reviews.nodes.node-a_20002_UDP_v6": {address: "::", cluster: "2001:db8::1_19081"},
+		"default_deployments.apps.reviews.nodes.node-a_20004_UDP":    {address: "0.0.0.0", cluster: "198.18.0.1_19081"},
+		"default_deployments.apps.reviews.nodes.node-a_20004_UDP_v6": {address: "::", cluster: "2001:db8::1_19081"},
+	}
+	// ProcessFile uses host IPv6 detection rather than To's explicit true above.
+	// Filter only the independent expected set; never derive it from actual origins.
+	enableIPv6, _ := netutil.DetectSupportIPv6()
+	expectedSnapshotUDPListeners := make(map[string]struct {
+		address, cluster string
+	}, len(expectedUDPListeners))
+	for name, expected := range expectedUDPListeners {
+		if !enableIPv6 && strings.HasSuffix(name, "_v6") {
+			continue
+		}
+		expectedSnapshotUDPListeners[name] = expected
+	}
+	for name, expected := range expectedUDPListeners {
+		if udpCounts[name] != 1 {
+			t.Errorf("UDP listener %s count = %d, want exactly one per origin/family", name, udpCounts[name])
+		}
+		if udpAddresses[name] != expected.address {
+			t.Errorf("UDP listener %s address = %q, want %q", name, udpAddresses[name], expected.address)
+		}
+		if udpClusters[name] != expected.cluster {
+			t.Errorf("UDP listener %s cluster = %q, want deterministic first rule %q", name, udpClusters[name], expected.cluster)
+		}
+	}
+	if len(udpCounts) != len(expectedUDPListeners) {
+		t.Errorf("UDP listener names = %v, want independent expected set %v", udpCounts, expectedUDPListeners)
 	}
 	for _, warning := range []string{
 		"UDP 9081: skipping additional IPv4 route for owner owner-b",
@@ -174,6 +191,32 @@ func TestIntegration_StateSeparation_PublisherFeedsXDSWithoutMutatingDesired(t *
 	snapshot, err := snapshotCache.GetSnapshot(nodeID)
 	if err != nil {
 		t.Fatalf("derived state did not reach xDS: %v", err)
+	}
+	snapshotUDPListeners := map[string]*listener.Listener{}
+	for name, resource := range snapshot.GetResources(resource.ListenerType) {
+		l := resource.(*listener.Listener)
+		if l.Address.GetSocketAddress().GetProtocol() == core.SocketAddress_UDP {
+			snapshotUDPListeners[name] = l
+		}
+	}
+	if len(snapshotUDPListeners) != len(expectedSnapshotUDPListeners) {
+		t.Errorf("ProcessFile published UDP listeners %v, want independent expected set %v (IPv6 enabled=%v)", snapshotUDPListeners, expectedSnapshotUDPListeners, enableIPv6)
+	}
+	for name, expected := range expectedSnapshotUDPListeners {
+		l := snapshotUDPListeners[name]
+		if l == nil {
+			t.Errorf("ProcessFile snapshot is missing UDP listener %s", name)
+			continue
+		}
+		if l.Name != name {
+			t.Errorf("ProcessFile snapshot key %s contains listener %s", name, l.Name)
+		}
+		if got := l.Address.GetSocketAddress().GetAddress(); got != expected.address {
+			t.Errorf("ProcessFile UDP listener %s address = %q, want %q", name, got, expected.address)
+		}
+		if got := udpProxyCluster(t, l); got != expected.cluster {
+			t.Errorf("ProcessFile UDP listener %s cluster = %q, want %q", name, got, expected.cluster)
+		}
 	}
 	routeResources := snapshot.GetResources(resource.RouteType)
 	if len(routeResources) != 2 {
@@ -221,6 +264,19 @@ func TestIntegration_StateSeparation_PublisherFeedsXDSWithoutMutatingDesired(t *
 	if len(wantOrigins) != 0 {
 		t.Errorf("missing TCP origin fallback routes: %v", wantOrigins)
 	}
+}
+
+func udpProxyCluster(t *testing.T, l *listener.Listener) string {
+	t.Helper()
+	proxyConfig := &udpproxyv3.UdpProxyConfig{}
+	if err := l.ListenerFilters[0].GetTypedConfig().UnmarshalTo(proxyConfig); err != nil {
+		t.Fatalf("decode UDP proxy config for %s: %v", l.Name, err)
+	}
+	proxyRoute := &udpproxyv3.Route{}
+	if err := proxyConfig.GetMatcher().GetOnNoMatch().GetAction().GetTypedConfig().UnmarshalTo(proxyRoute); err != nil {
+		t.Fatalf("decode UDP route for %s: %v", l.Name, err)
+	}
+	return proxyRoute.GetCluster()
 }
 
 func TestAttachmentPublisher_IdenticalReconcileSkipsUpdate(t *testing.T) {
