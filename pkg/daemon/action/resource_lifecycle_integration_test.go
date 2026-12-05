@@ -94,8 +94,8 @@ func TestResourceLifecycleFullStory(t *testing.T) {
 			t.Fatalf("sync %s: %v", id, err)
 		}
 	}
-	sessionA := lifecycle.StableID(fullStoryConnectionA, fullStorySource)
-	sessionB := lifecycle.StableID(fullStoryConnectionB, fullStorySource)
+	sessionA := lifecycle.StableID(fullStoryConnectionA, "work-a", fullStorySource)
+	sessionB := lifecycle.StableID(fullStoryConnectionB, "work-b", fullStorySource)
 	for connectionID, sessionID := range map[string]string{fullStoryConnectionA: sessionA, fullStoryConnectionB: sessionB} {
 		for _, kind := range []lifecycle.Kind{lifecycle.KindSyncSession, lifecycle.KindSyncClone, lifecycle.KindSyncRoute} {
 			env.assertPhase(kind, sessionID, lifecycle.PhaseActive)

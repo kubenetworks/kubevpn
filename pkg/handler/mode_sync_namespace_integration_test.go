@@ -81,14 +81,45 @@ func registerSyncNamespaceCleanup(t *testing.T, namespace string) func() {
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
-			cmd := exec.Command("kubevpn", "unsync", "deploy/authors", "--namespace", namespace)
+			// UnsyncRequest has no namespace. The shared source alias is ambiguous
+			// once the same workload is synced in two namespaces, so clean up through
+			// this namespace's unique clone path instead.
+			selector := syncNamespaceCloneSelector(t, namespace)
+			if selector == "" {
+				return
+			}
+			cmd := exec.Command("kubevpn", "unsync", selector)
 			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Errorf("unsync in %s: %v\n%s", namespace, err, output)
+				t.Errorf("unsync %s in %s: %v\n%s", selector, namespace, err, output)
 			}
 		})
 	}
 	t.Cleanup(cleanup)
 	return cleanup
+}
+
+func syncNamespaceCloneSelector(t *testing.T, namespace string) string {
+	t.Helper()
+	_, current := readCurrentSyncNamespaceConnection(t)
+	var selectors []string
+	for _, syncStatus := range current.SyncList {
+		if syncStatus == nil || syncStatus.Workload != "deploy/authors" || syncStatus.Namespace != namespace {
+			continue
+		}
+		if len(syncStatus.RuleList) != 1 || syncStatus.RuleList[0] == nil || syncStatus.RuleList[0].DstWorkload == "" {
+			t.Errorf("sync status for %s in %s has no unique clone path: %+v", syncStatus.Workload, namespace, syncStatus.RuleList)
+			return ""
+		}
+		selectors = append(selectors, syncStatus.RuleList[0].DstWorkload)
+	}
+	if len(selectors) == 0 {
+		return ""
+	}
+	if len(selectors) > 1 {
+		t.Errorf("sync status for %s in %s has multiple clone paths: %v", "deploy/authors", namespace, selectors)
+		return ""
+	}
+	return selectors[0]
 }
 
 type syncNamespaceStatus struct {
@@ -104,6 +135,7 @@ type syncNamespaceConnection struct {
 type syncNamespaceSync struct {
 	Namespace string
 	Workload  string
+	RuleList  []*syncRule
 }
 
 func readSyncNamespaceStatus(t *testing.T) syncNamespaceStatus {

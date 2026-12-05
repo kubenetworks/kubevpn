@@ -97,7 +97,7 @@ This ensures both daemons use the same connectionID for `registry.find`, status 
 | **Disconnect** | Three modes: by connectionID (exact match), by kubeconfig, or all. The **by-kubeconfig** mode resolves the ID from the **manager namespace**, matching Connect. After successful graph removal, the selection gate deterministically chooses the first remaining Active Store record and persists that selection. |
 | **Proxy** | Internally calls Connect, then uses the returned connectionID to find the `ConnectOptions` for injecting inbound proxy. |
 | **Leave** | Uses the Store-backed selected ConnectionID to find the exact runtime instance, then removes proxy from workloads. |
-| **Sync** | Extracts connectionID from Connect stream and ensures an independent `SyncSession` keyed by `StableID(ConnectionID, canonical source)`; one connection can own many sessions. |
+| **Sync** | Extracts connectionID from Connect stream and ensures an independent `SyncSession` keyed by `StableID(ConnectionID, WorkloadNamespace, canonical source)`; one connection can own many sessions, including the same canonical source in different namespaces. Legacy `StableID(ConnectionID, canonical source)` records remain readable only for the matching payload namespace/source. |
 | **Unsync** | Uses `CurrentConnectionID` to find the control session, then deletes only selected SyncSession graphs; CleanupPending remains retryable. |
 | **Route** | Uses the selected ConnectionID to find the runtime instance, then queries the root daemon for TUN IP/device state. |
 | **Status** | If `ConnectionIDs` provided, filters by them. Otherwise returns all. Includes connectionID in each `Status`, `Proxy`, and `Sync` response. Uses connectionID to match TUN IPs from sudo daemon (`getSudoTunIPs`). |
