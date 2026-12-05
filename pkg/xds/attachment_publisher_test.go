@@ -16,6 +16,7 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/controlplane"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
 const publisherVirtualsYAML = `- schemaVersion: 2
@@ -131,6 +132,116 @@ func TestAttachmentPublisher_PublishesAndRemoves(t *testing.T) {
 	}
 	if got.Data[config.KeyAgentPortAllocations] != allocationState {
 		t.Fatal("listener allocation state was discarded with the attachment")
+	}
+}
+
+func TestAttachmentPublisher_SeparatesSameWorkloadAcrossNamespaces(t *testing.T) {
+	ctx := context.Background()
+	newVirtual := func(namespace, ownerID string) *controlplane.Virtual {
+		return &controlplane.Virtual{
+			SchemaVersion: controlplane.CurrentSchemaVersion,
+			Namespace:     namespace,
+			UID:           "deployments.apps.authors",
+			Selector:      "app=authors",
+			Ports:         []controlplane.ContainerPort{{ContainerPort: 9080, Protocol: corev1.ProtocolTCP}},
+			Rules:         []*controlplane.Rule{{OwnerID: ownerID, LocalTunIPv4: "198.18.0.1", IsAgent: true}},
+		}
+	}
+	defaultVirtual := newVirtual("default", "owner-default")
+	otherVirtual := newVirtual("sync-status", "owner-other")
+	desired, err := yaml.Marshal([]*controlplane.Virtual{defaultVirtual, otherVirtual})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultPod := newPublisherTestPod()
+	defaultPod.Name = "authors"
+	defaultPod.Labels = map[string]string{"app": "authors"}
+	otherPod := defaultPod.DeepCopy()
+	otherPod.Namespace = otherVirtual.Namespace
+	otherPod.UID = "uid-other"
+	otherPod.Status.PodIP = "10.244.0.27"
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "kubevpn"},
+		Data:       map[string]string{config.KeyEnvoy: string(desired)},
+	}
+	clientset := fake.NewSimpleClientset(cm, defaultPod, otherPod)
+	publisher := NewAttachmentPublisher(clientset, "kubevpn")
+	if err = publisher.reconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	readState := func() ([]controlplane.NodeAttachment, []*controlplane.Virtual) {
+		t.Helper()
+		stored, getErr := clientset.CoreV1().ConfigMaps("kubevpn").Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		var attachments []controlplane.NodeAttachment
+		if unmarshalErr := yaml.Unmarshal([]byte(stored.Data[config.KeyNodeAttachments]), &attachments); unmarshalErr != nil {
+			t.Fatal(unmarshalErr)
+		}
+		var derived []*controlplane.Virtual
+		if unmarshalErr := yaml.Unmarshal([]byte(stored.Data[config.KeyAgentXDS]), &derived); unmarshalErr != nil {
+			t.Fatal(unmarshalErr)
+		}
+		return attachments, derived
+	}
+	attachments, derived := readState()
+	if len(attachments) != 2 {
+		t.Fatalf("expected one attachment per namespace, got %+v", attachments)
+	}
+	if len(derived) != 2 {
+		t.Fatalf("same workload on one node in two namespaces needs two derived Virtuals, got %+v", derived)
+	}
+	derivedByNamespace := make(map[string]*controlplane.Virtual, len(derived))
+	for _, virtual := range derived {
+		derivedByNamespace[virtual.Namespace] = virtual
+	}
+	adminPorts := make(map[int32]string)
+	for _, attachment := range attachments {
+		if previous := adminPorts[attachment.AgentListenerPort]; previous != "" {
+			t.Fatalf("namespaces %s and %s share admin base port %d", previous, attachment.Namespace, attachment.AgentListenerPort)
+		}
+		adminPorts[attachment.AgentListenerPort] = attachment.Namespace
+		virtual := derivedByNamespace[attachment.Namespace]
+		if virtual == nil || virtual.UID != attachment.NodeID || virtual.AgentListenerPort != attachment.AgentListenerPort || len(virtual.AgentOrigins) != 1 {
+			t.Fatalf("derived Virtual does not match %s attachment: %+v", attachment.Namespace, virtual)
+		}
+	}
+	defaultXDSID := util.GenEnvoyUID(defaultVirtual.Namespace, derivedByNamespace[defaultVirtual.Namespace].UID)
+	otherXDSID := util.GenEnvoyUID(otherVirtual.Namespace, derivedByNamespace[otherVirtual.Namespace].UID)
+	if defaultXDSID == otherXDSID {
+		t.Fatalf("namespaces share xDS node ID %q", defaultXDSID)
+	}
+
+	if err = publisher.reconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attachmentsAgain, derivedAgain := readState()
+	if len(attachmentsAgain) != 2 || len(derivedAgain) != 2 {
+		t.Fatal("identical reconcile collapsed namespace-scoped state")
+	}
+	defaultDesired, err := yaml.Marshal([]*controlplane.Virtual{defaultVirtual})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := clientset.CoreV1().ConfigMaps("kubevpn").Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored.Data[config.KeyEnvoy] = string(defaultDesired)
+	if _, err = clientset.CoreV1().ConfigMaps("kubevpn").Update(ctx, stored, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = clientset.CoreV1().Pods(otherPod.Namespace).Delete(ctx, otherPod.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = publisher.reconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, derived = readState()
+	if len(derived) != 1 || derived[0].Namespace != defaultVirtual.Namespace || len(derived[0].AgentOrigins) != 1 {
+		t.Fatalf("removing one namespace did not preserve the other namespace's derived state: %+v", derived)
 	}
 }
 

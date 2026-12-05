@@ -58,7 +58,7 @@ ProxyInject (server-side)
       ├─ insert marked host-netns PREROUTING rules BEFORE KUBE-SERVICES:
       │    dst podIP/ServiceIP + original dport → agentPodIP:listenerPort
       │    exclude every node-agent source IP to prevent origin-forwarding loops
-      └─ one Envoy per workload on this node:
+      └─ one Envoy per (namespace, workload) on this node:
            direct listener per pod/Service/original port
            header match → user TUN IP through the node tunnel
            no match     → explicit podIP:containerPort or ClusterIP:ServicePort
@@ -84,8 +84,11 @@ explicit return endpoints are required. This was proven by real-cluster errors
 | SA UID annotation | `kubevpn.io/service-account-uid` | forces a rollout after manager reinstall |
 | imagePullPolicy | `IfNotPresent` | supports CI-loaded images |
 
-The agent image contains both `kubevpn tunnel` and `envoy`; each workload's Envoy gets a
-unique admin port (`adminBase+5000`) and `--base-id`.
+The agent image contains both `kubevpn tunnel` and `envoy`; each namespaced workload's Envoy
+gets a unique admin port (`adminBase+5000`) and `--base-id`. The supervisor keys processes,
+bootstrap files, and logs by `(namespace, workloadUID)`, so identical workload names in two
+namespaces on the same node cannot reuse or stop each other's Envoy. Multiple origins of the
+same namespaced workload still reuse one process.
 
 ## 5. Control-plane model
 
@@ -99,8 +102,11 @@ unique admin port (`adminBase+5000`) and `--base-id`.
 - **`AGENT_PORT_ALLOCATIONS`** — workload/origin assignments and tombstones. Leave removes
   attachments, not allocation history, so another workload cannot immediately reuse a port
   whose old Envoy may still be exiting. Re-proxy restores the original assignment.
-- **Derived UID** — `<workloadUID>.nodes.<nodeName>`, used only by xDS. Status and leave-all
-  filter derived Virtuals and operate on the base workload.
+- **Derived UID** — `<workloadUID>.nodes.<nodeName>`, scoped by `Virtual.Namespace` and used
+  only by xDS. The full Envoy/xDS node ID is `GenEnvoyUID(namespace, derivedUID)`. Derived
+  Virtual grouping therefore uses `(namespace, derivedUID)`; the bare derived UID is not a
+  cross-namespace map or process key. Status and leave-all filter derived Virtuals and operate
+  on the base workload.
 - **Explicit Service identity** — `Virtual.serviceName` publishes only the requested
   ClusterIP/ServicePort and suppresses the same inferred Service on backend Virtuals.
 - **Sync target** — `Rule.syncTarget` stores clone UID/selector in the base rule. Only derived

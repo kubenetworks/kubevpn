@@ -161,10 +161,11 @@ func (p *AttachmentPublisher) reconcileAttempt(ctx context.Context) error {
 		return fmt.Errorf("allocate per-pod agent listeners: %w", err)
 	}
 
-	derivedByNodeID := make(map[string]*controlplane.Virtual)
+	derivedByKey := make(map[string]*controlplane.Virtual)
 	for _, attachment := range attachments {
 		virtual := virtualByKey[attachment.Namespace+"/"+attachment.WorkloadUID]
-		derived := derivedByNodeID[attachment.NodeID]
+		derivedKey := attachment.Namespace + "/" + attachment.NodeID
+		derived := derivedByKey[derivedKey]
 		if derived == nil {
 			derived = &controlplane.Virtual{
 				SchemaVersion:     virtual.SchemaVersion,
@@ -174,7 +175,7 @@ func (p *AttachmentPublisher) reconcileAttempt(ctx context.Context) error {
 				Ports:             virtual.Ports,
 				Rules:             cloneRulesForDerived(virtual.Rules, syncEndpoints),
 			}
-			derivedByNodeID[attachment.NodeID] = derived
+			derivedByKey[derivedKey] = derived
 		}
 		derived.AgentOrigins = append(derived.AgentOrigins, &controlplane.AgentOrigin{
 			PodUID:      attachment.PodUID,
@@ -184,14 +185,14 @@ func (p *AttachmentPublisher) reconcileAttempt(ctx context.Context) error {
 			Ports:       attachment.Ports,
 		})
 	}
-	nodeIDs := make([]string, 0, len(derivedByNodeID))
-	for nodeID := range derivedByNodeID {
-		nodeIDs = append(nodeIDs, nodeID)
+	derivedKeys := make([]string, 0, len(derivedByKey))
+	for key := range derivedByKey {
+		derivedKeys = append(derivedKeys, key)
 	}
-	sort.Strings(nodeIDs)
-	derivedVirtuals := make([]*controlplane.Virtual, 0, len(derivedByNodeID))
-	for _, nodeID := range nodeIDs {
-		derivedVirtuals = append(derivedVirtuals, derivedByNodeID[nodeID])
+	sort.Strings(derivedKeys)
+	derivedVirtuals := make([]*controlplane.Virtual, 0, len(derivedByKey))
+	for _, key := range derivedKeys {
+		derivedVirtuals = append(derivedVirtuals, derivedByKey[key])
 	}
 
 	derivedYAML, err := yaml.Marshal(derivedVirtuals)
