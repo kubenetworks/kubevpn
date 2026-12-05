@@ -1,2 +1,0 @@
-# Work around https://github.com/golang/go/issues/52268.
-**/testdata/fuzz/*/* eol=lf
