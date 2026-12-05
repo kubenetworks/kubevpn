@@ -43,9 +43,12 @@ For each query (e.g., `my-svc`):
    upstream queries**.
 2. **Single-flight**: concurrent identical misses are collapsed (`golang.org/x/sync/singleflight`)
    into a single upstream resolution shared by all waiters, avoiding a thundering herd.
-3. **Search domain expansion + fan-out**: expand the name with all search domains (bare +
-   `my-svc.default.svc.cluster.local.` + `my-svc.svc.cluster.local.` + `my-svc.cluster.local.`) and
-   send `name × upstream server` queries **concurrently**. The **first** answer wins (atomic
+3. **Search domain expansion + fan-out**: Short names expand with every configured search suffix and fan out concurrently.
+   A name already ending in a configured suffix (for example,
+   `my-svc.default.svc.cluster.local`) is treated as qualified and queried only once;
+   trailing dots alone do not suppress expansion, so single-label names such as
+   `kubevpn-traffic-manager.` retain their existing search behavior. Names not matching
+   any configured suffix retain the existing fallback expansion. The **first** answer wins (atomic
    `CompareAndSwap`) and the remaining in-flight branches are **cancelled** (ctx cancel) so a slow /
    NXDOMAIN branch never delays the response or lingers to the 5s timeout.
 4. **Cache update**: cache the winning response — positive entries expire at the answer's **minimum
