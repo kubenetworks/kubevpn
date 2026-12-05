@@ -166,8 +166,8 @@ func (u *ut) checkCrossNamespaceSyncStatus(t *testing.T) {
 		}
 	}
 
-	u.kubevpnSyncWithFullProxy(t)
 	unsyncDefault := registerSyncNamespaceCleanup(t, u.namespace)
+	u.kubevpnSyncWithFullProxy(t)
 	cleanupNamespace := prepareAuthorsNamespace(t, u, otherNamespace)
 
 	path := u.writeTempFile(t)
@@ -176,8 +176,8 @@ func (u *ut) checkCrossNamespaceSyncStatus(t *testing.T) {
 		"--sync", fmt.Sprintf("%s:/app/test", filepath.Dir(path)),
 		"-c", "authors", "--target-image", "ghcr.io/kubenetworks/authors:latest",
 	}
-	runSyncCommand(t, context.Background(), u.clientset, args)
 	unsyncOther := registerSyncNamespaceCleanup(t, otherNamespace)
+	runSyncCommand(t, context.Background(), u.clientset, args)
 
 	statusConnectionID, current := readCurrentSyncNamespaceConnection(t)
 	if statusConnectionID != connectionID {
