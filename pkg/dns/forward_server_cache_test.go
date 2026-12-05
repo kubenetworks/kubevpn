@@ -14,14 +14,14 @@ import (
 // memWriter is an in-memory miekgdns.ResponseWriter that captures the written response.
 type memWriter struct{ msg *miekgdns.Msg }
 
-func (m *memWriter) LocalAddr() net.Addr        { return &net.UDPAddr{} }
-func (m *memWriter) RemoteAddr() net.Addr       { return &net.UDPAddr{} }
+func (m *memWriter) LocalAddr() net.Addr            { return &net.UDPAddr{} }
+func (m *memWriter) RemoteAddr() net.Addr           { return &net.UDPAddr{} }
 func (m *memWriter) WriteMsg(r *miekgdns.Msg) error { m.msg = r; return nil }
-func (m *memWriter) Write([]byte) (int, error)  { return 0, nil }
-func (m *memWriter) Close() error               { return nil }
-func (m *memWriter) TsigStatus() error          { return nil }
-func (m *memWriter) TsigTimersOnly(bool)        {}
-func (m *memWriter) Hijack()                    {}
+func (m *memWriter) Write([]byte) (int, error)      { return 0, nil }
+func (m *memWriter) Close() error                   { return nil }
+func (m *memWriter) TsigStatus() error              { return nil }
+func (m *memWriter) TsigTimersOnly(bool)            {}
+func (m *memWriter) Hijack()                        {}
 
 // startMockUpstream starts a UDP DNS server on a random port, wrapping handler with an atomic
 // query counter. Returns the server IP, port, and a pointer to the query count.
@@ -59,6 +59,29 @@ func doQuery(s *server, name string, qtype uint16) *miekgdns.Msg {
 	w := &memWriter{}
 	s.ServeDNS(w, m)
 	return w.msg
+}
+
+func TestServeDNS_QualifiedNameDoesNotRefanout(t *testing.T) {
+	const qualified = "authors.default.svc.cluster.local."
+	host, port, count := startMockUpstream(t, func(w miekgdns.ResponseWriter, r *miekgdns.Msg) {
+		msg := new(miekgdns.Msg)
+		msg.SetReply(r)
+		if r.Question[0].Name == qualified {
+			rr, _ := miekgdns.NewRR(qualified + " 60 IN A 10.96.0.10")
+			msg.Answer = []miekgdns.RR{rr}
+		} else {
+			msg.Rcode = miekgdns.RcodeNameError
+		}
+		_ = w.WriteMsg(msg)
+	})
+	s := newTestServer(host, port, "default.svc.cluster.local", "svc.cluster.local")
+	response := doQuery(s, qualified, miekgdns.TypeA)
+	if response == nil || len(response.Answer) != 1 {
+		t.Fatalf("qualified response = %+v", response)
+	}
+	if got := atomic.LoadInt64(count); got != 1 {
+		t.Fatalf("qualified name produced %d upstream queries, want 1", got)
+	}
 }
 
 // TestServeDNS_AnswerCache: a repeated query is served from cache with zero extra upstream hits,

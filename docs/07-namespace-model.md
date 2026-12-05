@@ -186,6 +186,11 @@ kubeconfig that could select a different manager namespace.
 `ProxyController.CreateRemoteSyncRoutes` dials the same resolved manager as ordinary
 proxying. See [26-sync-mode.md](26-sync-mode.md) §4.3.
 
+Each `SyncSession` also has its own `WorkloadNamespace`. Status rendering must use
+`SyncOptions.WorkloadNamespace` propagated through the read-only `SyncStatus`
+snapshot, not the connection's namespace. The connection namespace is only a
+compatibility fallback for snapshots created before this field existed.
+
 ## Common Pitfalls
 
 1. **Don't use `c.ManagerNamespace` for workload operations.** It's the manager namespace. Use the `namespace` parameter passed to `CreateRemoteInboundPod()` or `c.WorkloadNamespace`.

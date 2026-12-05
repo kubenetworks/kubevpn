@@ -162,15 +162,16 @@ func (s *actionUnsyncServer) Recv() (*rpc.UnsyncRequest, error) {
 }
 
 type actionSyncEnv struct {
-	svr            *Server
-	control        *handler.ConnectOptions
-	manager        *lifecycle.Manager
-	uids           map[string]string
-	failures       map[string]bool
-	routeFailures  map[string]bool
-	deleteFailures map[string]bool
-	cloneStarted   chan struct{}
-	cloneRelease   chan struct{}
+	svr              *Server
+	control          *handler.ConnectOptions
+	manager          *lifecycle.Manager
+	uids             map[string]string
+	failures         map[string]bool
+	routeFailures    map[string]bool
+	deleteFailures   map[string]bool
+	uniqueCloneNames bool
+	cloneStarted     chan struct{}
+	cloneRelease     chan struct{}
 
 	mu     sync.Mutex
 	events []string
@@ -207,6 +208,9 @@ func newActionSyncEnv(t *testing.T) *actionSyncEnv {
 			payload := actionSyncPayload(t, record)
 			sourceName := payload.Source[strings.LastIndex(payload.Source, "/")+1:]
 			target := "deployments/" + sourceName + "-sync-" + sourceName
+			if env.uniqueCloneNames {
+				target += "-" + payload.WorkloadNamespace
+			}
 			env.record("clone:" + payload.Source)
 			env.record("worker:" + payload.Source)
 			observation := lifecycle.Observation{ObjectRef: lifecycle.ObjectRef{Namespace: payload.WorkloadNamespace, Name: strings.TrimPrefix(target, "deployments/"), UID: "clone-" + payload.SourceUID, Path: target}, Health: lifecycle.HealthHealthy}
@@ -394,7 +398,7 @@ func TestSyncRPCStatusPreservesRequestedWorkload(t *testing.T) {
 			if err := env.sync(requested); err != nil {
 				t.Fatal(err)
 			}
-			sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+			sessionID := lifecycle.StableID(actionSyncConnectionID, "work", canonical)
 			options := env.control.GetSyncSessions()[sessionID]
 			if options == nil || !slices.Equal(options.Workloads, []string{canonical}) {
 				t.Fatalf("runtime source is not canonical: %+v", options)
@@ -447,7 +451,7 @@ func TestSyncRetryKeepsPublishedAliasAfterStoreFailure(t *testing.T) {
 	if err := env.sync(original); err != nil {
 		t.Fatal(err)
 	}
-	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", canonical)
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 	options := env.control.GetSyncSessions()[sessionID]
 	if options == nil || options.TargetWorkloadNames[canonical] != clonePath {
@@ -537,7 +541,7 @@ func TestSyncRetryWithoutRuntimePublishesPreviousIdentityAtomically(t *testing.T
 	if err := env.sync(original); err != nil {
 		t.Fatal(err)
 	}
-	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", canonical)
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 	store := env.svr.resourceStore.(*actionSyncStore)
 	if err := store.Update(func(state *lifecycle.State) error {
@@ -607,7 +611,7 @@ func TestSyncAcceptedAliasesCanUnsync(t *testing.T) {
 			if err := env.sync(original); err != nil {
 				t.Fatal(err)
 			}
-			sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+			sessionID := lifecycle.StableID(actionSyncConnectionID, "work", canonical)
 			sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 			store := env.svr.resourceStore.(*actionSyncStore)
 			if err := store.Update(func(state *lifecycle.State) error {
@@ -660,7 +664,7 @@ func TestSyncRecoveryReusedMetadataPreservesRequestedAlias(t *testing.T) {
 	if err := control.InitClient(util.InitFactoryByBytes(env.kubeconfig, "work")); err != nil {
 		t.Fatal(err)
 	}
-	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", canonical)
 	// Model metadata restored before runtime reconstruction: Workloads exists,
 	// but no request-display field has been initialized yet.
 	reused := syncOptionsFromRecord(&syncRecord{WorkloadNamespace: "work", Workloads: []string{requested}})
@@ -717,7 +721,7 @@ func TestSyncRecoverySkipsSessionDeletedAfterStaleSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := env.newServer(control)
-	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", canonical)
 	recoveryRead := make(chan struct{})
 	allowRecovery := make(chan struct{})
 	var blockFirstRead atomic.Bool
@@ -769,7 +773,7 @@ func TestSyncUnsyncSerializesPublicationAndDeletion(t *testing.T) {
 	if err := env.sync(requested); err != nil {
 		t.Fatal(err)
 	}
-	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", canonical)
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 	store := env.svr.resourceStore.(*actionSyncStore)
 	if err := store.Update(func(state *lifecycle.State) error {
@@ -852,7 +856,7 @@ func TestUnsyncCanonicalizesWithinCandidateNamespace(t *testing.T) {
 	if err := env.syncInNamespace("session-ns", original); err != nil {
 		t.Fatal(err)
 	}
-	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "session-ns", canonical)
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 	store := env.svr.resourceStore.(*actionSyncStore)
 	if err := store.Update(func(state *lifecycle.State) error {
@@ -870,7 +874,7 @@ func TestUnsyncCanonicalizesWithinCandidateNamespace(t *testing.T) {
 	if env.control.GetSyncSessions()[sessionID] != nil {
 		t.Error("retry alias did not clean the session in its own namespace")
 	}
-	otherID := lifecycle.StableID(actionSyncConnectionID, "deployments.apps/other")
+	otherID := lifecycle.StableID(actionSyncConnectionID, "work", "deployments.apps/other")
 	if env.control.GetSyncSessions()[otherID] == nil {
 		t.Error("canonical unsync deleted a session from the connection namespace")
 	}
@@ -899,7 +903,7 @@ func TestSyncRecoveryWaitsForSyncAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := env.newServer(control)
-	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", canonical)
 	unlock := next.lockSyncAdmission(sessionID)
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(unlock) }
@@ -939,7 +943,7 @@ func TestSyncRecoveryStatusPreservesRequestedAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.restartWithoutSyncthing()
-	sessionID := lifecycle.StableID(actionSyncConnectionID, canonical)
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", canonical)
 	options := env.control.GetSyncSessions()[sessionID]
 	if options == nil || !slices.Equal(options.Workloads, []string{canonical}) {
 		t.Fatalf("recovered runtime source is not canonical: %+v", options)
@@ -965,7 +969,7 @@ func TestSyncRPCMultipleSourcesDuplicateAndSelectiveUnsync(t *testing.T) {
 	if got := len(env.control.GetSyncSessions()); got != 2 {
 		t.Fatalf("sessions=%d", got)
 	}
-	sessionAID := lifecycle.StableID(actionSyncConnectionID, "deployments/a")
+	sessionAID := lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")
 	optionsA := env.control.GetSyncSessions()[sessionAID]
 	if optionsA == nil || optionsA.TargetWorkloadNames["deployments/a"] != "deployments/a-sync-a" {
 		t.Fatalf("session A metadata=%+v", optionsA)
@@ -992,7 +996,7 @@ func TestSyncRPCMultipleSourcesDuplicateAndSelectiveUnsync(t *testing.T) {
 	if got := len(env.control.GetSyncSessions()); got != 1 {
 		t.Fatalf("remaining sessions=%d", got)
 	}
-	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/b")] == nil {
+	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "work", "deployments/b")] == nil {
 		t.Fatal("selective unsync removed the unselected session")
 	}
 	if sharedParent.Ctx.Err() != nil {
@@ -1034,16 +1038,16 @@ func TestSyncRPCPartialFailureKeepsEarlierSession(t *testing.T) {
 	}
 	snapshot := env.manager.Snapshot()
 	for source, want := range map[string]lifecycle.Phase{"deployments/a": lifecycle.PhaseActive, "deployments/b": lifecycle.PhaseCleanupPending} {
-		record := snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: lifecycle.StableID(actionSyncConnectionID, source)}]
+		record := snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: lifecycle.StableID(actionSyncConnectionID, "work", source)}]
 		if record == nil || record.Phase != want {
 			t.Fatalf("%s record=%+v, want %s", source, record, want)
 		}
 	}
-	cloneB := snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: lifecycle.StableID(actionSyncConnectionID, "deployments/b")}]
+	cloneB := snapshot.Resources[lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: lifecycle.StableID(actionSyncConnectionID, "work", "deployments/b")}]
 	if cloneB == nil || cloneB.ObjectRef.IsZero() || cloneB.Phase != lifecycle.PhaseCleanupPending {
 		t.Fatalf("B clone cleanup state=%+v", cloneB)
 	}
-	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] == nil {
+	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")] == nil {
 		t.Fatal("B failure removed A runtime metadata")
 	}
 }
@@ -1054,7 +1058,7 @@ func TestSyncRPCRouteFailureRetryReusesCloneAndRuntime(t *testing.T) {
 	if err := env.sync("deployments/a"); err == nil || !strings.Contains(err.Error(), "injected route publication failure") {
 		t.Fatalf("route publication failure=%v", err)
 	}
-	sessionID := lifecycle.StableID(actionSyncConnectionID, "deployments/a")
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")
 	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
 	before := env.manager.Snapshot().Resources[cloneKey].ObjectRef
 	runtime := env.svr.getSyncRuntime(sessionID)
@@ -1085,7 +1089,7 @@ func TestSyncRPCPartialCloneRetryAdoptsExistingReference(t *testing.T) {
 	if err := env.sync("deployments/a"); err == nil || !strings.Contains(err.Error(), "injected clone failure") {
 		t.Fatalf("clone readiness failure=%v", err)
 	}
-	sessionID := lifecycle.StableID(actionSyncConnectionID, "deployments/a")
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")
 	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
 	before := env.manager.Snapshot().Resources[cloneKey].ObjectRef
 	runtime := env.svr.getSyncRuntime(sessionID)
@@ -1239,7 +1243,7 @@ func TestSyncRPCResolvesSourceInRequestNamespace(t *testing.T) {
 	if resolvedNamespace != "request-namespace" {
 		t.Fatalf("resolved namespace=%q, want request namespace", resolvedNamespace)
 	}
-	options := env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")]
+	options := env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "request-namespace", "deployments/a")]
 	if options == nil || options.WorkloadNamespace != "request-namespace" {
 		t.Fatalf("sync options retained the wrong namespace: %+v", options)
 	}
@@ -1300,7 +1304,7 @@ func TestUnsyncRPCAcceptsOriginalSourceAlias(t *testing.T) {
 	if err := env.sync("deployment/a"); err != nil {
 		t.Fatal(err)
 	}
-	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] == nil {
+	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")] == nil {
 		t.Fatal("canonical source session was not registered")
 	}
 	if err := env.unsync("deployment/a"); err != nil {
@@ -1321,8 +1325,8 @@ func TestUnsyncRPCFailureRetainsOnlyFailedSession(t *testing.T) {
 		t.Fatalf("route deletion failure was not returned: %v", err)
 	}
 	sessions := env.control.GetSyncSessions()
-	sessionAID := lifecycle.StableID(actionSyncConnectionID, "deployments/a")
-	sessionBID := lifecycle.StableID(actionSyncConnectionID, "deployments/b")
+	sessionAID := lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")
+	sessionBID := lifecycle.StableID(actionSyncConnectionID, "work", "deployments/b")
 	if sessions[sessionAID] == nil || sessions[sessionBID] != nil {
 		t.Fatalf("failed A must remain and successful B must be removed: %v", sessions)
 	}

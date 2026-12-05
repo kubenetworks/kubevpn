@@ -384,12 +384,15 @@ func buildProxyAndSyncStatus(ctx context.Context, connect handler.Connection) ([
 	}
 	var syncList []*rpc.Sync
 	for _, sync := range snapshot.Syncs {
-		var connectionID, cluster, kubeconfig, namespace string
+		var connectionID, cluster, kubeconfig string
+		namespace := sync.WorkloadNamespace
 		if connect != nil {
 			connectionID = connect.GetConnectionID()
 			cluster = connect.GetClusterName()
 			kubeconfig = connect.GetOriginKubeconfigPath()
-			namespace = connect.GetWorkloadNamespace()
+			if namespace == "" {
+				namespace = connect.GetWorkloadNamespace()
+			}
 		}
 		rules := make([]*rpc.SyncRule, 0, len(sync.Workloads))
 		for _, workload := range sync.Workloads {

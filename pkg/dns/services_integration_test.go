@@ -11,6 +11,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
@@ -95,6 +96,31 @@ func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 	assertServiceHosts(t, path, "web", "later", "extra")
 	if strings.Contains(logs.String(), "info:") {
 		t.Errorf("empty update reported new entries: %s", logs.String())
+	}
+}
+
+func TestIntegrationHostsPreferWorkloadNamespaceForDuplicateServiceNames(t *testing.T) {
+	c, path, ctx, _ := serviceHostsEnv(t)
+	c.Ns = []string{"kubevpn", "default"}
+	c.ResolverServices = []corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "kubevpn"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.50"}},
+	}
+
+	n, err := c.AddServiceNameToHosts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("duplicate short names must produce one hosts entry, got %d", n)
+	}
+	assertServiceHosts(t, path, "details")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "10.96.0.50") || strings.Contains(string(content), "10.96.0.100") {
+		t.Fatalf("workload namespace must own the short-name hosts entry: %s", content)
 	}
 }
 

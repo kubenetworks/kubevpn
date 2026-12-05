@@ -383,7 +383,7 @@ func TestFinalReviewUnsyncClassifiesPartialCleanup(t *testing.T) {
 	if got := exitcode.FromError(err); got != exitcode.CleanupFailed {
 		t.Fatalf("Unsync exit code = %d, want %d", got, exitcode.CleanupFailed)
 	}
-	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] == nil {
+	if env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")] == nil {
 		t.Fatal("failed Unsync discarded retry ownership")
 	}
 }
@@ -812,7 +812,7 @@ func TestFinalReviewProductionProxyFailureUsesCompleteGraphCleanup(t *testing.T)
 	connectionID := env.connect(ctx, "work-a", "manager-a")
 	connection, _ := env.svr.registry.find(connectionID)
 	control := connection.(*handler.ConnectOptions)
-	sessionID := lifecycle.StableID(connectionID, "deployments.apps/web")
+	sessionID := lifecycle.StableID(connectionID, "work-a", "deployments.apps/web")
 	sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 	cloneKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncClone, ID: sessionID}
 	routeKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncRoute, ID: sessionID}

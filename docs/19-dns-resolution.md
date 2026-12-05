@@ -43,9 +43,13 @@ For each query (e.g., `my-svc`):
    upstream queries**.
 2. **Single-flight**: concurrent identical misses are collapsed (`golang.org/x/sync/singleflight`)
    into a single upstream resolution shared by all waiters, avoiding a thundering herd.
-3. **Search domain expansion + fan-out**: expand the name with all search domains (bare +
-   `my-svc.default.svc.cluster.local.` + `my-svc.svc.cluster.local.` + `my-svc.cluster.local.`) and
-   send `name × upstream server` queries **concurrently**. The **first** answer wins (atomic
+3. **Search domain expansion + fan-out**: Short names expand with every configured search suffix and fan out concurrently.
+   A name already ending in a configured suffix (for example,
+   `my-svc.default.svc.cluster.local`) is treated as qualified and produces only one candidate name.
+   That candidate is still fanned out concurrently to every configured upstream server;
+   trailing dots alone do not suppress expansion, so single-label names such as
+   `kubevpn-traffic-manager.` retain their existing search behavior. Names not matching
+   any configured suffix retain the existing fallback expansion. The **first** answer wins (atomic
    `CompareAndSwap`) and the remaining in-flight branches are **cancelled** (ctx cancel) so a slow /
    NXDOMAIN branch never delays the response or lingers to the 5s timeout.
 4. **Cache update**: cache the winning response — positive entries expire at the answer's **minimum
@@ -162,7 +166,7 @@ When connecting to a Kubernetes cluster in one namespace (e.g., `kubevpn`) but p
 
 ### Hosts file fallback:
 
-In addition to search domain expansion, KubeVPN also receives service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream. These records are added to `/etc/hosts`, providing an additional layer of name resolution.
+In addition to search domain expansion, KubeVPN receives service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream and adds them to `/etc/hosts`. macOS also seeds initial records through client-side per-namespace Service Lists. If multiple namespaces contain the same Service name, hosts generation writes only the highest-priority namespace in `Ns`; the workload namespace is first, matching search-domain precedence.
 
 ## 7. Related Files
 

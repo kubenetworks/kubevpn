@@ -67,6 +67,7 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 	// This fixes the case where user connects to "kubevpn" namespace but proxies workloads
 	// in "default" namespace: short name "reviews" resolves as "reviews.default.svc.cluster.local"
 	relovConf.Search = ExtendSearchDomains(relovConf.Search, ns)
+	plog.G(ctx).Debugf("Using DNS search domains: %v", relovConf.Search)
 
 	plog.G(ctx).Debugf("Listing namespace %s services...", nm.cfg.WorkloadNamespace)
 	nm.dns.dnsConfig = &dns.Config{
@@ -111,11 +112,13 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 func (nm *Runtime) listResolvableNamespaces(ctx context.Context) []string {
 	ns := []string{nm.cfg.WorkloadNamespace}
 	list, err := nm.cfg.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{Limit: 500})
-	if err == nil {
-		for _, item := range list.Items {
-			if !sets.New[string](ns...).Has(item.Name) {
-				ns = append(ns, item.Name)
-			}
+	if err != nil {
+		plog.G(ctx).Debugf("Failed to list resolvable namespaces; using only %q: %v", nm.cfg.WorkloadNamespace, err)
+		return ns
+	}
+	for _, item := range list.Items {
+		if !sets.New[string](ns...).Has(item.Name) {
+			ns = append(ns, item.Name)
 		}
 	}
 	return ns

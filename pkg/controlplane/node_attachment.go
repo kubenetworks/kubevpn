@@ -28,8 +28,10 @@ type NodeAttachment struct {
 	Ports             []AgentOriginPort `json:"ports" yaml:"ports"`
 }
 
-// NodeBoundaryNodeID returns the derived xDS identity shared by all pods of a
-// workload on one node. It is not a per-pod lease or process identity.
+// NodeBoundaryNodeID returns the derived Virtual UID shared by all pods of a
+// workload on one node. Virtual.Namespace scopes this UID; the full xDS node ID
+// is GenEnvoyUID(namespace, nodeID). Do not use the UID alone as a process or
+// cross-namespace map identity.
 func NodeBoundaryNodeID(workloadUID, nodeName string) string {
 	return fmt.Sprintf("%s.nodes.%s", workloadUID, nodeName)
 }

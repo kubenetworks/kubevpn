@@ -294,13 +294,21 @@ func cacheKey(q miekgdns.Question) string {
 // productpage.default.svc.cluster.local.
 // mongo-headless.mongodb.default.svc.cluster.local.
 func fix(name string, suffix []string) []string {
-	var dot = "."
-	for strings.HasSuffix(name, dot) {
-		name = strings.TrimSuffix(name, dot)
+	for strings.HasSuffix(name, ".") {
+		name = strings.TrimSuffix(name, ".")
 	}
-	var result = []string{fmt.Sprintf("%s.", name)}
-	for _, s := range suffix {
-		result = append(result, fmt.Sprintf("%s.%s.", name, s))
+	bare := name + "."
+	lowerName := strings.ToLower(name)
+	for _, search := range suffix {
+		normalized := strings.Trim(strings.ToLower(search), ".")
+		if normalized != "" && name != search && strings.HasSuffix(lowerName, "."+normalized) {
+			return []string{bare}
+		}
+	}
+
+	result := []string{bare}
+	for _, search := range suffix {
+		result = append(result, fmt.Sprintf("%s.%s.", name, search))
 	}
 	return result
 }

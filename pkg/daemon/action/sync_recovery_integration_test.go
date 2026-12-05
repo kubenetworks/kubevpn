@@ -392,7 +392,7 @@ func TestSyncRecoveryRetainsCloneDeletionOwnership(t *testing.T) {
 	if err := env.unsync("deployments/a"); err != nil {
 		t.Fatal(err)
 	}
-	if env.sessionCount() != 1 || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/b")] == nil {
+	if env.sessionCount() != 1 || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "work", "deployments/b")] == nil {
 		t.Fatal("partial recovery cleanup removed the wrong session")
 	}
 	if env.cloneExists("deployments/a") || env.routeExists("deployments/a") {
@@ -432,7 +432,7 @@ func TestFinalReviewRecoveredSyncUsesRetainedSSHResolvedFactory(t *testing.T) {
 	}
 	env.svr = next
 	env.control = control
-	options := control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")]
+	options := control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")]
 	if options == nil {
 		t.Fatal("recovered sync session is missing")
 	}
@@ -497,7 +497,7 @@ func TestSyncRecoveryCanonicalLegacyCloneRefWithoutCloneChild(t *testing.T) {
 	if err := env.sync("deployments/a"); err != nil {
 		t.Fatal(err)
 	}
-	sessionID := lifecycle.StableID(actionSyncConnectionID, "deployments/a")
+	sessionID := lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")
 	if err := env.store.Update(func(state *lifecycle.State) error {
 		sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
 		payload := actionSyncPayload(t, state.Resources[sessionKey])
@@ -544,7 +544,7 @@ func TestSyncRecoveryCrashMatrix(t *testing.T) {
 		if got := env.ensureCloneCalls["deployments/a"]; got != 1 {
 			t.Fatalf("recovery created duplicate clones: %d", got)
 		}
-		if env.cloneExists("deployments/a") || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] != nil {
+		if env.cloneExists("deployments/a") || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")] != nil {
 			t.Fatal("partial clone was not cleaned after restart")
 		}
 		if env.sessionCount() != 1 || !env.cloneExists("deployments/b") || !env.routeExists("deployments/b") {
@@ -594,7 +594,7 @@ func TestSyncRecoveryCrashMatrix(t *testing.T) {
 			t.Fatalf("route delete calls=%d, want crash plus retry", got)
 		}
 		assertActionEventOrder(t, env.eventsSnapshot()[before:], "delete-route:deployments/a", "delete-clone:deployments/a", "stop:deployments/a")
-		if env.cloneExists("deployments/a") || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] != nil {
+		if env.cloneExists("deployments/a") || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")] != nil {
 			t.Fatal("route crash retry did not converge")
 		}
 		if !env.cloneExists("deployments/b") || !env.routeExists("deployments/b") {
@@ -612,7 +612,7 @@ func TestSyncRecoveryCrashMatrix(t *testing.T) {
 			t.Fatal("expected clone deletion crash")
 		}
 		env.restartWithoutSyncthing()
-		if env.cloneExists("deployments/a") || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "deployments/a")] != nil {
+		if env.cloneExists("deployments/a") || env.control.GetSyncSessions()[lifecycle.StableID(actionSyncConnectionID, "work", "deployments/a")] != nil {
 			t.Fatal("deleted clone did not converge through NotFound")
 		}
 		if env.sessionCount() != 1 || !env.cloneExists("deployments/b") || !env.routeExists("deployments/b") {
@@ -676,7 +676,7 @@ contexts:
 current-context: context
 `
 	connectionID := actionSyncConnectionID
-	sessionID := lifecycle.StableID(connectionID, "deployments/a")
+	sessionID := lifecycle.StableID(connectionID, "work", "deployments/a")
 	payload, err := json.Marshal(lifecyclestore.SyncPayload{
 		WorkloadNamespace: "work", Workloads: []string{"deployments/a"}, Source: "deployments/a", SourceUID: "source-uid", SessionID: sessionID,
 		TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"},

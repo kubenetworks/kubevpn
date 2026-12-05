@@ -152,7 +152,39 @@ func (c *Config) entryList2String(entryList []Entry) string {
 	return sb.String()
 }
 
+// preferServiceNamespaces selects one short-name owner per Service name. Ns is
+// ordered with the workload namespace first, matching DNS search precedence.
+func preferServiceNamespaces(serviceList []corev1.Service, namespacePriority []string) []corev1.Service {
+	if len(namespacePriority) == 0 || len(serviceList) < 2 {
+		return serviceList
+	}
+	rank := make(map[string]int, len(namespacePriority))
+	for i, namespace := range namespacePriority {
+		if _, ok := rank[namespace]; !ok {
+			rank[namespace] = i
+		}
+	}
+	selected := make(map[string]int, len(serviceList))
+	for i, service := range serviceList {
+		previous, ok := selected[service.Name]
+		if !ok || rank[service.Namespace] < rank[serviceList[previous].Namespace] {
+			selected[service.Name] = i
+		}
+	}
+	if len(selected) == len(serviceList) {
+		return serviceList
+	}
+	result := make([]corev1.Service, 0, len(selected))
+	for i, service := range serviceList {
+		if selected[service.Name] == i {
+			result = append(result, service)
+		}
+	}
+	return result
+}
+
 func (c *Config) generateAppendHosts(serviceList []corev1.Service, hosts []Entry) []Entry {
+	serviceList = preferServiceNamespaces(serviceList, c.Ns)
 	const ServiceKubernetes = "kubernetes"
 	// seen tracks membership in O(1); reused across the loop instead of rebuilding a set from the
 	// whole entryList per service (which was O(n^2) on large clusters).

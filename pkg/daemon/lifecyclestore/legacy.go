@@ -226,7 +226,11 @@ func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.
 		}
 	}
 
-	sourceOwners := make(map[string]string)
+	type sourceIdentity struct {
+		namespace string
+		source    string
+	}
+	sourceOwners := make(map[sourceIdentity]string)
 	addSync := func(sync *legacySync, explicitSessionID string) error {
 		syncNamespace := sync.WorkloadNamespace
 		if syncNamespace == "" {
@@ -248,7 +252,8 @@ func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.
 			} else if len(sync.Workloads) > 1 {
 				sessionID = lifecycle.StableID(explicitSessionID, source)
 			}
-			if previousOwner, exists := sourceOwners[source]; exists {
+			identity := sourceIdentity{namespace: syncNamespace, source: source}
+			if previousOwner, exists := sourceOwners[identity]; exists {
 				return fmt.Errorf("legacy sync source %s is owned by both %s and %s", source, previousOwner, sessionID)
 			}
 			sessionKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
@@ -296,7 +301,7 @@ func addLegacyRecord(state *lifecycle.State, record *legacyRecord, request *rpc.
 				Requires: []lifecycle.ResourceKey{dataPlaneKey, managerKey, cloneKey},
 				Phase:    lifecycle.PhaseActive, Health: lifecycle.HealthUnknown, RecoveryPolicy: lifecycle.ObserveOnly, DomainRef: cloneDomainRef(syncDomain),
 			}
-			sourceOwners[source] = sessionID
+			sourceOwners[identity] = sessionID
 			cloneOwners[cloneIdentity] = record.ConnectionID + "/" + source
 		}
 		return nil

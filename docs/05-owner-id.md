@@ -176,6 +176,14 @@ output and will fail if any tag is accidentally changed.
 
 ## 5. Related Files
 
+`TestFunctions/01-connect/multiUserProxyRoutes` launches two real `kubevpn`
+processes with independent HOME directories and OwnerIDs. Both proxy the same
+workload with different headers and port maps. The test asserts header A/B routing,
+unmatched origin return, and Bob remaining unaffected after Alice leaves. Each HOME
+owns a separate user/root daemon pair; cleanup uses `disconnect --all` for each pair.
+The scenario is registered in the normal Linux/macOS E2E suites and complements the
+fake-ConfigMap multi-user tests.
+
 | File | Purpose |
 |------|---------|
 | `pkg/controlplane/virtual.go` | `Virtual`, `Rule`, `ContainerPort` struct definitions and serialization tags |

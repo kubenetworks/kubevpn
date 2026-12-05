@@ -71,15 +71,23 @@ func syncOptionsFromRecord(record *syncRecord) *handler.SyncOptions {
 
 func syncMetadataFromRecord(record *connectionRecord) (map[string]*handler.SyncOptions, error) {
 	result := make(map[string]*handler.SyncOptions)
-	sourceOwners := make(map[string]string)
-	claimSource := func(source, sessionID string) error {
+	type sourceIdentity struct {
+		namespace string
+		source    string
+	}
+	sourceOwners := make(map[sourceIdentity]string)
+	claimSource := func(namespace, source, sessionID string) error {
 		if source == "" {
 			return fmt.Errorf("connection %s contains an empty sync source", record.ConnectionID)
 		}
-		if previous, exists := sourceOwners[source]; exists {
+		if namespace == "" {
+			namespace = record.WorkloadNamespace
+		}
+		identity := sourceIdentity{namespace: namespace, source: source}
+		if previous, exists := sourceOwners[identity]; exists {
 			return fmt.Errorf("sync source %s is owned by both %s and %s", source, previous, sessionID)
 		}
-		sourceOwners[source] = sessionID
+		sourceOwners[identity] = sessionID
 		return nil
 	}
 
@@ -92,7 +100,7 @@ func syncMetadataFromRecord(record *connectionRecord) (map[string]*handler.SyncO
 			if _, exists := result[sessionID]; exists {
 				return nil, fmt.Errorf("duplicate sync session %s", sessionID)
 			}
-			if err := claimSource(source, sessionID); err != nil {
+			if err := claimSource(historical.WorkloadNamespace, source, sessionID); err != nil {
 				return nil, err
 			}
 			options := syncOptionsFromRecord(historical)
@@ -117,7 +125,7 @@ func syncMetadataFromRecord(record *connectionRecord) (map[string]*handler.SyncO
 			return nil, fmt.Errorf("duplicate sync session %s", sync.SessionID)
 		}
 		for _, source := range sync.Workloads {
-			if err := claimSource(source, sync.SessionID); err != nil {
+			if err := claimSource(sync.WorkloadNamespace, source, sync.SessionID); err != nil {
 				return nil, err
 			}
 		}
