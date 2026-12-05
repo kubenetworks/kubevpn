@@ -83,10 +83,11 @@ exit 0
 	t.Run("marker creation failure is explicit", func(t *testing.T) {
 		dir := t.TempDir()
 		writeFakeKubectl(t, dir, hungWaitFake("0"))
+		// Returning a regular file makes <timeout_dir>/timed-out unwritable for
+		// unprivileged users and root (the ut-tun suite runs under sudo).
 		fakeMktemp := `#!/bin/sh
-dir=$(/usr/bin/mktemp "$@") || exit 1
-/bin/chmod 500 "$dir" || exit 1
-printf '%s\n' "$dir"
+file=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/kubevpn-wait.XXXXXXXXXX") || exit 1
+printf '%s\n' "$file"
 `
 		if err := os.WriteFile(filepath.Join(dir, "mktemp"), []byte(fakeMktemp), 0o755); err != nil {
 			t.Fatal(err)
