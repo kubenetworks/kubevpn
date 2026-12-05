@@ -45,7 +45,8 @@ For each query (e.g., `my-svc`):
    into a single upstream resolution shared by all waiters, avoiding a thundering herd.
 3. **Search domain expansion + fan-out**: Short names expand with every configured search suffix and fan out concurrently.
    A name already ending in a configured suffix (for example,
-   `my-svc.default.svc.cluster.local`) is treated as qualified and queried only once;
+   `my-svc.default.svc.cluster.local`) is treated as qualified and produces only one candidate name.
+   That candidate is still fanned out concurrently to every configured upstream server;
    trailing dots alone do not suppress expansion, so single-label names such as
    `kubevpn-traffic-manager.` retain their existing search behavior. Names not matching
    any configured suffix retain the existing fallback expansion. The **first** answer wins (atomic
