@@ -4,7 +4,9 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,8 +22,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/controlplane"
 )
 
-func runKubevpnAs(t *testing.T, home string, args ...string) {
-	t.Helper()
+func execKubevpnAs(home string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "kubevpn", args...)
@@ -32,24 +33,42 @@ func runKubevpnAs(t *testing.T, home string, args ...string) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("kubevpn %v with HOME=%s: %v", args, home, err)
+		return fmt.Errorf("kubevpn %v with HOME=%s: %w", args, home, err)
+	}
+	return nil
+}
+
+func runKubevpnAs(t *testing.T, home string, args ...string) {
+	t.Helper()
+	if err := execKubevpnAs(home, args...); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func startUserHTTPServer(t *testing.T, address, body string) {
 	t.Helper()
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatalf("listen on %s: %v", address, err)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(body))
 	})
+	server := &http.Server{Handler: mux}
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("close HTTP server %s: %v", address, err)
+		}
+	})
 	go func() {
-		if err := http.ListenAndServe(address, mux); err != nil {
-			panic(err)
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("serve HTTP on %s: %v", address, err)
 		}
 	}()
 }
 
-func proxyOwnerIDs(t *testing.T, u *ut) []string {
+func proxyRules(t *testing.T, u *ut) []*controlplane.Rule {
 	t.Helper()
 	cm, err := u.clientset.CoreV1().ConfigMaps(u.namespace).Get(
 		context.Background(), config.ConfigMapPodTrafficManager, metav1.GetOptions{})
@@ -60,17 +79,44 @@ func proxyOwnerIDs(t *testing.T, u *ut) []string {
 	if err = yaml.Unmarshal([]byte(cm.Data[config.KeyEnvoy]), &virtuals); err != nil {
 		t.Fatal(err)
 	}
-	var owners []string
+	var rules []*controlplane.Rule
 	for _, virtual := range virtuals {
-		if virtual.UID != "deployments.apps.reviews" {
-			continue
+		if virtual.UID == "deployments.apps.reviews" {
+			rules = append(rules, virtual.Rules...)
 		}
-		for _, rule := range virtual.Rules {
-			owners = append(owners, rule.OwnerID)
-		}
+	}
+	return rules
+}
+
+func proxyOwnerIDs(t *testing.T, u *ut) []string {
+	t.Helper()
+	rules := proxyRules(t, u)
+	owners := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		owners = append(owners, rule.OwnerID)
 	}
 	sort.Strings(owners)
 	return owners
+}
+
+func proxyOwnerIDForHeader(t *testing.T, u *ut, key, value string) string {
+	t.Helper()
+	var ownerID string
+	var found bool
+	for _, rule := range proxyRules(t, u) {
+		if rule.Headers[key] != value {
+			continue
+		}
+		if found {
+			t.Fatalf("multiple rules match header %s=%s", key, value)
+		}
+		found = true
+		ownerID = rule.OwnerID
+	}
+	if !found || ownerID == "" {
+		t.Fatalf("rule matching header %s=%s has no OwnerID", key, value)
+	}
+	return ownerID
 }
 
 func (u *ut) multiUserProxyRoutes(t *testing.T) {
@@ -80,12 +126,15 @@ func (u *ut) multiUserProxyRoutes(t *testing.T) {
 	}
 
 	homeA, homeB := t.TempDir(), t.TempDir()
+	t.Cleanup(func() {
+		for _, home := range []string{homeA, homeB} {
+			if err := execKubevpnAs(home, "disconnect", "--all"); err != nil {
+				t.Errorf("cleanup HOME=%s: %v", home, err)
+			}
+		}
+	})
 	runKubevpnAs(t, homeA, "connect", "--debug")
 	runKubevpnAs(t, homeB, "connect", "--debug")
-	t.Cleanup(func() {
-		runKubevpnAs(t, homeA, "disconnect")
-		runKubevpnAs(t, homeB, "disconnect")
-	})
 
 	const aliceLocal = `{"status":"alice local"}`
 	const bobLocal = `{"status":"bob local"}`
@@ -95,9 +144,10 @@ func (u *ut) multiUserProxyRoutes(t *testing.T) {
 	runKubevpnAs(t, homeB, "proxy", "deployments/reviews", "--headers", "env=bob", "--portmap", "9080:29080")
 
 	owners := proxyOwnerIDs(t, u)
-	if len(owners) != 2 || owners[0] == owners[1] {
-		t.Fatalf("OwnerIDs = %v, want two distinct users", owners)
+	if len(owners) != 2 || owners[0] == "" || owners[1] == "" || owners[0] == owners[1] {
+		t.Fatalf("OwnerIDs = %v, want two non-empty distinct users", owners)
 	}
+	bobOwnerID := proxyOwnerIDForHeader(t, u, "env", "bob")
 
 	endpoint := fmt.Sprintf("http://reviews.%s.svc.cluster.local:9080/health", u.namespace)
 	u.meshHealthChecker(t, endpoint, map[string]string{"env": "alice"}, aliceLocal)
@@ -109,7 +159,7 @@ func (u *ut) multiUserProxyRoutes(t *testing.T) {
 	u.meshHealthChecker(t, endpoint, nil, remote)
 
 	owners = proxyOwnerIDs(t, u)
-	if len(owners) != 1 {
-		t.Fatalf("OwnerIDs after Alice leaves = %v, want only Bob", owners)
+	if len(owners) != 1 || owners[0] != bobOwnerID {
+		t.Fatalf("OwnerIDs after Alice leaves = %v, want only Bob OwnerID %q", owners, bobOwnerID)
 	}
 }
