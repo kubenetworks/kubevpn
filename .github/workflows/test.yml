@@ -291,12 +291,15 @@ jobs:
         timeout-minutes: 20
         run: |
           bash build/ci/wait_for_pods.sh
-          kubectl get svc -A -o wide || true
-          kubectl get pod -A -o wide || true
-          kubectl get all -o wide || true
-          kubectl get nodes -o yaml || true
+          bash build/ci/wait_for_pods.sh --with-timeout 30 kubectl get svc -A -o wide || true
+          bash build/ci/wait_for_pods.sh --with-timeout 30 kubectl get pod -A -o wide || true
+          bash build/ci/wait_for_pods.sh --with-timeout 30 kubectl get all -o wide || true
+          bash build/ci/wait_for_pods.sh --with-timeout 30 kubectl get nodes -o yaml || true
           ifconfig
           netstat -anr
+
+      - name: Start SSH container
+        run: |
           docker run -d \
             --name=ssh \
             -e PUID=1000 \
@@ -331,6 +334,7 @@ jobs:
         # environment, so the run-mode docker client and the cluster client resolve.
         run: |
           mkdir -p "$TMPDIR" && chmod 777 "$TMPDIR"
+          go test ./pkg -run '^TestWaitForPodsScript$' -count=1
           make ut
 
   windows:

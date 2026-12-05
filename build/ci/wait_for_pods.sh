@@ -24,12 +24,22 @@ run_with_timeout() {
   local timeout_seconds="$1"
   shift
 
+  local timeout_dir
+  if ! timeout_dir=$(mktemp -d "${TMPDIR:-/tmp}/kubevpn-wait.XXXXXXXXXX"); then
+    echo "::error::mktemp -d failed while creating a watchdog directory" >&2
+    return 125
+  fi
+  local marker="${timeout_dir}/timed-out"
+
   "$@" &
   local command_pid=$!
   (
     local timer_pid=""
     local grace_pid=""
-    trap '
+    local cancel_requested=false
+    local timed_out=false
+
+    cleanup_sleeps() {
       if [[ -n "$timer_pid" ]]; then
         kill -TERM "$timer_pid" 2>/dev/null || true
         wait "$timer_pid" 2>/dev/null || true
@@ -38,20 +48,49 @@ run_with_timeout() {
         kill -TERM "$grace_pid" 2>/dev/null || true
         wait "$grace_pid" 2>/dev/null || true
       fi
+    }
+    finish_cancellation() {
+      cleanup_sleeps
+      if [[ "$timed_out" == true && ! -e "$marker" ]]; then
+        exit 125
+      fi
       exit 0
-    ' TERM INT
+    }
 
+    # Defer cancellation until the sleep PID is registered. Otherwise main's
+    # cleanup TERM can win the race and leave an unreaped sleep behind.
+    trap 'cancel_requested=true' TERM INT
     sleep "$timeout_seconds" &
     timer_pid=$!
+    trap 'finish_cancellation' TERM INT
+    if [[ "$cancel_requested" == true ]]; then
+      finish_cancellation
+    fi
+
     if wait "$timer_pid" 2>/dev/null; then
+      timed_out=true
+      # noclobber creates the marker atomically in this invocation's private
+      # directory. The parent trusts this marker, not the command's exit status.
+      if ! (set -o noclobber; printf 'timeout\n' > "$marker") 2>/dev/null; then
+        echo "::error::failed to create watchdog timeout marker" >&2
+      fi
       kill -TERM "$command_pid" 2>/dev/null || true
-      # TERM lets well-behaved commands clean up. KILL bounds commands that
-      # ignore it, while the trap above lets the caller reap both sleeps.
+
+      cancel_requested=false
+      trap 'cancel_requested=true' TERM INT
       sleep 1 &
       grace_pid=$!
+      trap 'finish_cancellation' TERM INT
+      if [[ "$cancel_requested" == true ]]; then
+        finish_cancellation
+      fi
       if wait "$grace_pid" 2>/dev/null; then
         kill -KILL "$command_pid" 2>/dev/null || true
       fi
+    fi
+
+    if [[ "$timed_out" == true && ! -e "$marker" ]]; then
+      exit 125
     fi
   ) &
   local watchdog_pid=$!
@@ -59,9 +98,37 @@ run_with_timeout() {
   local status=0
   wait "$command_pid" || status=$?
   kill -TERM "$watchdog_pid" 2>/dev/null || true
-  wait "$watchdog_pid" 2>/dev/null || true
+  local watchdog_status=0
+  wait "$watchdog_pid" 2>/dev/null || watchdog_status=$?
+
+  local timed_out=false
+  if [[ -e "$marker" ]]; then
+    timed_out=true
+  fi
+  rm -rf -- "$timeout_dir" || true
+
+  if [[ "$timed_out" == true ]]; then
+    return 124
+  fi
+  if (( watchdog_status == 125 )); then
+    echo "::error::watchdog could not record its timeout marker" >&2
+    return 125
+  fi
   return "$status"
 }
+
+if [[ "${1:-}" == "--with-timeout" ]]; then
+  if (( $# < 3 )); then
+    echo "usage: $0 --with-timeout <seconds> <command...>" >&2
+    exit 2
+  fi
+  validate_positive_integer WITH_TIMEOUT_SECONDS "$2"
+  command_timeout="$2"
+  shift 2
+  command_status=0
+  run_with_timeout "$command_timeout" "$@" || command_status=$?
+  exit "$command_status"
+fi
 
 fail_wait() {
   echo "::error::pods did not become ready within ${deadline_seconds}s"
@@ -98,6 +165,9 @@ while true; do
 
   sleep_seconds=2
   remaining=$((deadline_seconds - (SECONDS - start)))
+  if (( remaining <= 0 )); then
+    fail_wait
+  fi
   if (( remaining < sleep_seconds )); then
     sleep_seconds="$remaining"
   fi

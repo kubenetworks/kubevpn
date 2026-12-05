@@ -21,6 +21,9 @@ func TestWaitForPodsScript(t *testing.T) {
 	script := filepath.Join(root, "build", "ci", "wait_for_pods.sh")
 
 	t.Run("success uses default attempt interval", func(t *testing.T) {
+		t.Setenv("POD_WAIT_DEADLINE_SECONDS", "1")
+		t.Setenv("POD_WAIT_INTERVAL_SECONDS", "1")
+		t.Setenv("POD_DIAGNOSTIC_TIMEOUT_SECONDS", "1")
 		dir := t.TempDir()
 		writeFakeKubectl(t, dir, `#!/bin/sh
 printf '%s\n' "$*" >> "${KUBECTL_LOG:?}"
@@ -34,6 +37,67 @@ exit 0
 		assertKubectlLog(t, log, []string{
 			"wait --for=condition=Ready pods --all --timeout=30s",
 		})
+	})
+
+	t.Run("with-timeout runs a single command", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFakeKubectl(t, dir, `#!/bin/sh
+printf '%s\n' "$*" >> "${KUBECTL_LOG:?}"
+exit 0
+`)
+		log := filepath.Join(dir, "kubectl.log")
+		output, err := runWaitForPodsScriptCommand(t, script, dir,
+			[]string{"--with-timeout", "7", "kubectl", "get", "pods", "-A"},
+			"KUBECTL_LOG="+log,
+		)
+		if err != nil {
+			t.Fatalf("single command with a watchdog failed: %v\n%s", err, output)
+		}
+		assertKubectlLog(t, log, []string{"get pods -A"})
+	})
+
+	t.Run("with-timeout returns 124 after a trapped TERM", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFakeKubectl(t, dir, hungWaitFake("0"))
+		output, err := runWaitForPodsScriptCommand(t, script, dir,
+			[]string{"--with-timeout", "1", "kubectl", "wait", "pods", "--all"},
+		)
+		requireExitCode(t, err, 124, output)
+	})
+
+	t.Run("mktemp failure is explicit", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFakeKubectl(t, dir, "#!/bin/sh\nexit 0\n")
+		if err := os.WriteFile(filepath.Join(dir, "mktemp"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		output, err := runWaitForPodsScriptCommand(t, script, dir,
+			[]string{"--with-timeout", "1", "kubectl", "get", "pods"},
+		)
+		requireExitCode(t, err, 125, output)
+		if !strings.Contains(output, "mktemp") {
+			t.Fatalf("missing temporary-directory diagnostic: %s", output)
+		}
+	})
+
+	t.Run("marker creation failure is explicit", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFakeKubectl(t, dir, hungWaitFake("0"))
+		fakeMktemp := `#!/bin/sh
+dir=$(/usr/bin/mktemp "$@") || exit 1
+/bin/chmod 500 "$dir" || exit 1
+printf '%s\n' "$dir"
+`
+		if err := os.WriteFile(filepath.Join(dir, "mktemp"), []byte(fakeMktemp), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		output, err := runWaitForPodsScriptCommand(t, script, dir,
+			[]string{"--with-timeout", "1", "kubectl", "wait", "pods", "--all"},
+		)
+		requireExitCode(t, err, 125, output)
+		if !strings.Contains(output, "timeout marker") {
+			t.Fatalf("missing timeout-marker diagnostic: %s", output)
+		}
 	})
 
 	t.Run("deadline emits diagnostics and caps attempt timeout", func(t *testing.T) {
@@ -57,13 +121,13 @@ exit 0
 		log := filepath.Join(dir, "kubectl.log")
 		output, err := runWaitForPodsScript(t, script, dir,
 			"KUBECTL_LOG="+log,
-			"POD_WAIT_DEADLINE_SECONDS=2",
+			"POD_WAIT_DEADLINE_SECONDS=4",
 			"POD_WAIT_INTERVAL_SECONDS=30",
 			"POD_DIAGNOSTIC_TIMEOUT_SECONDS=1",
 		)
 		requireExitCode(t, err, 1, output)
 		for _, want := range []string{
-			"pods did not become ready within 2s",
+			"pods did not become ready within 4s",
 			"not ready",
 			"pod status",
 			"pod descriptions",
@@ -72,11 +136,25 @@ exit 0
 				t.Errorf("output does not contain %q:\n%s", want, output)
 			}
 		}
-		assertKubectlLog(t, log, []string{
-			"wait --for=condition=Ready pods --all --timeout=2s",
-			"get pods -A -o wide",
-			"describe pods -A",
-		})
+		calls := readKubectlLog(t, log)
+		if len(calls) < 3 {
+			t.Fatalf("kubectl calls = %q, want a capped wait and diagnostics", calls)
+		}
+		if calls[0] != "wait --for=condition=Ready pods --all --timeout=4s" {
+			t.Errorf("first kubectl call = %q, want attempt capped to 4s", calls[0])
+		}
+		for _, call := range calls[1 : len(calls)-2] {
+			switch call {
+			case "wait --for=condition=Ready pods --all --timeout=1s",
+				"wait --for=condition=Ready pods --all --timeout=2s",
+				"wait --for=condition=Ready pods --all --timeout=3s":
+			default:
+				t.Errorf("later kubectl call was not capped to remaining time: %q", call)
+			}
+		}
+		if calls[len(calls)-2] != "get pods -A -o wide" || calls[len(calls)-1] != "describe pods -A" {
+			t.Errorf("diagnostic calls = %q, want get then describe", calls[len(calls)-2:])
+		}
 	})
 
 	t.Run("retries after a failed wait", func(t *testing.T) {
@@ -127,6 +205,42 @@ exit 0
 		if !strings.Contains(output, "pods did not become ready within 1s") {
 			t.Fatalf("missing bounded diagnostic: %s", output)
 		}
+	})
+
+	t.Run("watchdog timeout before the deadline is not ready", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFakeKubectl(t, dir, `#!/bin/bash
+printf '%s\n' "$*" >> "${KUBECTL_LOG:?}"
+case "$1" in
+wait)
+  trap 'exit 0' TERM
+  while :; do
+    sleep 0.05
+  done
+  ;;
+get)
+  printf 'pod status\n'
+  ;;
+describe)
+  printf 'pod descriptions\n'
+  ;;
+esac
+exit 0
+`)
+		log := filepath.Join(dir, "kubectl.log")
+		output, err := runWaitForPodsScript(t, script, dir,
+			"KUBECTL_LOG="+log,
+			"POD_WAIT_DEADLINE_SECONDS=5",
+			"POD_WAIT_INTERVAL_SECONDS=1",
+			"POD_DIAGNOSTIC_TIMEOUT_SECONDS=1",
+		)
+		requireExitCode(t, err, 1, output)
+		assertKubectlLog(t, log, []string{
+			"wait --for=condition=Ready pods --all --timeout=1s",
+			"wait --for=condition=Ready pods --all --timeout=1s",
+			"get pods -A -o wide",
+			"describe pods -A",
+		})
 	})
 
 	t.Run("watchdog kills a wait that ignores TERM", func(t *testing.T) {
@@ -216,6 +330,7 @@ exit 0
 			{name: "zero deadline", env: "POD_WAIT_DEADLINE_SECONDS=0", want: "POD_WAIT_DEADLINE_SECONDS"},
 			{name: "negative deadline", env: "POD_WAIT_DEADLINE_SECONDS=-1", want: "POD_WAIT_DEADLINE_SECONDS"},
 			{name: "overflowing deadline", env: "POD_WAIT_DEADLINE_SECONDS=999999999999999999999", want: "POD_WAIT_DEADLINE_SECONDS"},
+			{name: "32 bit overflowing deadline", env: "POD_WAIT_DEADLINE_SECONDS=2147483648", want: "POD_WAIT_DEADLINE_SECONDS"},
 			{name: "zero interval", env: "POD_WAIT_INTERVAL_SECONDS=0", want: "POD_WAIT_INTERVAL_SECONDS"},
 			{name: "non numeric interval", env: "POD_WAIT_INTERVAL_SECONDS=invalid", want: "POD_WAIT_INTERVAL_SECONDS"},
 			{name: "invalid diagnostic timeout", env: "POD_DIAGNOSTIC_TIMEOUT_SECONDS=invalid", want: "POD_DIAGNOSTIC_TIMEOUT_SECONDS"},
@@ -235,16 +350,30 @@ exit 0
 
 func runWaitForPodsScript(t *testing.T, script, dir string, env ...string) (string, error) {
 	t.Helper()
+	return runWaitForPodsScriptCommand(t, script, dir, nil, env...)
+}
+
+func runWaitForPodsScriptCommand(t *testing.T, script, dir string, args []string, env ...string) (string, error) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", script)
+	commandArgs := append([]string{script}, args...)
+	cmd := exec.CommandContext(ctx, "bash", commandArgs...)
 	// Kill the whole script process group on test timeout. Killing only bash can
 	// leave a fake kubectl holding the output pipes open and hang CombinedOutput.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	for _, value := range os.Environ() {
+		if strings.HasPrefix(value, "POD_WAIT_DEADLINE_SECONDS=") ||
+			strings.HasPrefix(value, "POD_WAIT_INTERVAL_SECONDS=") ||
+			strings.HasPrefix(value, "POD_DIAGNOSTIC_TIMEOUT_SECONDS=") {
+			continue
+		}
+		cmd.Env = append(cmd.Env, value)
+	}
+	cmd.Env = append(cmd.Env, "PATH="+dir+":"+os.Getenv("PATH"))
 	cmd.Env = append(cmd.Env, env...)
 	output, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
@@ -268,16 +397,21 @@ func requireExitCode(t *testing.T, err error, want int, output string) {
 	}
 }
 
-func assertKubectlLog(t *testing.T, path string, want []string) {
+func readKubectlLog(t *testing.T, path string) []string {
 	t.Helper()
 	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got []string
 	if trimmed := strings.TrimSpace(string(content)); trimmed != "" {
-		got = strings.Split(trimmed, "\n")
+		return strings.Split(trimmed, "\n")
 	}
+	return nil
+}
+
+func assertKubectlLog(t *testing.T, path string, want []string) {
+	t.Helper()
+	got := readKubectlLog(t, path)
 	if len(got) != len(want) {
 		t.Fatalf("kubectl calls = %q, want %q", got, want)
 	}
