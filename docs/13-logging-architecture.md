@@ -158,8 +158,10 @@ reader first opens each initial file and sends a complete USER snapshot followed
 file reads, including an unterminated final line at EOF. Follow mode then opens each ready source once
 at the exact consumed offset. File identity and size are revalidated before that open; replacement or
 truncation recomputes the recent offset rather than seeking a shorter file past its existing content.
-The same tail handles new lines and rotation/reopen. One source closing does not close its peer; real
-terminal errors are retained and joined. On cancellation or output failure, cleanup kills every producer,
+The same tail handles new lines and rotation/reopen. Windows uses hpcloud/tail's polling watcher
+because the pinned fsnotify/inotify implementation can deadlock during cancellation; other platforms
+retain inotify. One source closing does not close its peer; real terminal errors are retained and
+joined. On cancellation or output failure, cleanup kills every producer,
 drains each unbuffered `Lines` channel until closure, and waits for tail termination, so a blocked
 producer cannot deadlock shutdown.
 
