@@ -61,19 +61,20 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 		return err
 	}
 
-	ns := nm.listResolvableNamespaces(ctx)
+	ns, resolverServices := nm.discoverDNSMetadata(ctx)
 
 	// Extend search domains to include all namespaces for cross-namespace short-name resolution
 	// This fixes the case where user connects to "kubevpn" namespace but proxies workloads
 	// in "default" namespace: short name "reviews" resolves as "reviews.default.svc.cluster.local"
 	relovConf.Search = ExtendSearchDomains(relovConf.Search, ns)
+	plog.G(ctx).Debugf("Using DNS search domains: %v", relovConf.Search)
 
 	plog.G(ctx).Debugf("Listing namespace %s services...", nm.cfg.WorkloadNamespace)
 	nm.dns.dnsConfig = &dns.Config{
 		Config:           relovConf,
 		Ns:               ns,
 		Services:         []v1.Service{},
-		ResolverServices: nm.listServicesForHosts(ctx, ns),
+		ResolverServices: resolverServices,
 		TunName:          nm.device.tunName,
 		Hosts:            nm.dns.extraHost,
 		Lock:             nm.cfg.Lock,
@@ -121,12 +122,34 @@ func (nm *Runtime) listResolvableNamespaces(ctx context.Context) []string {
 	return ns
 }
 
-// listServicesForHosts lists services in the given namespaces for /etc/hosts population on macOS.
-// On other OSes it returns nil. Errors listing individual namespaces are logged at debug level and ignored.
+// discoverDNSMetadata combines namespace and Service discovery so a failure of
+// the cluster-scoped Namespace List does not remove namespaces visible through Services.
+func (nm *Runtime) discoverDNSMetadata(ctx context.Context) ([]string, []v1.Service) {
+	namespaces := nm.listResolvableNamespaces(ctx)
+	services := nm.listServicesForHosts(ctx, namespaces)
+	seen := sets.New[string](namespaces...)
+	for _, service := range services {
+		if service.Namespace != "" && !seen.Has(service.Namespace) {
+			namespaces = append(namespaces, service.Namespace)
+			seen.Insert(service.Namespace)
+		}
+	}
+	return namespaces, services
+}
+
+// listServicesForHosts lists services for initial /etc/hosts population on Linux and macOS.
+// It prefers one all-namespace List and retains the per-namespace fallback for clients whose
+// RBAC permits individual namespaces but not a cluster-wide Service List. Other platforms use
+// the route watcher and search domains instead. Individual List errors are logged and ignored.
 func (nm *Runtime) listServicesForHosts(ctx context.Context, namespaces []string) []v1.Service {
-	if runtime.GOOS != "darwin" {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return nil
 	}
+	list, err := nm.cfg.Clientset.CoreV1().Services(v1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err == nil {
+		return list.Items
+	}
+	plog.G(ctx).Debugf("Failed to list services across namespaces: %v; trying individual namespaces", err)
 	var services []v1.Service
 	for _, ns := range namespaces {
 		list, err := nm.cfg.Clientset.CoreV1().Services(ns).List(ctx, metav1.ListOptions{Limit: 500})
