@@ -184,9 +184,6 @@ func (p *AttachmentPublisher) reconcileAttempt(ctx context.Context) error {
 			Ports:       attachment.Ports,
 		})
 	}
-	if err := validateDerivedUDPRoutes(derivedByNodeID); err != nil {
-		return err
-	}
 	nodeIDs := make([]string, 0, len(derivedByNodeID))
 	for nodeID := range derivedByNodeID {
 		nodeIDs = append(nodeIDs, nodeID)
@@ -220,31 +217,6 @@ func (p *AttachmentPublisher) reconcileAttempt(ctx context.Context) error {
 		cm.Data[config.KeyAgentPortAllocations] = string(allocationsYAML)
 		if _, err := p.clientset.CoreV1().ConfigMaps(p.managerNamespace).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 			return fmt.Errorf("write derived node-agent state: %w", err)
-		}
-	}
-	return nil
-}
-
-func validateDerivedUDPRoutes(virtuals map[string]*controlplane.Virtual) error {
-	for _, virtual := range virtuals {
-		for _, origin := range virtual.AgentOrigins {
-			for _, port := range origin.Ports {
-				if port.Protocol != corev1.ProtocolUDP {
-					continue
-				}
-				var ipv4Routes, ipv6Routes int
-				for _, rule := range virtual.Rules {
-					if rule.LocalTunIPv4 != "" {
-						ipv4Routes++
-					}
-					if rule.LocalTunIPv6 != "" {
-						ipv6Routes++
-					}
-				}
-				if ipv4Routes > 1 || ipv6Routes > 1 {
-					return fmt.Errorf("multiple UDP routes for %s/%s listener %d", virtual.Namespace, virtual.UID, port.AgentListenerPort)
-				}
-			}
 		}
 	}
 	return nil

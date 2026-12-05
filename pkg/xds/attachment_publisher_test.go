@@ -305,7 +305,8 @@ func TestAttachmentPublisher_SkipsSidecarPod(t *testing.T) {
 	}
 }
 
-func TestAttachmentPublisher_RejectsConflictingUDPRoutes(t *testing.T) {
+func TestAttachmentPublisher_PublishesMultipleUDPRoutes(t *testing.T) {
+	ctx := context.Background()
 	virtual := &controlplane.Virtual{
 		SchemaVersion: controlplane.CurrentSchemaVersion, Namespace: "default", UID: "deployments.apps.reviews", Selector: "app=reviews",
 		Ports: []controlplane.ContainerPort{{ContainerPort: 9081, Protocol: corev1.ProtocolUDP}},
@@ -319,9 +320,21 @@ func TestAttachmentPublisher_RejectsConflictingUDPRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "kubevpn"}, Data: map[string]string{config.KeyEnvoy: string(data)}}
-	p := NewAttachmentPublisher(fake.NewSimpleClientset(cm, newPublisherTestPod()), "kubevpn")
-	if err := p.reconcileOnce(context.Background()); err == nil {
-		t.Fatal("expected conflicting UDP routes to be rejected")
+	clientset := fake.NewSimpleClientset(cm, newPublisherTestPod())
+	p := NewAttachmentPublisher(clientset, "kubevpn")
+	if err := p.reconcileOnce(ctx); err != nil {
+		t.Fatalf("multiple UDP users must not reject the derived Virtual: %v", err)
+	}
+	stored, err := clientset.CoreV1().ConfigMaps("kubevpn").Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var derived []*controlplane.Virtual
+	if err := yaml.Unmarshal([]byte(stored.Data[config.KeyAgentXDS]), &derived); err != nil {
+		t.Fatal(err)
+	}
+	if len(derived) != 1 || len(derived[0].Rules) != 2 || derived[0].Rules[0].OwnerID != "owner-a" || derived[0].Rules[1].OwnerID != "owner-b" {
+		t.Fatalf("derived Virtual did not preserve both UDP owners: %+v", derived)
 	}
 }
 

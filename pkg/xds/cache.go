@@ -215,14 +215,13 @@ func To(a *Virtual, enableIPv6 bool, logger *log.Entry) (
 	return res.listeners, res.clusters, res.routes, res.endpoints
 }
 
-// addUDPPort builds the udp_proxy listener plus its cluster/endpoint for a UDP port, one set
-// per rule per IP family. UDP has no headers, so every datagram is forwarded to the rule's
-// TUN IP. The listener name and bind address are made family-distinct so the v4 and v6
-// listeners do not collapse to one in the xDS snapshot (which would leave the survivor bound
-// to the wrong family); unpopulated IP families are skipped to avoid an endpoint with an
-// invalid empty address.
+// addUDPPort builds one udp_proxy listener per IP family for a UDP origin. UDP has no
+// headers, so the first valid rule in Virtual.Rules deterministically owns each family;
+// additional rules are warned about and skipped instead of producing same-name listeners
+// whose snapshot representation would silently collapse to last-wins.
 func addUDPPort(a *Virtual, res *xdsResources, port ContainerPort, listenPort int32, enableIPv6 bool, logger *log.Entry) {
 	listenerName := fmt.Sprintf("%s_%s_%v_%s", a.Namespace, a.UID, listenPort, port.Protocol)
+	selectedOwners := make(map[string]string, 2)
 	for _, rule := range a.Rules {
 		envoyRulePort := envoyPort(rule, port.ContainerPort)
 		for _, ip := range tunIPs(rule, enableIPv6) {
@@ -231,10 +230,16 @@ func addUDPPort(a *Virtual, res *xdsResources, port ContainerPort, listenPort in
 					a.Namespace, a.UID, port.ContainerPort, rule.Headers, rule.OwnerID)
 				continue
 			}
-			bindAddr, name := "0.0.0.0", listenerName
+			family, bindAddr, name := "IPv4", "0.0.0.0", listenerName
 			if strings.Contains(ip, ":") {
-				bindAddr, name = "::", listenerName+"_v6"
+				family, bindAddr, name = "IPv6", "::", listenerName+"_v6"
 			}
+			if selectedOwner, exists := selectedOwners[family]; exists {
+				logger.Warnf("[xDS] %s/%s UDP %d: skipping additional %s route for owner %s (headers=%v); keeping first valid rule for owner %s",
+					a.Namespace, a.UID, port.ContainerPort, family, rule.OwnerID, rule.Headers, selectedOwner)
+				continue
+			}
+			selectedOwners[family] = rule.OwnerID
 			clusterName := res.addTunCluster(ip, envoyRulePort)
 			logger.Debugf("[xDS] %s/%s UDP %d -> tunIP=%s envoyPort=%d headers=%v owner=%s",
 				a.Namespace, a.UID, port.ContainerPort, ip, envoyRulePort, rule.Headers, rule.OwnerID)
