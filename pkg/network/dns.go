@@ -61,7 +61,7 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 		return err
 	}
 
-	ns, resolverServices := nm.discoverDNSMetadata(ctx)
+	ns := nm.listResolvableNamespaces(ctx)
 
 	// Extend search domains to include all namespaces for cross-namespace short-name resolution
 	// This fixes the case where user connects to "kubevpn" namespace but proxies workloads
@@ -74,7 +74,7 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 		Config:           relovConf,
 		Ns:               ns,
 		Services:         []v1.Service{},
-		ResolverServices: resolverServices,
+		ResolverServices: nm.listServicesForHosts(ctx, ns),
 		TunName:          nm.device.tunName,
 		Hosts:            nm.dns.extraHost,
 		Lock:             nm.cfg.Lock,
@@ -112,44 +112,24 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 func (nm *Runtime) listResolvableNamespaces(ctx context.Context) []string {
 	ns := []string{nm.cfg.WorkloadNamespace}
 	list, err := nm.cfg.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{Limit: 500})
-	if err == nil {
-		for _, item := range list.Items {
-			if !sets.New[string](ns...).Has(item.Name) {
-				ns = append(ns, item.Name)
-			}
+	if err != nil {
+		plog.G(ctx).Debugf("Failed to list resolvable namespaces; using only %q: %v", nm.cfg.WorkloadNamespace, err)
+		return ns
+	}
+	for _, item := range list.Items {
+		if !sets.New[string](ns...).Has(item.Name) {
+			ns = append(ns, item.Name)
 		}
 	}
 	return ns
 }
 
-// discoverDNSMetadata combines namespace and Service discovery so a failure of
-// the cluster-scoped Namespace List does not remove namespaces visible through Services.
-func (nm *Runtime) discoverDNSMetadata(ctx context.Context) ([]string, []v1.Service) {
-	namespaces := nm.listResolvableNamespaces(ctx)
-	services := nm.listServicesForHosts(ctx, namespaces)
-	seen := sets.New[string](namespaces...)
-	for _, service := range services {
-		if service.Namespace != "" && !seen.Has(service.Namespace) {
-			namespaces = append(namespaces, service.Namespace)
-			seen.Insert(service.Namespace)
-		}
-	}
-	return namespaces, services
-}
-
-// listServicesForHosts lists services for initial /etc/hosts population on Linux and macOS.
-// It prefers one all-namespace List and retains the per-namespace fallback for clients whose
-// RBAC permits individual namespaces but not a cluster-wide Service List. Other platforms use
-// the route watcher and search domains instead. Individual List errors are logged and ignored.
+// listServicesForHosts lists services in the given namespaces for /etc/hosts population on macOS.
+// On other OSes it returns nil. Errors listing individual namespaces are logged at debug level and ignored.
 func (nm *Runtime) listServicesForHosts(ctx context.Context, namespaces []string) []v1.Service {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+	if runtime.GOOS != "darwin" {
 		return nil
 	}
-	list, err := nm.cfg.Clientset.CoreV1().Services(v1.NamespaceAll).List(ctx, metav1.ListOptions{})
-	if err == nil {
-		return list.Items
-	}
-	plog.G(ctx).Debugf("Failed to list services across namespaces: %v; trying individual namespaces", err)
 	var services []v1.Service
 	for _, ns := range namespaces {
 		list, err := nm.cfg.Clientset.CoreV1().Services(ns).List(ctx, metav1.ListOptions{Limit: 500})

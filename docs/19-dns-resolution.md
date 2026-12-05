@@ -166,7 +166,7 @@ When connecting to a Kubernetes cluster in one namespace (e.g., `kubevpn`) but p
 
 ### Hosts file fallback:
 
-Linux and macOS seed `/etc/hosts` during setup from a client-side Service List across namespaces. Service namespaces also supplement the Namespace List result, so a Namespace List failure cannot silently remove a namespace that contains discoverable Services. The all-namespace Service List falls back to individual namespace Lists when RBAC rejects the cluster-wide request. Existing Service short names therefore remain resolvable even if per-link search expansion is unavailable. If multiple namespaces contain the same Service name, only the highest-priority namespace in `Ns` is written; the workload namespace is first, matching search-domain precedence. After setup, KubeVPN also receives current-namespace Service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream and appends new entries. Windows continues to use search domains plus these pushed records.
+In addition to search domain expansion, KubeVPN receives service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream and adds them to `/etc/hosts`. macOS also seeds initial records through client-side per-namespace Service Lists. If multiple namespaces contain the same Service name, hosts generation writes only the highest-priority namespace in `Ns`; the workload namespace is first, matching search-domain precedence.
 
 ## 7. Related Files
 
