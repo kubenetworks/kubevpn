@@ -105,6 +105,28 @@ version:
 gen:
 	go generate ./...
 
+# gen-syncthing-assets regenerates pkg/syncthing/auto/gui.files.go from the
+# syncthing release currently required in go.mod. The published syncthing
+# module only ships a `noassets` stub for lib/api/auto (see the go.work
+# comment and docs/23-syncthing-file-sync.md §8), so this file must be
+# refreshed manually whenever the syncthing version is bumped.
+# SOURCE_DATE_EPOCH is pinned to the tag's commit date for reproducible output.
+SYNCTHING_VERSION ?= $(shell go list -m -f '{{.Version}}' github.com/syncthing/syncthing)
+# Override to a mirror if github.com is unreachable, e.g.
+#   make gen-syncthing-assets SYNCTHING_REPO=https://gitcode.com/gh_mirrors/sy/syncthing.git
+SYNCTHING_REPO ?= https://github.com/syncthing/syncthing.git
+.PHONY: gen-syncthing-assets
+gen-syncthing-assets:
+	@set -e; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	echo ">> cloning $(SYNCTHING_REPO) at $(SYNCTHING_VERSION)"; \
+	git clone --quiet --depth 1 --branch $(SYNCTHING_VERSION) $(SYNCTHING_REPO) $$tmp/syncthing; \
+	cd $$tmp/syncthing; \
+	echo ">> regenerating pkg/syncthing/auto/gui.files.go"; \
+	SOURCE_DATE_EPOCH=$$(git log -1 --format=%ct HEAD) \
+		go run script/genassets.go -o $(CURDIR)/pkg/syncthing/auto/gui.files.go gui
+
 # ut runs the FULL suite, including tests that need a real Kubernetes cluster
 # (and therefore a kubeconfig). Those live behind the `integration` build tag.
 # The linux/macos CI jobs provision a cluster before running this.

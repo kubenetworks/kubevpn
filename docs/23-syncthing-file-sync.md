@@ -88,7 +88,45 @@ When the sync pod is recreated (e.g., node eviction), the pod IP changes. `Runti
 |------|---------|
 | `pkg/syncthing/syncthing.go` | StartClient, ClientHandle, StartServer, app lifecycle |
 | `pkg/syncthing/api.go` | REST API client for config updates |
+| `pkg/syncthing/auto/` | Local module shadowing upstream `lib/api/auto` (see §8) |
 | `pkg/handler/internal/syncworkload/containers.go` | genSyncthingContainer, private syncDir, pod IP tracker |
 | `pkg/handler/internal/syncworkload/runtime.go` | Clone and local-client ownership, Stop/join, workload cleanup |
 | `pkg/handler/sync.go` | SyncOptions configuration, runtime adapter, session rollback and progress output |
 | `pkg/config/config.go` | Device IDs, certs, syncthing paths |
+
+## 8. Build Integration: GUI Assets and the go Workspace
+
+Syncthing is embedded as a library (`lib/syncthing`), which transitively
+depends on the GUI/REST package `lib/api` → the nested module
+`github.com/syncthing/syncthing/lib/api/auto`. That nested module is special:
+
+- Upstream only publishes a `noassets` **stub** in it — the real `gui.files.go`
+  (~2 MB of generated, gzipped web assets) is gitignored upstream and
+  generated at syncthing's own build time.
+- The published parent module zip *also* carries the stub package directory
+  (module zips strip nested `go.mod` files), so in module mode the package is
+  claimed by the parent and the build fails with `undefined: auto.Assets`.
+
+KubeVPN therefore keeps a local copy of the generated assets in
+`pkg/syncthing/auto`, **deliberately reusing the upstream module path**, and
+shadows the published module via the `go.work` workspace member. Consequences:
+
+- **Workspace mode is the only supported way to build this repo.** Do not
+  remove `./pkg/syncthing/auto` from `go.work` (a comment in `go.work`
+  explains this as well).
+- **Module-mode builds fail by design**: `go install ...@latest` and
+  `GOWORK=off` builds are unsupported. A go.mod `replace` cannot fix this
+  either — it produces `ambiguous import` because both the parent module and
+  the replaced module claim the package path.
+- **Bumping the syncthing version requires regenerating the assets**, so the
+  web UI stays in sync with the library:
+
+  ```bash
+  make gen-syncthing-assets   # clones the required syncthing tag and runs
+                              # upstream script/genassets.go with SOURCE_DATE_EPOCH
+  ```
+
+The browser GUI is a user-facing feature (`kubevpn sync` prints the local GUI
+URL); the REST API used by `api.go` does not require the assets, only the
+browser UI does. There is no `vendor/` directory — builds resolve modules from
+the proxy/module cache directly, since workspace mode bypasses vendoring.

@@ -1,3 +1,20 @@
+// Why this go.work exists — do NOT "clean it up".
+//
+// The workspace member ./pkg/syncthing/auto deliberately reuses the module
+// path github.com/syncthing/syncthing/lib/api/auto to shadow the upstream
+// nested module. Upstream publishes only a `noassets` stub there (the real
+// gui.files.go is generated at syncthing build time and gitignored), so
+// without this shadow the module graph cannot compile lib/api at all:
+// "undefined: auto.Assets".
+//
+// The shadow only works in workspace mode. Module-mode builds are therefore
+// unsupported by design: `go install ...@latest` and GOWORK=off fail, and a
+// go.mod `replace` fails too (ambiguous import — the published syncthing
+// module zip itself carries the stub package directory).
+//
+// When bumping the syncthing version in go.mod, regenerate the assets with:
+//   make gen-syncthing-assets
+// Details: docs/23-syncthing-file-sync.md §8
 go 1.26.3
 
 use (
