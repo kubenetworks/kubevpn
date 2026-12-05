@@ -27,6 +27,7 @@ import (
 type fakeSyncRouteController struct {
 	owner  string
 	fail   bool
+	err    error
 	record func(string)
 }
 
@@ -34,6 +35,9 @@ func (f *fakeSyncRouteController) GetOwnerID() string { return f.owner }
 func (f *fakeSyncRouteController) LeaveResource(_ context.Context, resources []Resources, _ string) error {
 	for _, resource := range resources {
 		f.record("leave:" + resource.Workload)
+	}
+	if f.err != nil {
+		return f.err
 	}
 	if f.fail {
 		return errors.New("injected leave failure")
@@ -147,6 +151,31 @@ current-context: test
 	}
 }
 
+func TestSyncOptions_Cleanup_JoinsRouteAndRollbackErrors(t *testing.T) {
+	routeErr := errors.New("route cleanup failed")
+	rollbackErr := errors.New("sync rollback failed")
+	laterRollbackCalls := 0
+	opts := &SyncOptions{Workloads: []string{"deployments/authors"}}
+	opts.SetRouteController(&fakeSyncRouteController{
+		owner:  "owner-a",
+		err:    routeErr,
+		record: func(string) {},
+	})
+	opts.AddRollbackFunc(func() error { return rollbackErr })
+	opts.AddRollbackFunc(func() error {
+		laterRollbackCalls++
+		return nil
+	})
+
+	err := opts.Cleanup(context.Background())
+	if !errors.Is(err, routeErr) || !errors.Is(err, rollbackErr) {
+		t.Fatalf("cleanup error = %v, want route and rollback sentinels", err)
+	}
+	if laterRollbackCalls != 1 {
+		t.Fatalf("later rollback calls = %d, want 1", laterRollbackCalls)
+	}
+}
+
 // TestSyncOptions_Cleanup_NilFactory_NoPanic pins the daemon-crash regression
 // where Cleanup dereferenced a nil factory on the early-error path.
 func TestSyncOptions_Cleanup_NilFactory_NoPanic(t *testing.T) {
@@ -223,6 +252,29 @@ func TestSyncOptions_Cleanup_PreInitLogOrder(t *testing.T) {
 	}
 	if kind, text := plog.DecodeStep(lines[2]); kind != plog.StepEnd || text != "Stopped file sync" {
 		t.Fatalf("missing CLI done step: %q", lines[2])
+	}
+}
+
+func TestSyncOptions_AdapterStagesDoNotRunSessionRollback(t *testing.T) {
+	var events []string
+	opts := &SyncOptions{
+		WorkloadNamespace: "test-ns", Workloads: []string{"deployments/authors"},
+		TargetWorkloadNames: map[string]string{"deployments/authors": "deployments/authors-sync-a"},
+	}
+	opts.SetRouteController(&fakeSyncRouteController{owner: "owner-a", record: func(event string) { events = append(events, event) }})
+	opts.AddRollbackFunc(func() error {
+		events = append(events, "rollback")
+		return nil
+	})
+	if err := opts.DeleteRoutes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := opts.DeleteClones(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	opts.StopWorkers()
+	if len(events) != 1 || events[0] != "leave:deployments/authors" {
+		t.Fatalf("adapter stages must not run rollback or unrelated cleanup: %v", events)
 	}
 }
 

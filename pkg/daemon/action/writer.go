@@ -52,10 +52,8 @@ func newStreamWriter(send func(string) error) io.Writer {
 	}
 }
 
-// LogFieldConnID is the context field key used to tag every log line with the
-// connection it belongs to (rendered as "[connID=xxxx]" by the server format).
-// It lets concurrent operations be told apart in the shared daemon log file.
-const LogFieldConnID = "connID"
+// LogFieldConnID is kept as the action-package name for the shared log field key.
+const LogFieldConnID = plog.FieldConnID
 
 // newServerStreamLogger builds a server-format logger for one RPC whose level FOLLOWS the
 // request's log level (streamLevel = req.Level: Info by default, Debug when the client passed

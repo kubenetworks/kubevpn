@@ -105,6 +105,34 @@ func (r *connectionRegistry) takeAll() handler.Connects {
 	return list
 }
 
+func (r *connectionRegistry) containsInstance(c handler.Connection) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, current := range r.list {
+		if current == c {
+			return true
+		}
+	}
+	return false
+}
+
+// useInstance selects the exact observed instance, never a newer replacement
+// that happens to share its ConnectionID.
+func (r *connectionRegistry) useInstance(c handler.Connection) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, current := range r.list {
+		if current != c {
+			continue
+		}
+		r.list = slices.Delete(r.list, i, i+1)
+		r.list = append(handler.Connects{c}, r.list...)
+		r.currentID = c.GetConnectionID()
+		return true
+	}
+	return false
+}
+
 func (r *connectionRegistry) use(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -123,6 +151,12 @@ func (r *connectionRegistry) use(id string) bool {
 	r.list = append(handler.Connects{selected}, r.list...)
 	r.currentID = id
 	return true
+}
+
+func (r *connectionRegistry) clearCurrent() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.currentID = ""
 }
 
 func (r *connectionRegistry) resetCurrent(id string) {

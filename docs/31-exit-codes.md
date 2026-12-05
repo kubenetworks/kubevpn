@@ -32,6 +32,7 @@ The single source of truth is `pkg/util/exitcode` (constants + `Classify`/`AsSta
 | 50 | NotFound | workload/namespace/resource not found |
 | 51 | ConnectionNotFound | no active VPN connection/session |
 | 53 | AlreadyExists | resource/connection already exists |
+| 54 | ResourceConflict | lifecycle identity/revision conflict (`config.ErrResourceConflict`, aliased as `lifecycle.ErrResourceConflict`); maps to gRPC `FailedPrecondition` |
 | 60 | TunDeviceFailed | TUN device create/configure failed |
 | 61 | RouteSetupFailed | route could not be added |
 | 62 | DNSSetupFailed | DNS configuration failed |
@@ -44,7 +45,7 @@ The single source of truth is `pkg/util/exitcode` (constants + `Classify`/`AsSta
 | 80 | DaemonNotRunning | local kubevpn daemon not running |
 | 81 | DaemonVersionMismatch | client/daemon/server versions incompatible |
 | 90 | Internal | panic / internal bug |
-| 92 | CleanupFailed | leave unpatch / reset restore / configmap rollback failed |
+| 92 | CleanupFailed | disconnect/quit/uninstall graph cleanup completed only partially; retry records and original causes are retained |
 | 100 | SSHConnect | SSH dial/handshake/jump-host unreachable |
 | 101 | SSHAuth | SSH auth rejected, or key file read/parse failed |
 | 102 | SSHConfig | invalid `--ssh-jump` spec / circular ProxyJump |
@@ -94,7 +95,17 @@ user daemon, and forwarded to the CLI. `AsStatusError` treats an already-classif
 (one already carrying a kubevpn `ErrorInfo`, or any non-`Unknown` gRPC code such as a
 panic's `Internal`) as a pass-through, so the original code survives the user→root hop.
 
-## 4. Adding a New Code
+## 4. Lifecycle cleanup contract
+
+`Disconnect` wraps any partial graph result with `config.ErrCleanupFailed` before the classifying
+interceptor runs. The CLI therefore receives 92 even when the data plane was removed successfully
+but a clone or another child remains CleanupPending. Retry uses the same disconnect/unsync operation;
+successful siblings are not rolled back or reported as failed. Quit and uninstall likewise join all
+independent causes and emit no blanket success for partial cleanup. Duplicate sync remains 53 and
+UID/Revision conflicts remain 54. Acceptance: `TestResourceLifecycleFullStory` verifies the coded
+failure and successful retry.
+
+## 5. Adding a New Code
 
 1. Add the constant to `pkg/util/exitcode/exitcode.go` (keep the existing values stable).
 2. Add a sentinel to `pkg/config/errors.go` (or rely on a Kubernetes `apierrors.IsXxx`

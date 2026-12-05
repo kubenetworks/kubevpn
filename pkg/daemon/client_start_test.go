@@ -75,10 +75,124 @@ func holdUnresponsiveSocket(isSudo bool) (net.Listener, error) {
 	return listener, nil
 }
 
+func waitForStartupFile(path string) error {
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func runStopHelper(mode string, isSudo bool) error {
+	opt := &SvrOption{IsSudo: isSudo, ID: os.Getenv("KUBEVPN_DAEMON_INSTANCE_ID")}
+	serveDone := make(chan error, 1)
+	go func() {
+		err := opt.Start(context.Background())
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		serveDone <- err
+	}()
+	home := os.Getenv("HOME")
+	cancelCalls := 0
+	switch mode {
+	case "stop-quit":
+		if err := waitForStartupFile(filepath.Join(home, "arm")); err != nil {
+			return err
+		}
+		var previous func()
+		previous = opt.svr.SetCancel(func() {
+			if err := os.WriteFile(filepath.Join(home, "cancel-started"), nil, 0o600); err != nil {
+				panic(err)
+			}
+			if err := waitForStartupFile(filepath.Join(home, "release")); err != nil {
+				panic(err)
+			}
+			previous()
+		})
+		go func() {
+			<-opt.ctx.Done()
+			if err := os.WriteFile(filepath.Join(home, "stop-context-canceled"), nil, 0o600); err != nil {
+				panic(err)
+			}
+		}()
+		if err := os.WriteFile(filepath.Join(home, "armed"), nil, 0o600); err != nil {
+			return err
+		}
+	case "cancel-panic-stop":
+		if err := waitForStartupFile(filepath.Join(home, "arm")); err != nil {
+			return err
+		}
+		var previous func()
+		previous = opt.svr.SetCancel(func() {
+			cancelCalls++
+			previous()
+			panic("cancel exploded")
+		})
+	}
+	if err := waitForStartupFile(filepath.Join(home, "stop")); err != nil {
+		return err
+	}
+
+	if mode == "repeat-stop" {
+		dbPath := config.GetDBPath()
+		if err := os.WriteFile(dbPath, []byte("first stop must clean"), 0o600); err != nil {
+			return err
+		}
+	}
+	if mode == "stop-quit" {
+		if err := os.WriteFile(filepath.Join(home, "stop-started"), nil, 0o600); err != nil {
+			return err
+		}
+	}
+	opt.Stop()
+	if mode == "stop-quit" {
+		if err := os.WriteFile(filepath.Join(home, "stop-returned"), nil, 0o600); err != nil {
+			return err
+		}
+	}
+	if mode == "repeat-stop" {
+		dbPath := config.GetDBPath()
+		if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("first Stop did not clean persisted state: %w", err)
+		}
+		if err := os.WriteFile(dbPath, []byte("second stop must not clean again"), 0o600); err != nil {
+			return err
+		}
+		opt.Stop()
+		if _, err := os.Stat(dbPath); err != nil {
+			return fmt.Errorf("repeated Stop repeated resource cleanup: %w", err)
+		}
+	}
+	if mode == "cancel-panic-stop" {
+		if err := opt.svr.Quit(nil); err == nil {
+			return errors.New("Quit after Stop forgot the Cancel panic")
+		}
+		if cancelCalls != 1 {
+			return fmt.Errorf("panicking Cancel ran %d times, want exactly one", cancelCalls)
+		}
+	}
+	select {
+	case err := <-serveDone:
+		// Mirror CmdDaemon's deferred Stop after Start/Serve returns. It must be
+		// a no-op, including for the recreated DB in repeat-stop mode.
+		opt.Stop()
+		return err
+	case <-time.After(3 * time.Second):
+		return errors.New("daemon Start did not return after Stop")
+	}
+}
+
 func runStartupHelper() error {
 	time.AfterFunc(45*time.Second, func() { os.Exit(2) })
 	isSudo := os.Getenv("KUBEVPN_DAEMON_START_SUDO") == "1"
 	mode := os.Getenv(startupTestEnv)
+	if mode == "read-only-upgrade" {
+		return runReadOnlyUpgradeHelper()
+	}
 	if mode == "instance" {
 		opt := &SvrOption{IsSudo: isSudo, ID: os.Getenv("KUBEVPN_DAEMON_INSTANCE_ID")}
 		err := opt.Start(context.Background())
@@ -86,6 +200,9 @@ func runStartupHelper() error {
 			return nil
 		}
 		return err
+	}
+	if mode == "stop" || mode == "repeat-stop" || mode == "stop-quit" || mode == "cancel-panic-stop" {
+		return runStopHelper(mode, isSudo)
 	}
 	if mode == "reject-timeout" || mode == "live-probe-error" {
 		listener, err := holdUnresponsiveSocket(isSudo)

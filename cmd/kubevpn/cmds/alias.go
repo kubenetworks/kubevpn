@@ -1,6 +1,7 @@
 package cmds
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 	yaml "sigs.k8s.io/yaml/goyaml.v3"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
@@ -102,7 +104,7 @@ func CmdAlias(f cmdutil.Factory) *cobra.Command {
 			return err
 		},
 		Args: cobra.MatchAll(cobra.ExactArgs(1)),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			configs, err := ParseAndGet(localFile, remoteAddr, args[0])
 			if err != nil {
 				return err
@@ -112,11 +114,31 @@ func CmdAlias(f cmdutil.Factory) *cobra.Command {
 				return err
 			}
 			for _, conf := range configs {
-				err = ParseArgs(cmd, &conf)
+				_, _, err = parseAliasKubeconfig(conf)
 				if err != nil {
 					return err
 				}
+			}
+			process := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: "alias-" + args[0]}, config.GetProcessReferencePath())
+			defer func() {
+				cleanupCtx, cancel := detachedCleanupContext(cmd.Context())
+				defer cancel()
+				if closeErr := process.Close(cleanupCtx); closeErr != nil {
+					err = errors.Join(err, closeErr)
+				}
+			}()
+			materialized := make([]Config, len(configs))
+			for i, conf := range configs {
+				materialized[i], err = materializeAliasKubeconfig(conf, process)
+				if err != nil {
+					return err
+				}
+			}
+			for _, conf := range materialized {
 				c := exec.Command(name, conf.Flags...)
+				if err = process.ApplyToCommand(c); err != nil {
+					return err
+				}
 				c.Stdout = os.Stdout
 				c.Stdin = os.Stdin
 				c.Stderr = os.Stderr
@@ -133,7 +155,7 @@ func CmdAlias(f cmdutil.Factory) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&localFile, "kubevpnconfig", "f", util.If(os.Getenv("KUBEVPNCONFIG") != "", os.Getenv("KUBEVPNCONFIG"), config.GetConfigFile()), "Path to the kubevpnconfig file to use for CLI requests.")
+	cmd.Flags().StringVarP(&localFile, "kubevpnconfig", "f", os.Getenv("KUBEVPNCONFIG"), "Path to the kubevpnconfig file to use for CLI requests.")
 	cmd.Flags().StringVarP(&remoteAddr, "remote", "r", "", "Remote config file, eg: https://raw.githubusercontent.com/kubenetworks/kubevpn/master/pkg/config/config.yaml")
 	return cmd
 }

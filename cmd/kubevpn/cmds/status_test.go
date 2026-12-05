@@ -1,8 +1,12 @@
 package cmds
 
 import (
+	"bytes"
 	"fmt"
+	"strings"
 	"testing"
+
+	"k8s.io/cli-runtime/pkg/printers"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 )
@@ -159,6 +163,47 @@ func TestPrintSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Println(output)
+}
+
+func TestGenSyncMsgMapsSourcesToClonesByPosition(t *testing.T) {
+	tests := []struct {
+		name       string
+		workload   string
+		rules      []*rpc.SyncRule
+		wantNames  []string
+		wantClones []string
+	}{
+		{
+			name: "aligned sources and rules", workload: "a,b", rules: []*rpc.SyncRule{{DstWorkload: "A"}, {DstWorkload: "B"}},
+			wantNames: []string{"a", "b"}, wantClones: []string{"A", "B"},
+		},
+		{
+			name: "mismatched count retains joined compatibility display", workload: "a,b", rules: []*rpc.SyncRule{{DstWorkload: "A"}},
+			wantNames: []string{"a,b"}, wantClones: []string{"A"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			writer := printers.GetNewTabWriter(&output)
+			genSyncMsg(writer, []*rpc.Status{{
+				ConnectionID: "conn", SyncList: []*rpc.Sync{{Namespace: "ns", Workload: tt.workload, SyncthingGUIAddr: "gui", RuleList: tt.rules}},
+			}})
+			if err := writer.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			if len(lines) != len(tt.rules)+1 {
+				t.Fatalf("output lines=%q", lines)
+			}
+			for i := range tt.rules {
+				fields := strings.Fields(lines[i+1])
+				if len(fields) != 6 || fields[2] != tt.wantNames[i] || fields[4] != tt.wantClones[i] {
+					t.Fatalf("rule %d source/clone row=%v, want %s -> %s", i, fields, tt.wantNames[i], tt.wantClones[i])
+				}
+			}
+		})
+	}
 }
 
 func TestPrint(t *testing.T) {

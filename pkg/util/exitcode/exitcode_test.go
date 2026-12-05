@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
 // TestClassify covers the sentinel/apierrors classification used both server-side
@@ -37,6 +38,8 @@ func TestClassify(t *testing.T) {
 
 		{"connection not found", fmt.Errorf("x: %w", config.ErrConnectionNotFound), ConnectionNotFound},
 		{"resource not found", fmt.Errorf("x: %w", config.ErrNotFound), NotFound},
+		{"lifecycle already exists", fmt.Errorf("x: %w", lifecycle.ErrAlreadyExists), AlreadyExists},
+		{"lifecycle resource conflict", fmt.Errorf("x: %w", config.ErrResourceConflict), ResourceConflict},
 
 		{"tun device", fmt.Errorf("x: %w", config.ErrTunDeviceFailed), TunDeviceFailed},
 		{"route setup", fmt.Errorf("x: %w", config.ErrRouteSetupFailed), RouteSetupFailed},

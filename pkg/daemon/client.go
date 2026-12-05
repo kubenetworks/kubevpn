@@ -61,7 +61,18 @@ func GetClient(isSudo bool) (rpc.DaemonClient, error) {
 	return getClientWithContext(context.Background(), isSudo)
 }
 
-func getClientWithContext(ctx context.Context, isSudo bool) (cli rpc.DaemonClient, err error) {
+// GetReadOnlyClient probes and returns an existing daemon without starting,
+// stopping, or retiring it. An outdated daemon is left running and reported as
+// config.ErrDaemonVersionMismatch.
+func GetReadOnlyClient(isSudo bool) (rpc.DaemonClient, error) {
+	return getClientWithMode(context.Background(), isSudo, false)
+}
+
+func getClientWithContext(ctx context.Context, isSudo bool) (rpc.DaemonClient, error) {
+	return getClientWithMode(ctx, isSudo, true)
+}
+
+func getClientWithMode(ctx context.Context, isSudo bool, retireOutdated bool) (cli rpc.DaemonClient, err error) {
 	sockPath := config.GetSockPath(isSudo)
 	if _, err = os.Stat(sockPath); errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: %w", err, config.ErrDaemonNotRunning)
@@ -130,6 +141,9 @@ func getClientWithContext(ctx context.Context, isSudo bool) (cli rpc.DaemonClien
 		return nil, err
 	}
 	if resp.NeedUpgrade {
+		if !retireOutdated {
+			return nil, fmt.Errorf("daemon version is outdated: %w", config.ErrDaemonVersionMismatch)
+		}
 		// Cleanup can tear down multiple live connections, so it gets its own
 		// longer deadline instead of the short health/version probe timeout.
 		quitCtx, cancelQuit := context.WithTimeout(ctx, config.DaemonQuitTimeout)

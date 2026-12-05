@@ -259,14 +259,14 @@ Root Daemon: ds.OwnerID = req.OwnerID → ds.DoConnect (getCIDR → NetworkManag
 
 - **`Connection`** — the shared identity/lifecycle/status surface **both** `*ConnectOptions` and `*DataSession` satisfy. `Server.connections` is typed `[]Connection`.
 - **`DataPlane`** (embeds `Connection`) — root-daemon-only operations: `DoConnect`, `GetLocalTunIP`, `GetAPIServerIPs`, `GetNetworkExtraHost`, `GetLastHeartbeat`. Only `*DataSession` satisfies it.
-- **`ProxyController`** (embeds `Connection`) — user-daemon-only operations: `CreateRemoteInboundPod`, `CreateRemoteSyncRoutes`, `LeaveAllProxyResources`, `LeaveResource`, `SetSync`. Only `*ConnectOptions` satisfies it.
+- **`ProxyController`** (embeds `Connection`) — user-daemon-only operations: `CreateRemoteInboundPod`, `CreateRemoteSyncRoutes`, `LeaveAllProxyResources`, `LeaveResource`, `SetSyncSession`, `RemoveSyncSession`. Only `*ConnectOptions` satisfies it.
 
 This replaced the old single 28-method `Connection` interface, where each type carried stubs for the other plane's methods (e.g. `ConnectOptions.DoConnect` returned an error, `DataSession.CreateRemoteInboundPod` was a no-op) — a wrong-plane call compiled and failed at runtime. Now the type system rejects it at compile time.
 
 **Rules when modifying these interfaces:**
 - Consumers that need plane-specific behavior **type-assert** (`if dp, ok := conn.(handler.DataPlane); ok { ... }`), with a zero-value fallback that preserves the old stub behavior. See `resolveTunIP`, `resolveStatus`, `sort.Connects.Less`, and the disconnect/leave/unsync/proxy handlers in `daemon/action`.
 - Never re-add a "stub" method to satisfy an interface — if only one plane owns an operation, put it on the matching role interface and have callers assert.
-- `GetSync`, `GetSocksListenAddr`, `GetSocksEgress` stay on shared `Connection` because their zero value (`nil`/`""`/`false`) is a meaningful "not applicable on this plane" return, not a stub.
+- `GetSyncSessions` stays on shared `Connection` because its empty-map zero value is a meaningful "not applicable on this plane" return, not a stub. Session mutation stays on `ProxyController`.
 
 ## Integration Testing
 

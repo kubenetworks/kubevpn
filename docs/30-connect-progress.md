@@ -93,8 +93,8 @@ change in exactly one place (`TestEncodeDecodeStep_RoundTrip` pins the round-tri
 The sentinel is meaningful only to the CLI spinner. Every *other* consumer of a step-bearing stream
 strips it via `plog.DecodeStep`, so the raw `\x1f` never leaks:
 
-- `grpcutil.PrintGRPCStream` (the generic plain writer used by the `logs` command, `kubevpn run`'s
-  *container* mode, and the daemon's reconnect-from-persistence path that writes to the log file) decodes
+- `grpcutil.PrintGRPCStream` (the generic plain writer used by `kubevpn run`'s *container* mode and
+  the daemon's reconnect-from-persistence path that writes to the log file) decodes
   each message and writes only the text.
 - `daemon/action/sync.go`'s `CopyAndConvertGRPCStream` callback forwards the message to the CLI
   **with** the sentinel (for spinner rendering) but writes the **decoded** text to the log file.

@@ -15,6 +15,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
 // fakeQuitServer is a minimal rpc.Daemon_QuitServer that captures the messages
@@ -75,6 +76,19 @@ func TestQuit_StepEmittedOnlyByUserDaemon(t *testing.T) {
 		tempPath := tempFile.Name()
 		_ = tempFile.Close()
 		t.Cleanup(func() { _ = os.Remove(tempPath) })
+		referencedFile, err := os.CreateTemp(config.GetTempPath(), "quit-referenced-kubeconfig-*")
+		if err != nil {
+			t.Fatalf("create referenced temporary kubeconfig: %v", err)
+		}
+		referencedPath := referencedFile.Name()
+		_ = referencedFile.Close()
+		t.Cleanup(func() { _ = os.Remove(referencedPath) })
+		state := lifecycle.NewState()
+		tempKey := lifecycle.ResourceKey{Kind: lifecycle.KindTempKubeconfig, ID: referencedPath}
+		state.Resources[tempKey] = &lifecycle.ResourceRecord{
+			Key: tempKey, Scope: lifecycle.ScopeDaemon, Phase: lifecycle.PhaseActive,
+			ObjectRef: lifecycle.ObjectRef{Path: referencedPath},
+		}
 
 		var ran atomic.Bool
 		conn := &handler.ConnectOptions{}
@@ -86,6 +100,10 @@ func TestQuit_StepEmittedOnlyByUserDaemon(t *testing.T) {
 		svr := &Server{
 			IsSudo:  isSudo,
 			LogFile: logFile, registry: connectionRegistry{list: []handler.Connection{conn}},
+			resourceStore: &actionSyncStore{state: state},
+		}
+		if !isSudo {
+			svr.GetClient = func(bool) (rpc.DaemonClient, error) { return finalReviewRootClient(t), nil }
 		}
 		resp := &fakeQuitServer{ctx: context.Background()}
 
@@ -106,6 +124,9 @@ func TestQuit_StepEmittedOnlyByUserDaemon(t *testing.T) {
 		}
 		if !isSudo && !errors.Is(tempErr, os.ErrNotExist) {
 			t.Fatalf("user daemon should clean temporary files, got err=%v", tempErr)
+		}
+		if _, referencedErr := os.Stat(referencedPath); referencedErr != nil {
+			t.Fatalf("referenced temporary kubeconfig must survive quit (isSudo=%t): %v", isSudo, referencedErr)
 		}
 		return strings.Join(resp.sent, "\n"), ran.Load()
 	}

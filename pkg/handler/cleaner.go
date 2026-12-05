@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -13,11 +14,11 @@ import (
 // Cleanup releases DHCP leases, leaves proxy resources, and runs rollback functions.
 // ConnectOptions is always the control-plane (user daemon) session type; Cleanup always
 // runs cleanupControlPlane. Uses the shared SessionBase.cleanup for mutex gating.
-func (c *ConnectOptions) Cleanup(logCtx context.Context) {
+func (c *ConnectOptions) Cleanup(logCtx context.Context) error {
 	if c == nil {
-		return
+		return nil
 	}
-	c.SessionBase.cleanup(logCtx, func(ctx context.Context) error {
+	return c.SessionBase.cleanup(logCtx, func(ctx context.Context) error {
 		return c.cleanupControlPlane(logCtx, ctx)
 	})
 }
@@ -45,17 +46,19 @@ func (c *ConnectOptions) cleanupControlPlane(logCtx context.Context, ctx context
 		return err
 	}
 
-	executeRollbackFuncs(logCtx, c.getRollbackFuncs())
-	return nil
+	return executeRollbackFuncs(logCtx, c.getRollbackFuncs())
 }
 
-// executeRollbackFuncs runs each non-nil rollback function, logging warnings on errors.
-func executeRollbackFuncs(logCtx context.Context, funcs []func() error) {
+// executeRollbackFuncs runs every non-nil rollback function, logging and joining all errors.
+func executeRollbackFuncs(logCtx context.Context, funcs []func() error) error {
+	var errs []error
 	for _, fn := range funcs {
 		if fn != nil {
 			if err := fn(); err != nil {
 				plog.G(logCtx).Warnf("Rollback function error: %v", err)
+				errs = append(errs, err)
 			}
 		}
 	}
+	return errors.Join(errs...)
 }

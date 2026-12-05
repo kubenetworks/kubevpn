@@ -480,6 +480,7 @@ func TestCharacterization_ConnectionUse_Success(t *testing.T) {
 	conn := &handler.ConnectOptions{ConnectionID: "use-gggggggggggg"}
 	svr := &Server{registry: connectionRegistry{list: []handler.Connection{conn},
 		currentID: ""},
+		resourceStore: selectionTestStore(conn),
 	}
 
 	resp, err := svr.ConnectionUse(context.Background(), &rpc.ConnectionUseRequest{
@@ -505,6 +506,7 @@ func TestCharacterization_ConnectionUse_UpdatesCurrentFromExisting(t *testing.T)
 	connB := &handler.ConnectOptions{ConnectionID: "use-b-hhhhhhhhhh"}
 	svr := &Server{registry: connectionRegistry{list: []handler.Connection{connA, connB},
 		currentID: "use-a-hhhhhhhhhh"},
+		resourceStore: selectionTestStore(connA, connB),
 	}
 
 	_, err := svr.ConnectionUse(context.Background(), &rpc.ConnectionUseRequest{
@@ -824,8 +826,8 @@ var (
 // The embed handles: InitClient, DoConnect, Cleanup, Context, AddRollbackFunc,
 // GetConnectionID, GetLocalTunIP, CreateRemoteInboundPod, LeaveAllProxyResources,
 // LeaveResource, ProxyResources, GetFactory, GetClientset, GetManagerNamespace,
-// GetOriginKubeconfigPath, GetSync, SetSync, GetRunningPodList, GetLastHeartbeat,
-// GetTrafficManagerConfigMap.
+// GetOriginKubeconfigPath, GetSyncSessions, SetSyncSession, RemoveSyncSession,
+// GetRunningPodList, GetLastHeartbeat, GetTrafficManagerConfigMap.
 
 // TestC1_Connection_InterfaceAcceptsConcrete verifies that *ConnectOptions still
 // satisfies the Connection interface after the 5 new methods are added.
@@ -893,7 +895,7 @@ current-context: c1-test-context
 	// Call buildConnectionStatus directly with ips=nil (sudo daemon mode — no map lookup).
 	// GetLocalTunIP returns ("", "") for a no-network conn, so tunName will be "".
 	// resolveStatus with ips=nil calls GetLastHeartbeat on conn → returns zero → StatusUnhealthy.
-	status := buildConnectionStatus(conn, nil)
+	status := buildConnectionStatus(conn, nil, nil)
 
 	if status.Namespace != wantNS {
 		t.Errorf("Status.Namespace: expected %q, got %q", wantNS, status.Namespace)
@@ -956,10 +958,11 @@ func TestC1_Connects_Sort_WithAPIServerIPs(t *testing.T) {
 
 func (m *mockConnection) InitClient(f cmdutil.Factory) error  { return nil }
 func (m *mockConnection) DoConnect(ctx context.Context) error { return nil }
-func (m *mockConnection) Cleanup(ctx context.Context) {
+func (m *mockConnection) Cleanup(ctx context.Context) error {
 	if m.ConnectOptions != nil {
-		m.ConnectOptions.Cleanup(ctx)
+		return m.ConnectOptions.Cleanup(ctx)
 	}
+	return nil
 }
 func (m *mockConnection) Context() context.Context { return context.Background() }
 func (m *mockConnection) AddRollbackFunc(f func() error) {
@@ -1008,15 +1011,20 @@ func (m *mockConnection) GetOriginKubeconfigPath() string {
 	}
 	return ""
 }
-func (m *mockConnection) GetSync() *handler.SyncOptions {
+func (m *mockConnection) GetSyncSessions() map[string]*handler.SyncOptions {
 	if m.ConnectOptions != nil {
-		return m.ConnectOptions.GetSync()
+		return m.ConnectOptions.GetSyncSessions()
 	}
-	return nil
+	return map[string]*handler.SyncOptions{}
 }
-func (m *mockConnection) SetSync(s *handler.SyncOptions) {
+func (m *mockConnection) SetSyncSession(id string, s *handler.SyncOptions) {
 	if m.ConnectOptions != nil {
-		m.ConnectOptions.SetSync(s)
+		m.ConnectOptions.SetSyncSession(id, s)
+	}
+}
+func (m *mockConnection) RemoveSyncSession(id string) {
+	if m.ConnectOptions != nil {
+		m.ConnectOptions.RemoveSyncSession(id)
 	}
 }
 func (m *mockConnection) GetRunningPodList(ctx context.Context) ([]v1.Pod, error) { return nil, nil }

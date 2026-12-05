@@ -125,6 +125,40 @@ session status reads. `connectMu` still serializes connect decisions through joi
 cleanup and replacement publication. Retirement by instance cannot erase a newer
 session sharing the same ConnectionID. These boundaries do not merge
 `SessionLifecycle` logging/context teardown with the handler rollback registry.
+A separate Server-level `selectionMu` serializes Store selection persistence plus exact-instance
+runtime selection with graph finalization (`registry.removeByID` plus deterministic replacement
+selection). ConnectionUse, reconnect, new connection publication, startup restore, and replacement
+selection all use the shared `selectConnection` helper. New connection setup first publishes
+membership with `selectCurrent=false`, completes graph Ensure, then selects outside the Manager lock;
+Proxy performs no redundant selection write. Adapter side effects and peer-daemon RPCs run outside
+this gate. If the user Store cannot open, quit still enumerates and independently cleans every
+runtime connection; successful runtime-only removals use the same gate, while failed cleanup
+handles remain registered.
+
+The lifecycle Manager has no global operation lock. Ordinary child Ensure/Observe operations hold
+their Connection's read admission and then one ResourceKey lock; EnsureGraph also holds its graph
+root lock, allowing different Connections and independent session graphs to run concurrently. After
+admission and key acquisition, the complete persisted Owner chain is checked from one fresh Store
+snapshot; any Deleting, CleanupPending, or Removed ancestor rejects the child with
+`ErrParentDeleting`, even when a fresh Manager has no in-memory gate history.
+Disconnect, quit, and Connection replacement close new child admission before joining started
+readers. Connection deletion also publishes Deleting before waiting on the root ResourceKey, joins
+admitted readers before acquiring that root key, then holds exclusive admission and the graph root
+through cleanup. Store updates
+are never held across Adapter/RPC/Kubernetes calls. Creating and adapter-result writebacks compare
+the expected Revision and return `ErrResourceConflict` rather than overwriting newer state. Recover
+re-reads every record immediately before dispatch, and ObserveOnly observation failures retain the
+Active graph while persisting Unhealthy/LastError.
+
+## Persistent lifecycle boundary
+
+Session cancellation is not the resource database. The user daemon persists the Connection graph,
+all per-source SyncSessions, CurrentConnectionID, ObjectRefs, and CleanupPending errors in Store v2;
+root never opens that Store. Restart replays Connection RequestRaw, restores exact selection and sync
+deletion ownership, observes recovered sync graphs as Active/Unhealthy without starting Syncthing,
+and retries pending cleanup without a second control Cleanup call. Legacy DB files are migration
+input only and are not rewritten during ordinary teardown. See
+[57-resource-lifecycle.md](57-resource-lifecycle.md).
 
 ## Cleanup Two-Path Design
 
@@ -134,6 +168,13 @@ Cleanup dispatches by type identity — no flag or nil-check needed:
   `cleanupControlPlane` directly.
 - **`DataSession.Cleanup()`** is always the data-plane path (root daemon). It calls
   `cleanupDataPlane` directly.
+
+User-daemon disconnect does not call either Cleanup directly. `lifecycle.Manager.Delete(Connection)`
+orders child teardown before `RootDataPlane.Delete`; `ConnectionAdapter.Delete` invokes the real
+`ConnectOptions.Cleanup` only when all owned children have converged. The root RPC still invokes
+`DataSession.Cleanup` directly and never opens the user Store. Failed cleanup retains its runtime
+session and Store record for retry; successful graph deletion drops registry references without a
+second Cleanup call.
 
 Both delegate common mechanics (mutex gate, ConfigMapStore stop, 10 s timeout) to
 `SessionBase.cleanup`. Cleanup uses a `cleanupMu sync.Mutex` + `cleanedUp bool` (not `sync.Once`)

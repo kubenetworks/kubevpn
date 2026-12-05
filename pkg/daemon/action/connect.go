@@ -2,6 +2,7 @@ package action
 
 import (
 	"context"
+	"errors"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/grpcutil"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
@@ -12,16 +13,6 @@ import (
 
 // Connect handles the Connect RPC, establishing a VPN tunnel to the cluster.
 func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
-	if !svr.IsSudo && !isConnectionRestore(resp.Context()) {
-		defer func() {
-			if err == nil {
-				if persistErr := svr.OffloadToConfig(); persistErr != nil {
-					plog.G(resp.Context()).Errorf("Failed to persist connections: %v", persistErr)
-				}
-			}
-		}()
-	}
-
 	req, err := resp.Recv()
 	if err != nil {
 		return err
@@ -33,6 +24,11 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 	if !svr.IsSudo {
 		return svr.redirectConnectToSudoDaemon(req, resp, logger)
 	}
+	releaseAdmission, err := svr.admitMutation()
+	if err != nil {
+		return err
+	}
+	defer releaseAdmission()
 
 	// Tag every root-daemon log for this connection with its ID from the moment the request
 	// arrives (the user daemon always forwards it), so the whole lifecycle — idempotency guard,
@@ -53,14 +49,18 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 	if req.ConnectionID != "" {
 		existing, _ := svr.registry.find(req.ConnectionID)
 		if existing != nil {
-			if existing.Context() == nil || existing.Context().Err() == nil {
+			partial := svr.isPartialDataSession(existing)
+			if !partial && (existing.Context() == nil || existing.Context().Err() == nil) {
 				plog.G(ctx).Infof("Data plane already established for connection %s", req.ConnectionID)
 				return resp.Send(&rpc.ConnectResponse{ConnectionID: req.ConnectionID})
 			}
+			// Cleanup is a join barrier; retire the old identity only after it
+			// succeeds so the same instance remains available for an explicit retry.
+			if cleanupErr := existing.Cleanup(context.WithoutCancel(ctx)); cleanupErr != nil {
+				return cleanupErr
+			}
+			svr.clearPartialDataSession(existing)
 			svr.registry.removeInstance(existing)
-			// Cleanup is a join barrier; never wait for network/DNS teardown with
-			// the registry lock held, and never allocate the replacement before it finishes.
-			existing.Cleanup(context.WithoutCancel(ctx))
 		}
 	}
 
@@ -102,7 +102,16 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 	}
 	defer func() {
 		if err != nil {
-			ds.Cleanup(cleanupCtx)
+			cleanupErr := ds.Cleanup(cleanupCtx)
+			if cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+				// DoConnect may have allocated a partial network stack. Keep that
+				// exact instance for cleanup retry instead of allocating a duplicate.
+				if req.ConnectionID != "" {
+					svr.markPartialDataSession(ds)
+					svr.registry.add(ds, false)
+				}
+			}
 			session.Cancel()
 		}
 	}()
@@ -126,4 +135,32 @@ func (svr *Server) Connect(resp rpc.Daemon_ConnectServer) (err error) {
 	}
 	svr.registry.add(ds, false)
 	return nil
+}
+
+func (svr *Server) isPartialDataSession(connection handler.Connection) bool {
+	svr.partialSessionsMu.Lock()
+	defer svr.partialSessionsMu.Unlock()
+	_, ok := svr.partialDataSessions[connection]
+	return ok
+}
+
+func (svr *Server) markPartialDataSession(connection handler.Connection) {
+	svr.partialSessionsMu.Lock()
+	defer svr.partialSessionsMu.Unlock()
+	if svr.partialDataSessions == nil {
+		svr.partialDataSessions = map[handler.Connection]struct{}{}
+	}
+	svr.partialDataSessions[connection] = struct{}{}
+}
+
+func (svr *Server) clearPartialDataSession(connection handler.Connection) {
+	svr.partialSessionsMu.Lock()
+	delete(svr.partialDataSessions, connection)
+	svr.partialSessionsMu.Unlock()
+}
+
+func (svr *Server) clearPartialDataSessions() {
+	svr.partialSessionsMu.Lock()
+	clear(svr.partialDataSessions)
+	svr.partialSessionsMu.Unlock()
 }

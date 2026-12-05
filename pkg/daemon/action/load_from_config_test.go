@@ -15,19 +15,23 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 )
 
-// saveRestoreDB saves the current DB file and restores it (or removes it) after
-// the test. This mirrors the pattern used by the OffloadToConfig tests.
+// saveRestoreDB isolates both persistence files from the developer's real
+// daemon state and restores their original contents after the test.
 func saveRestoreDB(t *testing.T) {
 	t.Helper()
-	dbPath := config.GetDBPath()
-	origData, origErr := os.ReadFile(dbPath)
-	t.Cleanup(func() {
-		if origErr == nil {
-			_ = os.WriteFile(dbPath, origData, 0644)
-		} else {
-			_ = os.Remove(dbPath)
+	for _, path := range []string{config.GetDBPath(), config.GetLifecycleStorePath(), config.GetDBPath() + ".v1.backup"} {
+		origData, origErr := os.ReadFile(path)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("isolate persisted state %s: %v", path, err)
 		}
-	})
+		t.Cleanup(func() {
+			if origErr == nil {
+				_ = os.WriteFile(path, origData, 0600)
+			} else {
+				_ = os.Remove(path)
+			}
+		})
+	}
 }
 
 // writeDBFile writes content to the DB path used by LoadFromConfig.

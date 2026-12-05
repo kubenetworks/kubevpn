@@ -2,6 +2,7 @@ package cmds
 
 import (
 	"context"
+	"errors"
 
 	"github.com/docker/cli/cli/command"
 	"github.com/spf13/cobra"
@@ -13,6 +14,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/run"
 	pkgssh "github.com/wencaiwulue/kubevpn/v2/pkg/ssh"
@@ -113,17 +115,9 @@ func CmdRun(f cmdutil.Factory) *cobra.Command {
 				return err
 			}
 
-			defer func() {
-				for _, function := range options.GetRollbackFuncList() {
-					if function != nil {
-						if err := function(); err != nil {
-							plog.G(context.Background()).Errorf("Rollback failed, error: %s", err.Error())
-						}
-					}
-				}
-			}()
-
-			return options.Main(cmd.Context(), sshConf, conf, hostConfig, imagePullSecretName, managerNamespace)
+			return runWithProcessCleanup(cmd.Context(), options, func() error {
+				return options.Main(cmd.Context(), sshConf, conf, hostConfig, imagePullSecretName, managerNamespace)
+			})
 		},
 	}
 	cmd.Flags().SortFlags = false
@@ -145,4 +139,37 @@ func CmdRun(f cmdutil.Factory) *cobra.Command {
 	handler.AddExtraRoute(cmd.Flags(), &options.ExtraRouteInfo)
 	pkgssh.AddSshFlags(cmd.Flags(), sshConf)
 	return cmd
+}
+
+// runWithProcessCleanup adapts the existing rollback list to one process cleanup.
+// Rollback order and each rollback's --rm/leave/disconnect policy remain unchanged.
+func runWithProcessCleanup(ctx context.Context, options *run.Options, runMain func() error) (runErr error) {
+	process := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: "run"})
+	defer func() {
+		cleanupCtx, cancel := detachedCleanupContext(ctx)
+		defer cancel()
+		cleanupErr := process.Close(cleanupCtx)
+		// SIGINT owns exit code 130. Cleanup failures are logged by the rollback
+		// adapter but must not replace the interrupt's successful command result.
+		if cleanupErr != nil && ctx.Err() == nil {
+			runErr = errors.Join(runErr, cleanupErr)
+		}
+	}()
+
+	if err := process.AddCleanup(func(cleanupCtx context.Context) error {
+		var errs []error
+		for _, function := range options.GetRollbackFuncList() {
+			if function == nil {
+				continue
+			}
+			if err := function(); err != nil {
+				plog.G(cleanupCtx).Errorf("Rollback failed, error: %s", err.Error())
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}); err != nil {
+		return err
+	}
+	return runMain()
 }

@@ -6,9 +6,12 @@
 run it by short name — like an SSH `~/.ssh/config` alias. It also supports a **dependency chain**
 (`Needs`): if cluster A is only reachable through cluster B, `alias A` first runs B, then A.
 
-A companion feature, the `--kubeconfig-json` flag, lets a full kubeconfig be passed *inline* as
-JSON (no file on disk); kubevpn materializes it to a temp file transparently. This is especially
-useful inside alias configs so a self-contained alias needs no separate kubeconfig path.
+Alias YAML also supports `--kubeconfig-json`, which embeds a complete kubeconfig in the alias.
+This syntax is **alias-only**: ordinary commands expose the standard `--kubeconfig` path flag, not
+an inline flag. Before re-executing an alias, kubevpn validates the inline value and materializes
+it to a private temporary file for the child process. `status --alias` uses the same strict parser,
+but resolves the inline kubeconfig entirely in memory because it only queries connection identity;
+it never materializes that inline value to a temporary file.
 
 Entry point: `CmdAlias` (`cmd/kubevpn/cmds/alias.go`). The CLI itself is frozen; this doc describes
 the existing behavior.
@@ -76,41 +79,84 @@ GetConfigs(configs, name)
 
 ## 4. Execution (`CmdAlias.RunE`)
 
-For each resolved `Config` in order:
+Execution has three phases:
 
-1. `ParseArgs(cmd, &conf)` — rewrites `Flags` to handle any inline `--kubeconfig-json` (§5).
-2. Build `exec.Command(self, conf.Flags...)` where `self = os.Executable()` — i.e. **kubevpn
-   re-execs itself** as a child with the alias's flags, wiring through stdio.
-3. Print `Name` / `Description` / `Command`, then `c.Run()`.
-4. Any child error aborts the chain.
+1. Parse every resolved `Config`, including all `Needs` dependencies. If any config is invalid, no
+   child process starts.
+2. After every config parses successfully, call `materializeAliasKubeconfig(conf)` for each config
+   to remove inline kubeconfig syntax and add the resulting standard `--kubeconfig=<path>` argument
+   in the correct argv position (§5).
+3. Execute the materialized configs sequentially with `exec.Command(self, conf.Flags...)`, wiring
+   through stdio and printing `Name` / `Description` / `Command`. Any child error aborts the chain.
 
 So `alias` is a thin orchestrator: it does not embed connect logic, it just shells out to
 `kubevpn <flags>` in the right order.
 
 ## 5. Inline Kubeconfig (`--kubeconfig-json`)
 
-Two code paths materialize an inline JSON kubeconfig to a temp file via
-`util.ConvertToTempKubeconfigFile`:
+`parseAliasKubeconfig` is the shared, alias-only parser. It accepts both
+`--kubeconfig-json=<value>` and two consecutive elements (`--kubeconfig-json`, `<value>`), validates
+the value with `clientcmd.Load`, and returns the remaining flags without mutating the source
+`Config`. A bare `--` ends alias flag processing: it and all following elements are preserved as
+child run arguments, so kubeconfig-looking values after it are not parsed as alias configuration.
+Duplicate or empty inline values, malformed kubeconfigs, and any combination of inline and
+path-based kubeconfig flags before the separator are rejected. Errors identify the alias without
+echoing its inline credentials. Alias names used in materialized paths must be non-empty base names
+without path separators or traversal elements.
 
-- **Normal commands** (`cmd/kubevpn/cmds/root.go`): the `--kubeconfig-json` persistent flag is
-  parsed in the root `PersistentPreRun`; its JSON is written to a temp file and the standard
-  `--kubeconfig` is pointed at it.
-- **Alias** (`ParseArgs` in `status.go`): scans `conf.Flags` for a `--kubeconfig-json=…`, removes
-  it from the slice, writes the JSON to `~/.kubevpn/temp/<AliasName>` (`config.GetTempPath()` +
-  alias name), and appends `--kubeconfig=<that file>`. Naming the temp file by alias keeps each
-  alias's materialized kubeconfig stable and distinct.
+`materializeAliasKubeconfig` writes validated bytes through `util.ConvertToTempKubeconfigFile` to
+`~/.kubevpn/temp/<AliasName>` (`config.GetTempPath()` + alias name), with mode `0600`. It inserts
+`--kubeconfig=<that file>` immediately before the first bare `--`, or at the end when no separator
+exists, so container/run arguments never receive the credential path. Explicit-path writes create a
+private same-directory temporary file, sync and close it, then rename it over the destination rather
+than following a symlink or rewriting an existing inode. Naming the temp file by alias keeps each
+alias's materialized kubeconfig stable and distinct. The printed `Command` contains only this
+materialized path, never the original inline value.
 
-This is what makes an `all-in-one` alias possible — the kubeconfig travels inside the alias config
-itself rather than referencing an external path.
+There is no root-command inline flag or conversion path. This keeps the feature scoped to
+self-contained alias YAML while ordinary commands continue to use `--kubeconfig`.
+
+### Status Resolution Without Materialization
+
+`status --alias <name>` resolves every selected `Config` through `parseAliasKubeconfig` before
+parsing the remaining flags. Inline bytes feed `util.InitFactoryByBytes` directly; path-based
+aliases retain their standard `ConfigFlags` factory. Both forms then use
+`util.ConvertToKubeConfigBytes` to flatten the config and obtain the workload namespace. When SSH
+jump flags are present, `pkg/ssh.SshJumpBytes` rewrites those bytes in memory, and the resulting
+factory is again built with `InitFactoryByBytes`. The SSH tunnel belongs to the individual status
+lookup and is canceled before that lookup returns. Success and validation-failure paths create no
+kubeconfig temporary files.
+
+Connection identity uses the same manager namespace selection as `connect`:
+
+1. An explicit `--manager-namespace` wins and skips detection.
+2. Otherwise `manager.DetectManagerNamespace` looks for an existing manager.
+3. If detection returns no namespace, the workload namespace is the fallback.
+
+The namespace UID used for `ConnectionID` is read from that resolved manager namespace, not
+unconditionally from the workload namespace. This keeps `status --alias` filters aligned with the
+IDs assigned by Connect. Invalid inline input returns the sanitized alias parser error and never
+falls back to `KUBECONFIG`, the default kubeconfig path, or another ambient configuration. Inline
+contents and credentials are not included in status output or validation errors.
+
+### Temporary-file ownership
+
+Alias execution registers every intended materialized path with its ProcessSession before creating
+files, including all `Needs` dependencies. The reference remains live until execution and cleanup
+finish. Startup and user quit remove only unreferenced regular files under the temp directory; root
+quit does not remove user files. The in-memory `status --alias` path creates no such reference or
+file. See [57-resource-lifecycle.md](57-resource-lifecycle.md) for Store and reaper boundaries.
 
 ## 6. Related Files
 
 | File | Purpose |
 |---|---|
 | `cmd/kubevpn/cmds/alias.go` | `CmdAlias`, `ParseAndGet`, `ParseConfig`, `GetConfigs`, `Config` type |
-| `cmd/kubevpn/cmds/status.go` | `ParseArgs`, `parseKubeconfigJson` (inline kubeconfig in alias flags) |
-| `cmd/kubevpn/cmds/root.go` | `--kubeconfig-json` persistent flag + temp-file conversion |
-| `pkg/util/kubeconfig.go` | `ConvertToTempKubeconfigFile` |
+| `cmd/kubevpn/cmds/alias_kubeconfig.go` | Shared alias inline parser and child-process materialization |
+| `cmd/kubevpn/cmds/status.go` | In-memory alias status resolution and manager-derived connection IDs |
+| `cmd/kubevpn/cmds/root.go` | Standard root kubeconfig flags; no inline conversion |
+| `pkg/util/kubeconfig.go` | `ConvertToKubeConfigBytes`, `InitFactoryByBytes`, `ConvertToTempKubeconfigFile` |
+| `pkg/cluster/manager/discovery.go` | Existing traffic-manager namespace detection |
 | `pkg/util/file.go` | `DownloadFileStream` (remote config) |
 | `pkg/config` | `GetConfigFile`, `GetTempPath` |
 

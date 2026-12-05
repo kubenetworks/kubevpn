@@ -1,4 +1,4 @@
-package action
+package logfile
 
 import (
 	"testing"
@@ -38,7 +38,7 @@ func TestMakeLogFilter_LenientSemantics(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := makeLogFilter(tc.req)(tc.line); got != tc.wantKeep {
+			if got := makeLogFilter(tc.req.GetConnectionID(), tc.req.GetTun())(tc.line); got != tc.wantKeep {
 				t.Fatalf("keep=%v want %v for line %q", got, tc.wantKeep, tc.line)
 			}
 		})

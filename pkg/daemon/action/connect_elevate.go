@@ -2,6 +2,7 @@ package action
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -15,8 +16,10 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/cluster/manager"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/grpcutil"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/lifecyclestore"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/localproxy"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
@@ -26,9 +29,81 @@ import (
 const defaultSocksListen = "127.0.0.1:1080"
 
 func (svr *Server) redirectConnectToSudoDaemon(req *rpc.ConnectRequest, resp rpc.Daemon_ConnectServer, logger *log.Logger) (err error) {
+	releaseAdmission, err := svr.admitMutation()
+	if err != nil {
+		return err
+	}
+	defer releaseAdmission()
+	operation, err := svr.ensureControlSession(req, resp, logger)
+	if err != nil {
+		return err
+	}
+	connect, session := operation.connect, operation.session
+	retainingExisting := false
+	defer func() {
+		if err != nil && !retainingExisting {
+			_ = connect.Cleanup(plog.WithLogger(context.Background(), logger))
+			session.Cancel()
+		}
+	}()
+
+	// Preserve the existing decision/publication serialization and root idempotency.
+	svr.connectMu.Lock()
+	defer svr.connectMu.Unlock()
+	existing, _ := svr.registry.find(connect.ConnectionID)
+	if existing != nil {
+		// This temporary session never owned the existing proxy/sync resources.
+		// Even on RPC failure, only retire its SSH tunnel/logger, not control state.
+		retainingExisting = true
+		defer session.Teardown()
+		if err = svr.recoverDataPlane(resp.Context(), req, existing, resp, operation.cli, operation.connResp, operation.connRespMu); err != nil {
+			return err
+		}
+		// The temporary session is torn down on return, so a replacement SOCKS
+		// listener must be owned by the retained control session instead.
+		socksCtx := plog.WithLogger(context.Background(), logger)
+		control, ok := existing.(*handler.ConnectOptions)
+		if !ok {
+			return fmt.Errorf("connection %s is not a control session", existing.GetConnectionID())
+		}
+		previousSocks := control.GetSocksListenAddr()
+		if err = reconcileManagedSocksProxy(socksCtx, existing, req, isConnectionRestore(resp.Context())); err != nil {
+			return err
+		}
+		if previousSocks == "" && control.GetSocksListenAddr() != "" {
+			if err = svr.persistManagedSocksConfiguration(existing); err != nil {
+				control.ReplaceSocksStop(nil)
+				return err
+			}
+		}
+		if err = svr.selectConnection(existing); err != nil {
+			return err
+		}
+		logger.Infof("Connected with cluster")
+		return resp.Send(&rpc.ConnectResponse{ConnectionID: connect.ConnectionID})
+	}
+
+	resources, err := svr.lifecycleResources()
+	if err != nil {
+		return err
+	}
+	record, err := svr.prepareConnectionResource(connect)
+	if err != nil {
+		return err
+	}
+	_, err = resources.Ensure(withControlSessionOperation(session.Ctx, operation), record)
+	if err != nil || isConnectionRestore(resp.Context()) {
+		return err
+	}
+	return svr.selectConnection(connect)
+}
+
+// ensureControlSession performs SSH/kubeconfig resolution, control-client setup,
+// and identity generation without publishing the session or changing root state.
+func (svr *Server) ensureControlSession(req *rpc.ConnectRequest, resp rpc.Daemon_ConnectServer, logger *log.Logger) (operation *controlSessionOperation, err error) {
 	cli, err := svr.GetClient(true)
 	if err != nil {
-		return fmt.Errorf("sudo daemon not start: %w", err)
+		return nil, fmt.Errorf("sudo daemon not start: %w", err)
 	}
 	session := NewSessionLifecycle(logger)
 	reqBytes, _ := proto.Marshal(req)
@@ -52,35 +127,33 @@ func (svr *Server) redirectConnectToSudoDaemon(req *rpc.ConnectRequest, resp rpc
 		session.Teardown()
 		return nil
 	})
+	defer func() {
+		if err != nil {
+			_ = connect.Cleanup(plog.WithLogger(context.Background(), logger))
+			session.Cancel()
+		}
+	}()
 
 	// User daemon (control plane): the kubeconfig feeds the in-process Factory and
 	// is forwarded (as bytes) to the sudo daemon — no temp file needed on this side.
 	// SSH still establishes the tunnel; resolvedBytes point at the local endpoint.
 	resolvedBytes, err := resolveKubeconfigBytes(session.Ctx, req.SshJump, req.KubeconfigBytes, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if sshConf := parseSshFromRPC(req.SshJump); !sshConf.IsEmpty() {
 		connect.SshHosts = sshConf.Host()
 	}
 
-	retainingExisting := false
-	defer func() {
-		if err != nil && !retainingExisting {
-			connect.Cleanup(plog.WithLogger(context.Background(), logger))
-			session.Cancel()
-		}
-	}()
-
-	var connResp grpc.BidiStreamingClient[rpc.ConnectRequest, rpc.ConnectResponse]
-	var connRespMu sync.Mutex
+	connResp := new(grpc.BidiStreamingClient[rpc.ConnectRequest, rpc.ConnectResponse])
+	connRespMu := new(sync.Mutex)
 	go func() {
 		var s rpc.Cancel
 		if recvErr := resp.RecvMsg(&s); recvErr != nil {
 			return
 		}
 		connRespMu.Lock()
-		cr := connResp
+		cr := *connResp
 		connRespMu.Unlock()
 		if cr != nil {
 			_ = cr.SendMsg(&s)
@@ -88,49 +161,39 @@ func (svr *Server) redirectConnectToSudoDaemon(req *rpc.ConnectRequest, resp rpc
 			session.Cancel()
 		}
 	}()
-	err = connect.InitClient(util.InitFactoryByBytes(resolvedBytes, req.Namespace))
-	if err != nil {
-		return err
+	operation = &controlSessionOperation{
+		req: req, resp: resp, logger: logger, cli: cli, session: session, connect: connect,
+		resolvedBytes: resolvedBytes, connResp: connResp, connRespMu: connRespMu,
+	}
+	factory := mutationEvidenceFactory{Factory: util.InitFactoryByBytes(resolvedBytes, req.Namespace), operation: operation}
+	if err = connect.InitClient(factory); err != nil {
+		return nil, err
 	}
 
 	plog.StepTitle(session.Ctx, "Connecting to the cluster ...")
 	if err = svr.detectAndSetManagerNamespace(session.Ctx, req, connect, logger); err != nil {
-		return err
+		return nil, err
 	}
-
 	connect.ConnectionID, err = util.GetConnectionID(context.Background(), connect.K8sClient.GetClientset().CoreV1().Namespaces(), connect.ManagerNamespace)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Tag all downstream logs (forward-to-sudo, health checks) with the connection
 	// ID so concurrent connects can be told apart in the shared user daemon log file.
 	session.Ctx = plog.WithField(session.Ctx, LogFieldConnID, connect.ConnectionID)
+	return operation, nil
+}
 
-	svr.connectMu.Lock()
-	defer svr.connectMu.Unlock()
-	existing, _ := svr.registry.find(connect.ConnectionID)
-	if existing != nil {
-		// This temporary session never owned the existing proxy/sync resources.
-		// Even on RPC failure, only retire its SSH tunnel/logger, not control state.
-		retainingExisting = true
-		defer session.Teardown()
-		if err = svr.recoverDataPlane(resp.Context(), req, existing, resp, cli, &connResp, &connRespMu); err != nil {
-			return err
-		}
-		// The temporary session is torn down on return, so a replacement SOCKS
-		// listener must be owned by the retained control session instead.
-		socksCtx := plog.WithLogger(context.Background(), logger)
-		if err = reconcileManagedSocksProxy(socksCtx, existing, req, isConnectionRestore(resp.Context())); err != nil {
-			return err
-		}
-		svr.registry.use(connect.ConnectionID)
-		logger.Infof("Connected with cluster")
-		return resp.Send(&rpc.ConnectResponse{
-			ConnectionID: connect.ConnectionID,
-		})
+// publishControlSession completes the existing control/root establishment flow
+// and publishes the real control session to the runtime registry.
+func (svr *Server) publishControlSession(ctx context.Context, operation *controlSessionOperation) error {
+	if operation == nil || operation.connect == nil || operation.session == nil || operation.connResp == nil || operation.connRespMu == nil {
+		return errors.New("incomplete control session operation")
 	}
-
-	return svr.forwardConnectToSudo(session.Ctx, req, connect, resp, cli, &connResp, &connRespMu, resolvedBytes, connect.ConnectionID, logger)
+	return svr.forwardConnectToSudo(
+		ctx, operation.req, operation.connect, operation.resp, operation.cli, operation.connResp, operation.connRespMu,
+		operation.resolvedBytes, operation.connect.GetConnectionID(), operation.logger,
+	)
 }
 
 // recoverDataPlane preserves the control session (including its SSH API tunnel)
@@ -261,6 +324,11 @@ func (svr *Server) forwardConnectToSudo(
 	if err != nil {
 		return err
 	}
+	if operation := controlSessionOperationFrom(ctx); operation != nil {
+		// Once the root request is dispatched, a stream failure cannot prove that
+		// no DataSession was established. Retain the idempotent root cleanup ref.
+		operation.markRootDispatched()
+	}
 	err = grpcutil.CopyGRPCStream[rpc.ConnectResponse](cr, resp)
 	if err != nil {
 		return err
@@ -269,7 +337,9 @@ func (svr *Server) forwardConnectToSudo(
 	if resp.Context().Err() != nil {
 		return resp.Context().Err()
 	}
-	svr.registry.add(connect, true)
+	// Publish membership without selecting. The outer connect path persists and
+	// publishes selection only after graph Ensure succeeds.
+	svr.registry.add(connect, false)
 
 	// The listener was bound before any cluster/TUN changes. Publish it only
 	// after the data plane is live; cleanup owns cancellation and listener close.
@@ -339,6 +409,73 @@ func updateManagedSocksRequest(control *handler.ConnectOptions, req *rpc.Connect
 	}
 	control.SetRequestRaw(raw)
 	return nil
+}
+
+func (svr *Server) persistManagedSocksConfiguration(existing handler.Connection) error {
+	control, ok := existing.(*handler.ConnectOptions)
+	if !ok {
+		return fmt.Errorf("connection %s is not a control session", existing.GetConnectionID())
+	}
+	if svr.resourceStore == nil {
+		return errors.New("connection lifecycle store is not initialized")
+	}
+	connectionKey := lifecycle.ResourceKey{Kind: lifecycle.KindConnection, ID: control.GetConnectionID()}
+	dataPlaneKey := lifecycle.ResourceKey{Kind: lifecycle.KindDataPlane, ID: control.GetConnectionID()}
+	socksKey := lifecycle.ResourceKey{Kind: lifecycle.KindManagedSOCKS, ID: control.GetConnectionID()}
+	snapshot := svr.resourceStore.Snapshot()
+	connectionRecord := snapshot.Resources[connectionKey]
+	if connectionRecord == nil || connectionRecord.Phase == lifecycle.PhaseRemoved {
+		return fmt.Errorf("persist SOCKS for connection %s: %w", connectionKey.ID, config.ErrConnectionNotFound)
+	}
+	var payload lifecyclestore.ConnectionPayload
+	if len(connectionRecord.DomainRef.Payload) != 0 {
+		if err := json.Unmarshal(connectionRecord.DomainRef.Payload, &payload); err != nil {
+			return fmt.Errorf("decode connection payload for SOCKS: %w", err)
+		}
+	}
+	payload.RequestRaw = control.GetRequestRaw()
+	payload.ConnectionID = control.GetConnectionID()
+	payload.ManagerNamespace = control.GetManagerNamespace()
+	payload.WorkloadNamespace = control.GetWorkloadNamespace()
+	payload.OriginKubeconfigPath = control.GetOriginKubeconfigPath()
+	payload.OwnerID = control.GetOwnerID()
+	connectionRaw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	socksRaw, err := json.Marshal(lifecyclestore.SocksPayload{SocksListenAddr: control.GetSocksListenAddr(), SocksEgress: control.GetSocksEgress()})
+	if err != nil {
+		return err
+	}
+	expectedConnectionRevision := connectionRecord.Revision
+	var expectedSocksRevision uint64
+	existingSocks := snapshot.Resources[socksKey]
+	if existingSocks != nil {
+		expectedSocksRevision = existingSocks.Revision
+	}
+	return svr.resourceStore.Update(func(state *lifecycle.State) error {
+		connection := state.Resources[connectionKey]
+		if connection == nil || connection.Revision != expectedConnectionRevision {
+			return fmt.Errorf("persist SOCKS connection revision: %w", lifecycle.ErrResourceConflict)
+		}
+		socks := state.Resources[socksKey]
+		if existingSocks == nil && socks != nil || existingSocks != nil && (socks == nil || socks.Revision != expectedSocksRevision) {
+			return fmt.Errorf("persist SOCKS child revision: %w", lifecycle.ErrResourceConflict)
+		}
+		connection.DomainRef = lifecycle.DomainRef{Type: "connection", Version: 1, Payload: connectionRaw}
+		connection.Revision++
+		requires := []lifecycle.ResourceKey{}
+		if state.Resources[dataPlaneKey] != nil {
+			requires = append(requires, dataPlaneKey)
+		}
+		state.Resources[socksKey] = &lifecycle.ResourceRecord{
+			Key: socksKey, Scope: lifecycle.ScopeDaemon, Owner: &connectionKey, Requires: requires,
+			Phase: lifecycle.PhaseActive, Health: lifecycle.HealthHealthy, RecoveryPolicy: lifecycle.Recreate,
+			Revision: expectedSocksRevision + 1, ObjectRef: lifecycle.ObjectRef{Name: control.GetSocksListenAddr()},
+			DomainRef: lifecycle.DomainRef{Type: "socks", Version: 1, Payload: socksRaw},
+		}
+		return nil
+	})
 }
 
 func prepareManagedSocksProxyForConnect(ctx context.Context, connect *handler.ConnectOptions, req *rpc.ConnectRequest, restore bool) (*preparedSocksProxy, error) {

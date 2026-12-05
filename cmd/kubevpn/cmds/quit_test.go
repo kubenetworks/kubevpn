@@ -46,3 +46,12 @@ func TestNormalizeQuitErrorPreservesFailures(t *testing.T) {
 		t.Fatalf("cleanup error = %v", err)
 	}
 }
+
+func TestNormalizeQuitErrorDoesNotEraseCleanupFailureWithUnavailable(t *testing.T) {
+	cleanupErr := errors.New("connection cleanup failed")
+	unavailable := status.Error(codes.Unavailable, "daemon exited before closing stream")
+	err := normalizeQuitError(errors.Join(cleanupErr, unavailable))
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("normalized error = %v, want cleanup failure", err)
+	}
+}

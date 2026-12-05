@@ -6,6 +6,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// FieldConnID is the context field key for the VPN connection ID. The server log format renders
+// it as "connID=xxxx", and log readers use the same key for whole-token connection filtering.
+const FieldConnID = "connID"
+
 // FieldTun is the context field key for the TUN device name. Set on the data-plane context by the
 // core TunHandler; the server log format renders it as a "tun=utunX" field (via GenStr), which lets
 // `kubevpn logs --tun utunX` filter a connection's data-plane lines out of the shared log file.

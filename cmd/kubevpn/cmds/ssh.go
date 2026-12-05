@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/containerd/containerd/platforms"
 	"github.com/google/uuid"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	pkgssh "github.com/wencaiwulue/kubevpn/v2/pkg/ssh"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
@@ -76,6 +78,21 @@ func CmdSSH(cmdutil.Factory) *cobra.Command {
 				return fmt.Errorf("terminal get size: %s", err)
 			}
 			sessionID := uuid.NewString()
+			process := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: sessionID})
+			defer func() {
+				cleanupCtx, cancel := detachedCleanupContext(cmd.Context())
+				defer cancel()
+				if err := process.Close(cleanupCtx); err != nil {
+					plog.G(cleanupCtx).Errorf("ssh cleanup failed: %v", err)
+				}
+			}()
+
+			// Registered first so terminal restoration runs after both WebSockets close.
+			terminalOwner := newSSHTerminalLifecycle(fd, terminal.MakeRaw, terminal.Restore)
+			if err = registerSSHTerminalCleanup(process, terminalOwner.restore); err != nil {
+				return fmt.Errorf("register terminal cleanup: %w", err)
+			}
+
 			ssh := handler.Ssh{
 				Config:    *sshConf,
 				ExtraCIDR: extraCIDR,
@@ -98,11 +115,13 @@ func CmdSSH(cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer conn.Close()
+			if err = registerSSHConnectionCleanup(process, "main", conn); err != nil {
+				return fmt.Errorf("register websocket cleanup: %w", err)
+			}
 
 			errChan := make(chan error, 3)
 			go func() {
-				errChan <- monitorSize(cmd.Context(), sessionID)
+				errChan <- monitorSize(cmd.Context(), sessionID, process)
 			}()
 
 			readyCtx, cancelFunc := context.WithCancel(cmd.Context())
@@ -113,15 +132,15 @@ func CmdSSH(cmdutil.Factory) *cobra.Command {
 				}
 				return isReady
 			}
-			var state *terminal.State
 			go func() {
 				select {
 				case <-cmd.Context().Done():
 					return
 				case <-readyCtx.Done():
 				}
-				if state, err = terminal.MakeRaw(fd); err != nil {
-					plog.G(context.Background()).Errorf("terminal make raw: %s", err)
+				if rawErr := terminalOwner.makeRaw(); rawErr != nil {
+					plog.G(context.Background()).Errorf("terminal make raw: %s", rawErr)
+					return
 				}
 			}()
 
@@ -132,12 +151,6 @@ func CmdSSH(cmdutil.Factory) *cobra.Command {
 			go func() {
 				_, err := io.Copy(io.MultiWriter(os.Stdout, util.NewWriter(checker)), conn)
 				errChan <- err
-			}()
-
-			defer func() {
-				if state != nil {
-					terminal.Restore(fd, state)
-				}
 			}()
 
 			select {
@@ -155,7 +168,61 @@ func CmdSSH(cmdutil.Factory) *cobra.Command {
 	return cmd
 }
 
-func monitorSize(ctx context.Context, sessionID string) error {
+// sshTerminalLifecycle serializes raw-mode entry with shutdown. The mutex is
+// intentionally held across MakeRaw so restore either prevents raw entry or
+// waits for the resulting state and restores it exactly once.
+type sshTerminalLifecycle struct {
+	fd        int
+	makeRawFn func(int) (*terminal.State, error)
+	restoreFn func(int, *terminal.State) error
+
+	mu      sync.Mutex
+	closing bool
+	state   *terminal.State
+}
+
+func newSSHTerminalLifecycle(fd int, makeRaw func(int) (*terminal.State, error), restore func(int, *terminal.State) error) *sshTerminalLifecycle {
+	return &sshTerminalLifecycle{fd: fd, makeRawFn: makeRaw, restoreFn: restore}
+}
+
+func (t *sshTerminalLifecycle) makeRaw() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return nil
+	}
+	state, err := t.makeRawFn(t.fd)
+	if err != nil {
+		return err
+	}
+	t.state = state
+	return nil
+}
+
+func (t *sshTerminalLifecycle) restore() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closing = true
+	if t.state == nil {
+		return nil
+	}
+	return t.restoreFn(t.fd, t.state)
+}
+
+func registerSSHTerminalCleanup(process *lifecycle.ProcessSession, restore func() error) error {
+	return process.AddCleanup(func(context.Context) error { return restore() })
+}
+
+func registerSSHConnectionCleanup(process *lifecycle.ProcessSession, name string, conn io.Closer) error {
+	return process.AddCleanup(func(context.Context) error {
+		if err := conn.Close(); err != nil {
+			return fmt.Errorf("close %s websocket: %w", name, err)
+		}
+		return nil
+	})
+}
+
+func monitorSize(ctx context.Context, sessionID string, process *lifecycle.ProcessSession) error {
 	conn := daemon.GetTCPClient(true)
 	if conn == nil {
 		return fmt.Errorf("conn is nil")
@@ -180,6 +247,9 @@ func monitorSize(ctx context.Context, sessionID string) error {
 	client, err := websocket.NewClient(config, conn)
 	if err != nil {
 		return err
+	}
+	if err = registerSSHConnectionCleanup(process, "resize", client); err != nil {
+		return fmt.Errorf("register resize websocket cleanup: %w", err)
 	}
 	encoder := json.NewEncoder(client)
 	for ctx.Err() == nil {

@@ -50,7 +50,10 @@ type terminalTestSession struct {
 }
 
 func (s *terminalTestSession) Context() context.Context { return s.ctx }
-func (s *terminalTestSession) Cleanup(context.Context)  { s.cleaned.Add(1) }
+func (s *terminalTestSession) Cleanup(context.Context) error {
+	s.cleaned.Add(1)
+	return nil
+}
 
 func TestConnect_TerminalSessionDoesNotReportSuccess(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

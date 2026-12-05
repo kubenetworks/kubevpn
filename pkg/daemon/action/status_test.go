@@ -137,7 +137,7 @@ current-context: test-context
 
 	conn := handler.NewConnectOptionsForTest(factory, tmpKubeconfig, "default")
 
-	status := buildConnectionStatus(conn, nil)
+	status := buildConnectionStatus(conn, nil, nil)
 	if status == nil {
 		t.Fatal("buildConnectionStatus returned nil")
 	}
@@ -192,7 +192,7 @@ current-context: prod-context
 
 	conn := handler.NewConnectOptionsForTest(factory, tmpKubeconfig, "kube-system")
 
-	status := buildConnectionStatus(conn, nil)
+	status := buildConnectionStatus(conn, nil, nil)
 	if status.Cluster != "prod-cluster" {
 		t.Errorf("expected cluster 'prod-cluster', got %q", status.Cluster)
 	}
@@ -207,6 +207,7 @@ current-context: prod-context
 type statusSnapshotConnection struct {
 	*handler.ConnectOptions
 	envoy string
+	syncs []handler.SyncStatus
 }
 
 func (c statusSnapshotConnection) GetClusterName() string { return "cluster" }
@@ -215,7 +216,7 @@ func (c statusSnapshotConnection) GetOriginKubeconfigPath() string {
 }
 
 func (c statusSnapshotConnection) StatusSnapshot(context.Context) (handler.SessionStatus, error) {
-	return handler.SessionStatus{Envoy: c.envoy}, nil
+	return handler.SessionStatus{Envoy: c.envoy, Syncs: c.syncs}, nil
 }
 
 func TestBuildProxyAndSyncStatus_UsesDesiredVirtuals(t *testing.T) {
@@ -259,5 +260,47 @@ func TestBuildProxyAndSyncStatus_SyncRouteIsNotCurrentDevice(t *testing.T) {
 	}
 	if len(proxies) != 1 || len(proxies[0].RuleList) != 1 || proxies[0].RuleList[0].CurrentDevice {
 		t.Fatalf("sync clone route must not be reported as the current device: %+v", proxies)
+	}
+}
+
+func TestBuildProxyAndSyncStatus_EmitsEverySyncSession(t *testing.T) {
+	conn := statusSnapshotConnection{
+		ConnectOptions: &handler.ConnectOptions{
+			ConnectionID: "connection", WorkloadNamespace: "work", OriginKubeconfigPath: "/config",
+		},
+		syncs: []handler.SyncStatus{
+			{
+				Workloads: []string{"deployments/a"}, Headers: map[string]string{"user": "alice"},
+				TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"}, SyncthingGUIAddr: "127.0.0.1:8384",
+			},
+			{
+				Workloads: []string{"deployments/b", "deployments/c"}, Headers: map[string]string{"user": "bob"},
+				TargetWorkloadNames: map[string]string{"deployments/b": "deployments/b-sync", "deployments/c": "deployments/c-sync"}, SyncthingGUIAddr: "127.0.0.1:8385",
+			},
+		},
+	}
+	_, syncs, err := buildProxyAndSyncStatus(context.Background(), conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syncs) != 2 {
+		t.Fatalf("sync entries=%d, want one per session: %+v", len(syncs), syncs)
+	}
+	if syncs[0].Workload != "deployments/a" || syncs[0].SyncthingGUIAddr != "127.0.0.1:8384" || len(syncs[0].RuleList) != 1 || syncs[0].RuleList[0].DstWorkload != "deployments/a-sync" || syncs[0].RuleList[0].Headers["user"] != "alice" {
+		t.Fatalf("first session=%+v", syncs[0])
+	}
+	if syncs[1].Workload != "deployments/b,deployments/c" || syncs[1].SyncthingGUIAddr != "127.0.0.1:8385" || len(syncs[1].RuleList) != 2 {
+		t.Fatalf("second session=%+v", syncs[1])
+	}
+	if syncs[1].RuleList[0].DstWorkload != "deployments/b-sync" || syncs[1].RuleList[1].DstWorkload != "deployments/c-sync" {
+		t.Fatalf("source/clone mappings=%+v", syncs[1].RuleList)
+	}
+	for i, sync := range syncs {
+		if sync.ConnectionID != "connection" || sync.Namespace != "work" || sync.Cluster != "cluster" || sync.Kubeconfig != "" {
+			t.Fatalf("sync[%d] identity=%+v", i, sync)
+		}
+		if sync.RuleList[0].Headers["user"] != []string{"alice", "bob"}[i] {
+			t.Fatalf("sync[%d] headers=%+v", i, sync.RuleList[0].Headers)
+		}
 	}
 }

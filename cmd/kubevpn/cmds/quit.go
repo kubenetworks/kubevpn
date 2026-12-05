@@ -55,12 +55,30 @@ func quitDaemons(ctx context.Context, quitFunc func(context.Context, bool) error
 }
 
 func normalizeQuitError(err error) error {
-	if status.Code(err) == codes.Unavailable {
-		// A quit daemon may exit before closing its response stream. An already
-		// unreachable daemon also satisfies the requested terminal state.
+	if err == nil {
 		return nil
 	}
-	return err
+	if status.Code(err) != codes.Unavailable {
+		return err
+	}
+	// A joined cleanup error can inherit Unavailable through gRPC's error
+	// inspection. Normalize each branch so transport shutdown never erases a
+	// real cleanup failure.
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		normalized := make([]error, 0, len(joined.Unwrap()))
+		for _, child := range joined.Unwrap() {
+			if childErr := normalizeQuitError(child); childErr != nil {
+				normalized = append(normalized, childErr)
+			}
+		}
+		return errors.Join(normalized...)
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok && wrapped.Unwrap() != nil {
+		return normalizeQuitError(wrapped.Unwrap())
+	}
+	// A quit daemon may exit before closing its response stream. An already
+	// unreachable daemon also satisfies the requested terminal state.
+	return nil
 }
 
 func quit(ctx context.Context, isSudo bool) error {

@@ -45,6 +45,7 @@ type SyncOptions struct {
     WorkloadNamespace     string
     Headers               map[string]string
     Workloads             []string
+    RequestWorkloads      []string
     TargetContainer       string
     TargetImage           string
     TargetWorkloadNames   map[string]string // original → clone name
@@ -53,7 +54,7 @@ type SyncOptions struct {
 }
 ```
 
-`SyncOptions` adapts the daemon session to `internal/syncworkload.Runtime`. The runtime owns cloned workloads, local Syncthing clients, and Pod IP trackers. The outer `ProxyController` owns manager route creation/removal. `TargetWorkloadNames` is copied back after `DoSync`, including on failure, and `GetSyncthingGUIAddr` reads runtime status.
+`SyncOptions` adapts one daemon-managed source session to `internal/syncworkload.Runtime`. Each session has exactly one canonical source workload; the `Workloads` slice retains the existing runtime/CLI shape but contains only that source. `RequestWorkloads` preserves the corresponding user-requested resource spelling solely for status presentation, so canonical identity and clone lookups never rewrite the public alias. Only a genuinely new session initializes this display identity from the current request before publication. Rebuilding a runtime for an existing non-Removed record inherits the per-source payload instead, and successful reconstruction atomically replaces the public options pointer. Canonical-equivalent retries never replace the published display identity, and payload creation copies the same identity so status, Store, and unsync stay consistent. Recovery constructs fresh options from each per-source payload under the same admission lock used by Sync, never mutates an already published options object, and atomically publishes the replacement. `TargetWorkloadNames` remains keyed by the canonical source. The runtime owns the cloned workload, local Syncthing client, and Pod IP tracker. The outer `ProxyController` owns manager route creation/removal. `TargetWorkloadNames` is copied back after `DoSync`, including on failure, and `GetSyncthingGUIAddr` reads runtime status.
 
 The manager namespace is already resolved by the outer Connect. Sync does not start another connection and therefore does not propagate a separate manager namespace into the clone.
 
@@ -64,7 +65,7 @@ The manager namespace is already resolved by the outer Connect. Sync does not st
 1. Resolve the top-level owner (Deployment/StatefulSet) of the source workload.
 2. Deep-copy the object, force one replica, and clear resource version, UID, status, and managed fields.
 3. Name it `{original}-sync-{uuid[:5]}`.
-4. Give it unique labels: `manage-by`, `owner-ref`, and `origin-workload`; use those labels for the clone selector.
+4. Give it unique labels: `manage-by`, `owner-ref`, and `origin-workload`; use those labels for the clone selector. New clones also carry `kubevpn.io/connection-id`, `kubevpn.io/sync-session-id`, and `kubevpn.io/owner-id` on both the cloned controller and Pod template so orphan ownership is explicit.
 5. Reject hostNetwork or legacy sidecar-injected sources before creating the clone.
 
 ### 4.2 Pod template modifications
@@ -73,6 +74,7 @@ The manager namespace is already resolved by the outer Connect. Sync does not st
 - Optionally replace the target image.
 - When `LocalDir` is set, mount the shared directory, replace the application command with `tail -f /dev/null`, and remove health probes.
 - Add only `genSyncthingContainer`. Do not add VPN/Envoy containers, kubeconfig annotations, DownwardAPI kubeconfig volumes, or lifecycle networking hooks.
+- Pod selectors use only the generated labels `config.ManageBy`, `owner-ref`, and `origin-workload`, constructed by `syncworkload.GeneratedPodLabels`. Source-only labels may remain on the cloned controller but are never included in Runtime readiness/IP tracking or adoption observation selectors.
 
 ### 4.3 Declarative sync routes
 
@@ -110,7 +112,7 @@ After the clone pod is ready, the runtime:
 
 ## 6. Cleanup
 
-Cleanup is deliberately ordered:
+Cleanup is deliberately ordered. The daemon `ResourceManager` selects only the requested `SyncSession` graphs (by canonical source or clone name), and the separate route, clone, and session adapters execute the same domain stages without invoking the old all-in-one cleanup once per resource:
 
 1. Map requested clone names back to their source workloads (or select all sources).
 2. Remove the source sync rules through the outer `ProxyController` and OwnerID.
@@ -123,12 +125,20 @@ If route removal fails, the clone is preserved for retry and no stale route is d
 ## 7. Daemon RPC Flow
 
 1. Receive `SyncRequest` and establish the normal outer Connect.
-2. Initialize `SyncOptions` and create/wait for clones and local Syncthing clients.
-3. Build `handler.SyncRoute` values from `Workloads` and `TargetWorkloadNames`.
-4. Call `ProxyController.CreateRemoteSyncRoutes`; the manager resolves workload selectors and writes declarative sync rules.
-5. Refresh the ConfigMap cache and attach `SyncOptions` to the control session for status and cleanup.
+2. For each requested workload independently, resolve its canonical source and UID using an in-memory factory explicitly set to `SyncRequest.Namespace` (not the retained connection's possibly different workload namespace), then derive `StableID(ConnectionID, canonicalSource)`. An active duplicate returns `AlreadyExists` (exit code 53); the same name with a different UID returns `ResourceConflict` (54).
+3. Build a per-source graph: daemon `SyncSession`, cluster `SyncClone`, and cluster `SyncRoute`. The route requires the data plane, resolved traffic manager, and clone. `EnsureGraph` creates the clone and local workers, publishes the route, and finally activates the session. Retrying a pending operation reuses its existing runtime and parent, carries forward nonzero ObjectRefs, and observes clone UID/readiness before adoption; transient observation failures remain retryable and never call the fresh-clone path.
+4. Register that source's `SyncOptions` only after the whole graph succeeds. Continue processing later sources and join errors. If A succeeds and B fails, A remains active; B retains `CleanupPending` and any real clone `ObjectRef` for selective retry/cleanup.
+5. `Unsync` resolves source or clone selectors to session IDs, calls `Delete` only for those graphs, and removes runtime/session metadata only after successful deletion. Literal original/canonical/clone matching runs first; an unmatched selector is then canonicalized through the same RESTMapper-based source resolution as Sync and matched against `payload.Source`. Canonical fallback groups candidates by each payload's `WorkloadNamespace` (using the connection namespace only for legacy empty values), so an object with the same name in another namespace cannot authorize or block deletion. Every accepted canonical-equivalent alias can therefore select the same session without changing its single display value. Unknown selectors remain no-ops, while conflicts and deletion failures remain errors. Initial selection is only a hint: each deletion acquires the same per-session admission lock used by Sync and Recovery, re-reads and revalidates the current Store, then performs graph deletion and public/runtime removal before releasing the lock. This prevents deletion/publication interleaving and stale recovery resurrection. Unselected sessions and their workers are untouched. Missing route/clone/worker deletion hooks are explicit errors that leave `CleanupPending` and metadata intact; domain NotFound results are converted to success.
 
 The public `SyncRequest` and CLI flags are unchanged. `InjectRequest.SyncRoutes` is an internal manager API and cannot be mixed with ordinary `Workloads` in one request.
+
+After connection replay, daemon recovery loads and validates the complete Schema v2 lifecycle store before reconstructing each non-Removed `SyncSession`. The initial snapshot only enumerates candidates: after acquiring each session's admission lock, recovery re-reads the current session, payload, and clone, skips missing/Removed records, and publishes only when runtime is still absent. It restores the canonical source→clone mapping, explicit in-memory Kubernetes Factory/clientset, route controller, `ObjectRef`, and session context needed for status and deletion. Each runtime starts with an empty target map and adopts only its own canonical SyncClone or normalized CloneRef. Legacy payloads repeat all historical sources and targets, so neither those shared maps nor their multi-source Workloads lists are used to select another session during unsync. A legacy CloneRef.Name containing `resource/name` is treated as the canonical path rather than prefixed again.
+
+Active clone and route records are observed without `Ensure`; no Syncthing worker is started, so recovered sessions remain `Active/Unhealthy` rather than being deleted or falsely reported healthy. One recovery deadline covers the entire clone observation: discovery, object retrieval, and a single Pod List all honor the same context through a context-aware workload getter. Startup never enters the creation-time 60-minute WaitPodReady loop while the persistence lock is held. Other workload callers retain the original getter wrapper, and ordinary sync creation/adoption retains its readiness wait. Observation failure preserves the Active graph and its deletion reference. Legacy clones without ownership labels are adopted only through their exact persisted `ObjectRef`; startup never infers ownership from a clone name or source label.
+
+A non-Active session graph is retried from its session root, preserving route→clone→worker cleanup order. Successful recovery removes only that session's runtime metadata; failures retain `CleanupPending` and its `SyncOptions`. Route Ensure retains a stable nonzero `ObjectRef` even when publication fails after its side effect, preventing a restart from losing route deletion ownership. A store/migration/runtime reconstruction failure skips sync recovery, legacy-source writes, and root orphan reconciliation. Syncthing worker recovery remains intentionally deferred.
+
+Disconnect deletes the Connection graph through `lifecycle.Manager`; it does not iterate sessions through a separate all-in-one `SyncOptions.Cleanup` bridge. Graph adapters remove routes and clones, stop only their own workers, and retain failed retry state. `ConnectionAdapter.Delete` invokes control Cleanup once only after all owned children converge; independent cleanup errors are joined without erasing successful sibling progress.
 
 ## 8. Related Files
 
@@ -142,6 +152,9 @@ The public `SyncRequest` and CLI flags are unchanged. `InjectRequest.SyncRoutes`
 | `pkg/controlplane/virtual.go` | Declarative `SyncTarget` model |
 | `pkg/xds/attachment_publisher.go` | Clone endpoint resolution in derived Virtuals |
 | `pkg/xds/inject_service.go` | Internal SyncRoute admission |
-| `pkg/daemon/action/sync.go` | Outer Connect → clone → route orchestration |
+| `pkg/daemon/action/sync.go` | Outer Connect and per-source Sync RPC iteration |
+| `pkg/daemon/action/sync_resources.go` | Sync admission, graph construction, domain hooks, and runtime ownership |
+| `pkg/daemon/resourceadapter/sync.go` | Independent SyncSession, SyncClone, and SyncRoute lifecycle adapters |
 | `docs/23-syncthing-file-sync.md` | Syncthing library integration |
 | `docs/55-node-hosted-agent.md` | Node-boundary attachment architecture |
+| `docs/57-resource-lifecycle.md` | Store v2, graph ownership, recovery, cleanup and acceptance |

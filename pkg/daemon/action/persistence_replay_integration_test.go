@@ -8,14 +8,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
-	"time"
 
 	"google.golang.org/protobuf/proto"
-	"sigs.k8s.io/yaml"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
@@ -57,7 +56,7 @@ func TestPersistence_LegacyJSONRealGRPCReplay(t *testing.T) {
 	if req.OwnerID != "disk-owner" || req.Namespace != "work" || req.ManagerNamespace != "manager" || req.KubeconfigBytes != "original-kubeconfig" || req.Image != "image:v1" || req.OriginKubeconfigPath != "/old/config" {
 		t.Fatalf("legacy replay changed request: %v", req)
 	}
-	// Existing replay only restores Connect, not sync resources or DTO-only options.
+	// Replay does not synthesize request fields or start legacy sync runtime state.
 	if req.EnableSocks || req.ConnectionID != "" {
 		t.Fatal("replay synthesized fields absent from RequestRaw")
 	}
@@ -79,7 +78,7 @@ func TestPersistence_FutureSchemaVersionFailsClosed(t *testing.T) {
 	}
 }
 
-func TestPersistence_PartialRestoreSkipsOrphanReconcile(t *testing.T) {
+func TestPersistence_InvalidLegacyGraphSkipsReplayAndOrphanReconcile(t *testing.T) {
 	saveRestoreDB(t)
 	original := []byte(`{"SecondaryConnect":[{"RequestRaw":"/w=="},` + legacyConnectionJSON + `]}`)
 	writeDBFile(t, original)
@@ -93,8 +92,8 @@ func TestPersistence_PartialRestoreSkipsOrphanReconcile(t *testing.T) {
 
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
-	if len(peer.requests) != 1 {
-		t.Fatalf("valid record should still replay, got %d requests", len(peer.requests))
+	if len(peer.requests) != 0 {
+		t.Fatalf("invalid legacy graph replayed %d requests instead of failing closed", len(peer.requests))
 	}
 	if peer.disconnectCalls != 0 {
 		t.Fatalf("partial restore triggered %d orphan disconnects", peer.disconnectCalls)
@@ -105,86 +104,241 @@ func TestPersistence_PartialRestoreSkipsOrphanReconcile(t *testing.T) {
 	}
 }
 
-type blockingRestorePeer struct {
+type metadataRestorePeer struct {
 	rpc.UnimplementedDaemonServer
-	svr           *Server
-	secondStarted chan struct{}
-	releaseSecond chan struct{}
+	svr *Server
 }
 
-func (p *blockingRestorePeer) Connect(stream rpc.Daemon_ConnectServer) error {
+func (p *metadataRestorePeer) Connect(stream rpc.Daemon_ConnectServer) error {
 	req, err := stream.Recv()
 	if err != nil {
 		return err
-	}
-	if req.GetConnectionID() == "b" {
-		close(p.secondStarted)
-		<-p.releaseSecond
 	}
 	raw, err := proto.Marshal(req)
 	if err != nil {
 		return err
 	}
-	p.svr.registry.add(&handler.ConnectOptions{ConnectionID: req.GetConnectionID(), RequestRaw: raw}, true)
-	return stream.Send(&rpc.ConnectResponse{ConnectionID: req.GetConnectionID()})
+	p.svr.registry.add(&handler.ConnectOptions{
+		ConnectionID: req.ConnectionID, RequestRaw: raw, ManagerNamespace: "manager", WorkloadNamespace: "work", OwnerID: req.OwnerID,
+	}, true)
+	return stream.Send(&rpc.ConnectResponse{ConnectionID: req.ConnectionID})
 }
 
-func (p *blockingRestorePeer) Status(context.Context, *rpc.StatusRequest) (*rpc.StatusResponse, error) {
+func (p *metadataRestorePeer) Status(context.Context, *rpc.StatusRequest) (*rpc.StatusResponse, error) {
 	return &rpc.StatusResponse{}, nil
 }
 
-func TestPersistence_ExternalWriteWaitsForCompleteRestore(t *testing.T) {
+func TestPersistence_SyncSessionsSurviveStoreMigration(t *testing.T) {
 	saveRestoreDB(t)
-	peer := &blockingRestorePeer{secondStarted: make(chan struct{}), releaseSecond: make(chan struct{})}
-	log := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "restore-lock.log")}
-	defer log.Close()
-	svr := &Server{LogFile: log}
-	peer.svr = svr
-	client := recoveryGRPCClient(t, peer)
-	svr.GetClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
-	conf := &Config{SchemaVersion: currentConfigSchemaVersion, SecondaryConnect: []*connectionRecord{
-		{RequestRaw: mustMarshalConnectRequest(&rpc.ConnectRequest{Namespace: "a", ConnectionID: "a"})},
-		{RequestRaw: mustMarshalConnectRequest(&rpc.ConnectRequest{Namespace: "b", ConnectionID: "b"})},
-	}}
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: "conn", Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: actionSyncKubeconfig})
+	sessionA := &syncRecord{
+		SessionID: "session-a", WorkloadNamespace: "work", ManagerNamespace: "manager",
+		Headers: map[string]string{"user": "alice"}, Workloads: []string{"deployments/z"},
+		ExtraRouteInfo:  routeRecord{ExtraCIDR: []string{"10.1.0.0/16"}, ExtraDomain: []string{"a.test"}, ExtraNodeIP: true},
+		TargetContainer: "app-a", TargetImage: "sync:a", TargetWorkloadNames: map[string]string{"deployments/z": "deployments/z-sync"},
+		OriginKubeconfigPath: "/a/config", LocalDir: "/a/local", RemoteDir: "/a/remote",
+	}
+	sessionB := &syncRecord{
+		SessionID: "session-b", WorkloadNamespace: "work", ManagerNamespace: "manager",
+		Headers: map[string]string{"user": "bob"}, Workloads: []string{"deployments/a"},
+		ExtraRouteInfo: routeRecord{ExtraCIDR: []string{"10.2.0.0/16"}}, TargetContainer: "app-b", TargetImage: "sync:b",
+		TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"}, OriginKubeconfigPath: "/b/config", LocalDir: "/b/local", RemoteDir: "/b/remote",
+	}
+	conf := &Config{SchemaVersion: currentConfigSchemaVersion, SecondaryConnect: []*connectionRecord{{
+		RequestRaw: raw, ConnectionID: "conn", OwnerID: "owner", ManagerNamespace: "manager", WorkloadNamespace: "work",
+		SyncSessions: []*syncRecord{sessionB, sessionA},
+	}}}
 	encoded, err := json.Marshal(conf)
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeDBFile(t, encoded)
 
-	restoreDone := make(chan struct{})
-	go func() {
-		defer close(restoreDone)
-		svr.RestoreAndReconcile(context.Background())
-	}()
-	<-peer.secondStarted
-	externalDone := make(chan error, 1)
-	go func() { externalDone <- svr.OffloadToConfig() }()
-	select {
-	case err := <-externalDone:
-		t.Fatalf("external persistence published a partial registry before restore completed: %v", err)
-	case <-time.After(150 * time.Millisecond):
+	log := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "metadata-replay.log")}
+	defer log.Close()
+	svr := &Server{LogFile: log}
+	peer := &metadataRestorePeer{svr: svr}
+	client := recoveryGRPCClient(t, peer)
+	svr.GetClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+	svr.RestoreAndReconcile(context.Background())
+
+	connection, _ := svr.registry.find("conn")
+	control, ok := connection.(*handler.ConnectOptions)
+	if !ok {
+		t.Fatalf("replayed connection=%T", connection)
 	}
-	close(peer.releaseSecond)
-	<-restoreDone
-	if err := <-externalDone; err != nil {
-		t.Fatalf("external persistence after restore: %v", err)
+	sessions := control.GetSyncSessions()
+	if len(sessions) != 2 {
+		t.Fatalf("restored sessions=%v", sessions)
+	}
+	for _, record := range []*syncRecord{sessionA, sessionB} {
+		got := sessions[record.SessionID]
+		if got == nil {
+			t.Fatalf("session %s was not restored", record.SessionID)
+		}
+		if got.WorkloadNamespace != record.WorkloadNamespace || got.TargetContainer != record.TargetContainer || got.TargetImage != record.TargetImage ||
+			got.OriginKubeconfigPath != record.OriginKubeconfigPath || got.LocalDir != record.LocalDir || got.RemoteDir != record.RemoteDir ||
+			!reflect.DeepEqual(got.Headers, record.Headers) || !reflect.DeepEqual(got.Workloads, record.Workloads) || !reflect.DeepEqual(got.TargetWorkloadNames, record.TargetWorkloadNames) ||
+			!reflect.DeepEqual(got.ExtraRouteInfo.ExtraCIDR, record.ExtraRouteInfo.ExtraCIDR) || !reflect.DeepEqual(got.ExtraRouteInfo.ExtraDomain, record.ExtraRouteInfo.ExtraDomain) || got.ExtraRouteInfo.ExtraNodeIP != record.ExtraRouteInfo.ExtraNodeIP {
+			t.Fatalf("restored session %s=%+v", record.SessionID, got)
+		}
+		if got.GetFactory() == nil || got.GetClientset() == nil || got.GetSyncthingGUIAddr() != "" || svr.getSyncRuntime(record.SessionID) == nil {
+			t.Fatalf("restore did not rebuild deletion ownership without Syncthing for %s", record.SessionID)
+		}
 	}
 
-	data, err := os.ReadFile(config.GetDBPath())
+	after, err := os.ReadFile(config.GetDBPath())
 	if err != nil {
 		t.Fatal(err)
 	}
-	jsonData, err := yaml.YAMLToJSON(data)
+	if !bytes.Equal(after, encoded) {
+		t.Fatal("Store migration rewrote the legacy source")
+	}
+}
+
+func restoreSyncRecordForTest(t *testing.T, record *connectionRecord) (*Server, []byte, []byte) {
+	t.Helper()
+	saveRestoreDB(t)
+	if len(record.RequestRaw) == 0 {
+		record.RequestRaw = mustMarshalConnectRequest(&rpc.ConnectRequest{ConnectionID: record.ConnectionID, Namespace: "work", ManagerNamespace: "manager", KubeconfigBytes: actionSyncKubeconfig})
+	}
+	conf := &Config{SchemaVersion: currentConfigSchemaVersion, SecondaryConnect: []*connectionRecord{record}}
+	before, err := json.Marshal(conf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored Config
-	if err = json.Unmarshal(jsonData, &restored); err != nil {
+	writeDBFile(t, before)
+	log := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "sync-replay.log")}
+	t.Cleanup(func() { _ = log.Close() })
+	svr := &Server{LogFile: log}
+	peer := &metadataRestorePeer{svr: svr}
+	client := recoveryGRPCClient(t, peer)
+	svr.GetClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+	svr.RestoreAndReconcile(context.Background())
+	after, err := os.ReadFile(config.GetDBPath())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(restored.SecondaryConnect) != 2 {
-		t.Fatalf("final DB contains %d records, want both restored records", len(restored.SecondaryConnect))
+	if !bytes.Equal(before, after) {
+		t.Fatal("Store recovery rewrote the legacy source")
+	}
+	return svr, before, after
+}
+
+func assertHistoricalMetadata(t *testing.T, control *handler.ConnectOptions, historical *syncRecord) {
+	t.Helper()
+	sessions := control.GetSyncSessions()
+	for _, source := range historical.Workloads {
+		id := lifecycle.StableID(control.GetConnectionID(), source)
+		got := sessions[id]
+		if got == nil {
+			t.Fatalf("historical source %s has no session %s", source, id)
+		}
+		wantTargets := map[string]string{source: historical.TargetWorkloadNames[source]}
+		if got.WorkloadNamespace != historical.WorkloadNamespace || got.TargetContainer != historical.TargetContainer || got.TargetImage != historical.TargetImage ||
+			got.OriginKubeconfigPath != historical.OriginKubeconfigPath || got.LocalDir != historical.LocalDir || got.RemoteDir != historical.RemoteDir ||
+			!reflect.DeepEqual(got.Headers, historical.Headers) || !reflect.DeepEqual(got.Workloads, []string{source}) || !reflect.DeepEqual(got.TargetWorkloadNames, wantTargets) ||
+			!reflect.DeepEqual(got.ExtraRouteInfo.ExtraCIDR, historical.ExtraRouteInfo.ExtraCIDR) || !reflect.DeepEqual(got.ExtraRouteInfo.ExtraDomain, historical.ExtraRouteInfo.ExtraDomain) || got.ExtraRouteInfo.ExtraNodeIP != historical.ExtraRouteInfo.ExtraNodeIP {
+			t.Fatalf("historical metadata %s=%+v", source, got)
+		}
+		if got.GetFactory() == nil || got.GetClientset() == nil || got.GetSyncthingGUIAddr() != "" {
+			t.Fatalf("historical restore did not rebuild deletion ownership without Syncthing for %s", source)
+		}
+	}
+}
+
+func TestPersistence_HistoricalSyncSurvivesStoreMigration(t *testing.T) {
+	historical := &syncRecord{
+		WorkloadNamespace: "work", ManagerNamespace: "manager", Headers: map[string]string{"version": "v1"},
+		Workloads: []string{"deployments/z", "deployments/a"}, ExtraRouteInfo: routeRecord{ExtraCIDR: []string{"10.3.0.0/16"}, ExtraDomain: []string{"sync.test"}, ExtraNodeIP: true},
+		TargetContainer: "app", TargetImage: "sync:v1", TargetWorkloadNames: map[string]string{"deployments/z": "deployments/z-sync", "deployments/a": "deployments/a-sync"},
+		OriginKubeconfigPath: "/sync/config", LocalDir: "/local", RemoteDir: "/remote",
+	}
+	record := &connectionRecord{ConnectionID: "conn", OwnerID: "owner", ManagerNamespace: "manager", WorkloadNamespace: "work", Sync: historical}
+	svr, _, _ := restoreSyncRecordForTest(t, record)
+	connection, _ := svr.registry.find("conn")
+	control := connection.(*handler.ConnectOptions)
+	if sessions := control.GetSyncSessions(); len(sessions) != len(historical.Workloads) {
+		t.Fatalf("historical sessions=%v", sessions)
+	}
+	assertHistoricalMetadata(t, control, historical)
+
+	stored := svr.resources.Snapshot()
+	for _, source := range historical.Workloads {
+		key := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: lifecycle.StableID("conn", source)}
+		if record := stored.Resources[key]; record == nil || record.Phase != lifecycle.PhaseActive || len(record.DomainRef.Payload) == 0 {
+			t.Fatalf("historical source %s lost its Store ownership record: %+v", source, record)
+		}
+	}
+}
+
+func TestPersistence_MixedHistoricalAndIdentifiedSyncSurvivesReplay(t *testing.T) {
+	historical := &syncRecord{
+		WorkloadNamespace: "work", Workloads: []string{"deployments/old"}, Headers: map[string]string{"generation": "old"},
+		TargetWorkloadNames: map[string]string{"deployments/old": "deployments/old-sync"}, LocalDir: "/old/local", RemoteDir: "/old/remote",
+	}
+	identified := &syncRecord{
+		SessionID: "session-new", WorkloadNamespace: "work", Workloads: []string{"deployments/new"}, Headers: map[string]string{"generation": "new"},
+		TargetWorkloadNames: map[string]string{"deployments/new": "deployments/new-sync"}, LocalDir: "/new/local", RemoteDir: "/new/remote",
+	}
+	record := &connectionRecord{ConnectionID: "conn", OwnerID: "owner", ManagerNamespace: "manager", WorkloadNamespace: "work", Sync: historical, SyncSessions: []*syncRecord{identified}}
+	svr, _, _ := restoreSyncRecordForTest(t, record)
+	connection, _ := svr.registry.find("conn")
+	control := connection.(*handler.ConnectOptions)
+	assertHistoricalMetadata(t, control, historical)
+	sessions := control.GetSyncSessions()
+	if len(sessions) != 2 || sessions["session-new"] == nil || !reflect.DeepEqual(sessions["session-new"].Workloads, identified.Workloads) || !reflect.DeepEqual(sessions["session-new"].Headers, identified.Headers) {
+		t.Fatalf("mixed replay sessions=%v", sessions)
+	}
+	if sessions["session-new"].GetFactory() == nil || sessions["session-new"].GetClientset() == nil || sessions["session-new"].GetSyncthingGUIAddr() != "" {
+		t.Fatal("mixed replay did not rebuild deletion ownership without Syncthing")
+	}
+	stored := svr.resources.Snapshot()
+	for _, id := range []string{lifecycle.StableID("conn", historical.Workloads[0]), "session-new"} {
+		key := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: id}
+		if record := stored.Resources[key]; record == nil || record.Phase != lifecycle.PhaseActive {
+			t.Fatalf("mixed migration lost Store session %s", id)
+		}
+	}
+}
+
+func TestPersistence_AmbiguousLegacySyncFailsMigration(t *testing.T) {
+	legacyID := lifecycle.StableID("conn", "deployments/old")
+	tests := []struct {
+		name   string
+		record *connectionRecord
+	}{
+		{
+			name: "duplicate source across historical and identified",
+			record: &connectionRecord{ConnectionID: "conn", Sync: &syncRecord{Workloads: []string{"deployments/shared"}, TargetWorkloadNames: map[string]string{"deployments/shared": "deployments/old-sync"}}, SyncSessions: []*syncRecord{
+				{SessionID: "session-new", Workloads: []string{"deployments/shared"}, TargetWorkloadNames: map[string]string{"deployments/shared": "deployments/new-sync"}},
+			}},
+		},
+		{
+			name: "derived historical ID collides with identified session",
+			record: &connectionRecord{ConnectionID: "conn", Sync: &syncRecord{Workloads: []string{"deployments/old"}, TargetWorkloadNames: map[string]string{"deployments/old": "deployments/old-sync"}}, SyncSessions: []*syncRecord{
+				{SessionID: legacyID, Workloads: []string{"deployments/new"}, TargetWorkloadNames: map[string]string{"deployments/new": "deployments/new-sync"}},
+			}},
+		},
+		{
+			name: "duplicate identified session IDs",
+			record: &connectionRecord{ConnectionID: "conn", SyncSessions: []*syncRecord{
+				{SessionID: "shared", Workloads: []string{"deployments/a"}, TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"}},
+				{SessionID: "shared", Workloads: []string{"deployments/b"}, TargetWorkloadNames: map[string]string{"deployments/b": "deployments/b-sync"}},
+			}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svr, before, after := restoreSyncRecordForTest(t, tt.record)
+			if !bytes.Equal(before, after) {
+				t.Fatal("ambiguous migration rewrote persisted metadata")
+			}
+			connection, _ := svr.registry.find("conn")
+			if connection != nil {
+				t.Fatal("ambiguous legacy graph was replayed instead of failing closed")
+			}
+		})
 	}
 }
 
@@ -203,11 +357,11 @@ func TestPersistence_LegacyFieldSetAndDetachedRecords(t *testing.T) {
 	if !reflect.DeepEqual(want, got) {
 		t.Fatalf("legacy field set/value loss: %s", encoded)
 	}
-	// Explicit runtime -> disk mapping must preserve the same field set including Sync.
+	// Explicit runtime -> disk mapping moves legacy Sync into an identified session collection.
 	c := &handler.ConnectOptions{RequestRaw: record.RequestRaw, ManagerNamespace: "manager", WorkloadNamespace: "work",
 		ExtraRouteInfo:       handler.ExtraRouteInfo{ExtraCIDR: []string{"10.1.0.0/16"}, ExtraDomain: []string{"example.test"}, ExtraNodeIP: true},
 		OriginKubeconfigPath: "/old/config", Image: "image:v1", ImagePullSecretName: "pull", OwnerID: "disk-owner", ConnectionID: "old-id", SocksListenAddr: "127.0.0.1:1080", SocksEgress: true}
-	c.SetSync(&handler.SyncOptions{WorkloadNamespace: "work", Headers: map[string]string{"version": "test"}, Workloads: []string{"deploy/web"},
+	c.SetSyncSession("test", &handler.SyncOptions{WorkloadNamespace: "work", Headers: map[string]string{"version": "test"}, Workloads: []string{"deploy/web"},
 		ExtraRouteInfo: handler.ExtraRouteInfo{ExtraCIDR: []string{"10.2.0.0/16"}, ExtraDomain: []string{"sync.test"}, ExtraNodeIP: true}, TargetContainer: "web", TargetImage: "sync:v1", TargetWorkloadNames: map[string]string{"deploy/web": "deploy/web-sync"}, OriginKubeconfigPath: "/sync/config", LocalDir: "/local", RemoteDir: "/remote"})
 	detached := recordConnection(c)
 	encoded, err = json.Marshal(detached)
@@ -215,14 +369,20 @@ func TestPersistence_LegacyFieldSetAndDetachedRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = json.Unmarshal(encoded, &got)
+	wantRecord := want.(map[string]any)
+	legacySync := wantRecord["Sync"].(map[string]any)
+	legacySync["SessionID"] = "test"
+	wantRecord["Sync"] = nil
+	wantRecord["SyncSessions"] = []any{legacySync}
 	if !reflect.DeepEqual(want, got) {
-		t.Fatalf("runtime mapping lost legacy fields: %s", encoded)
+		t.Fatalf("runtime mapping lost sync fields: %s", encoded)
 	}
 	c.RequestRaw[0] = 0
 	c.ExtraRouteInfo.ExtraCIDR[0] = "changed"
-	c.GetSync().Headers["version"] = "changed"
-	c.GetSync().Workloads[0] = "changed"
-	if detached.RequestRaw[0] == 0 || detached.ExtraRouteInfo.ExtraCIDR[0] != "10.1.0.0/16" || detached.Sync.Headers["version"] != "test" || detached.Sync.Workloads[0] != "deploy/web" {
+	sync := c.GetSyncSessions()["test"]
+	sync.Headers["version"] = "changed"
+	sync.Workloads[0] = "changed"
+	if detached.RequestRaw[0] == 0 || detached.ExtraRouteInfo.ExtraCIDR[0] != "10.1.0.0/16" || detached.SyncSessions[0].Headers["version"] != "test" || detached.SyncSessions[0].Workloads[0] != "deploy/web" {
 		t.Fatal("disk record aliases runtime configuration")
 	}
 	zero, _ := json.Marshal(&connectionRecord{})
@@ -235,5 +395,48 @@ func TestPersistence_LegacyFieldSetAndDetachedRecords(t *testing.T) {
 	}
 	if _, ok := keys["Sync"]; !ok {
 		t.Fatal("legacy Sync:null omitted")
+	}
+}
+
+func TestRecordConnectionRetainsSortedSyncSessions(t *testing.T) {
+	c := &handler.ConnectOptions{ManagerNamespace: "manager"}
+	a := &handler.SyncOptions{
+		WorkloadNamespace: "work", Headers: map[string]string{"user": "alice"}, Workloads: []string{"deployments/z"},
+		ExtraRouteInfo: handler.ExtraRouteInfo{ExtraCIDR: []string{"10.2.0.0/16"}}, TargetContainer: "a", TargetImage: "sync:a",
+		TargetWorkloadNames: map[string]string{"deployments/z": "deployments/z-sync"}, OriginKubeconfigPath: "/a/config", LocalDir: "/a/local", RemoteDir: "/a/remote",
+	}
+	b := &handler.SyncOptions{Workloads: []string{"deployments/a"}, TargetWorkloadNames: map[string]string{"deployments/a": "deployments/a-sync"}}
+	c.SetSyncSession("session-b", b)
+	c.SetSyncSession("session-a", a)
+
+	record := recordConnection(c)
+	if record.Sync != nil {
+		t.Fatal("new sessions must not overwrite the legacy sync migration field")
+	}
+	if len(record.SyncSessions) != 2 || record.SyncSessions[0].SessionID != "session-a" || record.SyncSessions[1].SessionID != "session-b" {
+		t.Fatalf("session records are not sorted by ID: %+v", record.SyncSessions)
+	}
+	a.Headers["user"] = "changed"
+	a.Workloads[0] = "changed"
+	a.ExtraRouteInfo.ExtraCIDR[0] = "changed"
+	a.TargetWorkloadNames["deployments/z"] = "changed"
+	got := record.SyncSessions[0]
+	if got.Headers["user"] != "alice" || got.Workloads[0] != "deployments/z" || got.ExtraRouteInfo.ExtraCIDR[0] != "10.2.0.0/16" || got.TargetWorkloadNames["deployments/z"] != "deployments/z-sync" {
+		t.Fatalf("session record aliases runtime configuration: %+v", got)
+	}
+	if got.ManagerNamespace != "manager" || got.TargetContainer != "a" || got.TargetImage != "sync:a" || got.OriginKubeconfigPath != "/a/config" || got.LocalDir != "/a/local" || got.RemoteDir != "/a/remote" {
+		t.Fatalf("session record lost configuration: %+v", got)
+	}
+
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded connectionRecord
+	if err = json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.SyncSessions) != 2 || decoded.SyncSessions[0].SessionID != "session-a" || decoded.SyncSessions[1].SessionID != "session-b" {
+		t.Fatalf("session IDs did not survive persistence: %s", encoded)
 	}
 }

@@ -115,10 +115,6 @@ func CmdRouteSearch(cmdutil.Factory) *cobra.Command {
 		# Search a specific route
 		kubevpn route search 198.18.0.1
 		`)),
-		PreRunE: func(cmd *cobra.Command, args []string) error {
-			cmd.SetContext(plog.WithLogger(cmd.Context(), plog.NewClientLogger()))
-			return daemon.StartupDaemon(cmd.Context())
-		},
 		Args: cobra.MatchAll(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dst := net.ParseIP(args[0])

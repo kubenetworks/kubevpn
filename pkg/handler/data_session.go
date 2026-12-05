@@ -130,13 +130,12 @@ func (ds *DataSession) DoConnect(ctx context.Context) (err error) {
 // Cleanup releases DHCP leases, stops the network stack, and runs rollback functions.
 // DataSession is always the data-plane (root daemon) session type; Cleanup always
 // runs cleanupDataPlane. Uses the shared SessionBase.cleanup for mutex gating.
-func (ds *DataSession) Cleanup(logCtx context.Context) {
+func (ds *DataSession) Cleanup(logCtx context.Context) error {
 	if ds == nil {
-		return
-	}
-	ds.SessionBase.cleanup(logCtx, func(ctx context.Context) error {
-		ds.cleanupDataPlane(logCtx)
 		return nil
+	}
+	return ds.SessionBase.cleanup(logCtx, func(ctx context.Context) error {
+		return ds.cleanupDataPlane(logCtx)
 	})
 }
 
@@ -217,6 +216,11 @@ func (ds *DataSession) GetOriginKubeconfigPath() string {
 // GetClusterName provides identity without exposing the Kubernetes factory.
 func (ds *DataSession) GetClusterName() string { return util.GetKubeconfigCluster(ds.factory) }
 
+// GetSyncSessions returns an empty collection because sync is control-plane state.
+func (ds *DataSession) GetSyncSessions() map[string]*SyncOptions {
+	return map[string]*SyncOptions{}
+}
+
 func (ds *DataSession) StatusSnapshot(ctx context.Context) (SessionStatus, error) {
 	cm, err := ds.getConfigMapStore().GetConfigMap(ctx)
 	var status SessionStatus
@@ -258,8 +262,8 @@ func (ds *DataSession) Get(ctx context.Context, key string) (string, error) {
 
 // cleanupDataPlane tears down the data-plane side: runs rollback functions,
 // stops the networking stack, and cancels the connection context.
-func (ds *DataSession) cleanupDataPlane(logCtx context.Context) {
-	executeRollbackFuncs(logCtx, ds.getRollbackFuncs())
+func (ds *DataSession) cleanupDataPlane(logCtx context.Context) error {
+	rollbackErr := executeRollbackFuncs(logCtx, ds.getRollbackFuncs())
 	if ds.nm != nil {
 		plog.G(logCtx).Debugf("Stopping network manager")
 		ds.nm.Stop()
@@ -267,6 +271,7 @@ func (ds *DataSession) cleanupDataPlane(logCtx context.Context) {
 	if ds.cancel != nil {
 		ds.cancel()
 	}
+	return rollbackErr
 }
 
 // setupSignalHandler waits for a termination signal or context cancellation.

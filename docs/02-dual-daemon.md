@@ -33,7 +33,7 @@ In the past, the lack of this architecture document led to bugs where fields wer
 │  ├── Traffic Manager creation/upgrade (CreateOutboundPod/UpgradeDeploy)│
 │  ├── Proxy injection (CreateRemoteInboundPod → inject/)│
 │  ├── File sync (DoSync)                               │
-│  ├── Connection state persistence (OffloadToConfig/LoadFromConfig)│
+│  ├── Lifecycle Store v2 + legacy migration (RestoreAndReconcile)│
 │  └── OwnerID generation and management                │
 │                                                       │
 │  Holds: its own ConnectOptions (control plane)         │
@@ -94,7 +94,7 @@ Fields used:
 | `SessionBase.K8sClient` (clientset, factory) | Publish node-agent state and query ConfigMaps |
 | `OwnerID` | Written into Envoy Rule to identify ownership |
 | `Image/ImagePullSecretName` | CreateOutboundPod creates the traffic manager pod |
-| `Sync` | File sync options and declarative clone routes |
+| `SyncSessions` | Independent file sync options and declarative clone routes keyed by session ID |
 | `RequestRaw` | Needed for persistence |
 
 `ConnectOptions` satisfies `Connection` and `ProxyController`, not `DataPlane`.
@@ -132,7 +132,11 @@ Fields used:
 | `SessionBase.configMapStore` | ConfigMap informer for CIDR caching |
 
 `DataSession.Cleanup()` is ALWAYS the data-plane path — no nil-check needed.
-`DataSession` is NEVER persisted — `OffloadToConfig` maps only concrete `*ConnectOptions` to a disk-only `connectionRecord`. Its `syncRecord` explicitly copies public sync configuration, never the runtime `SyncOptions` or private Kubernetes clients. Existing JSON names and omission rules are retained; replay still uses RequestRaw with the persisted OwnerID override.
+`DataSession` is NEVER persisted. The user Store v2 persists ConnectionPayload and one versioned
+SyncPayload per source, never runtime `SyncOptions` or private Kubernetes clients. Legacy JSON DTOs
+remain migration input only. `RestoreAndReconcile` replays RequestRaw with the persisted OwnerID,
+rebuilds every old/new session's deletion ownership, and deliberately does not start Syncthing.
+Ambiguous source/session ownership or malformed state fails closed before replay or orphan cleanup.
 
 `DataSession` satisfies `Connection` and `DataPlane`, not `ProxyController`.
 Proxy, sync and SOCKS methods are absent. Its status snapshot reads its own
@@ -186,13 +190,14 @@ User Daemon: Connect RPC
   │     ├── resolveKubeconfigBytes (SSH jump host → in-memory bytes, no temp file)
   │     ├── InitClient (InitFactoryByBytes)
   │     ├── detectAndSetManagerNamespace
-  │     ├── forwardConnectToSudo(..., resolvedBytes)
-  │     │     ├── CreateOutboundPod (create traffic manager pod)
-  │     │     ├── UpgradeDeploy (upgrade traffic manager)
-  │     │     ├── Set req.KubeconfigBytes = resolvedBytes (no os.ReadFile round-trip)
-  │     │     ├── Set req.OwnerID, forward req to Root Daemon ──┐
-  │     │     ├── Wait for Root Daemon to complete               │
-  │     │     └── Store in svr.connections                       │
+  │     ├── lifecycle.Manager.Ensure(Connection) → ConnectionAdapter.Ensure
+  │     │     └── publishControlSession → forwardConnectToSudo(..., resolvedBytes)
+  │     │           ├── CreateOutboundPod (create traffic manager pod)
+  │     │           ├── UpgradeDeploy (upgrade traffic manager)
+  │     │           ├── Set req.KubeconfigBytes = resolvedBytes (no os.ReadFile round-trip)
+  │     │           ├── Set req.OwnerID, forward req to Root Daemon ──┐
+  │     │           ├── Wait for Root Daemon to complete               │
+  │     │           └── Publish registry + Connection/DataPlane graph refs │
   │                                                              ▼
   │                                    Root Daemon: Connect RPC
   │                                      ├── Idempotency guard: if a DataSession already
@@ -208,17 +213,17 @@ User Daemon: Connect RPC
   │                                      │     │     ├── AddRouteDynamic
   │                                      │     │     └── setupDNS
   │                                      │     └── StartIPWatcher
-  │                                      └── Store in svr.connections
+  │                                      └── Store through svr.registry.add
   ▼
 User Daemon: Return success to CLI
 ```
 
 > **Root-daemon Connect is idempotent per ConnectionID.** The user-side dedup in
-> `redirectConnectToSudoDaemon` only checks the user daemon's in-memory `svr.connections`, which
-> is empty after a user-daemon restart. So when `LoadFromConfig` replays `Connect` while the root
-> daemon is still running, the root side must also short-circuit on a known `ConnectionID` — else
+> `redirectConnectToSudoDaemon` only checks the user daemon's in-memory `svr.registry.find`, which
+> is empty after a user-daemon restart. So when Store v2 recovery replays `Connect` while the root
+> daemon is still running, `RestoreAndReconcile` Store replay must also short-circuit on a known `ConnectionID` — else
 > it would build a second DataSession (a duplicate TUN / port-forward / route / DNS setup) and
-> leak. Guard: `Connect` (IsSudo) → `svr.findConnection(req.ConnectionID)` before creating `ds`.
+> leak. Guard: `Connect` (IsSudo) → `svr.registry.find(req.ConnectionID)` before creating `ds`.
 >
 > This guard retains only live sessions (including unhealthy sessions still recovering).
 > A canceled session context is terminal: under `connectMu`, remove that exact instance
@@ -241,9 +246,10 @@ root daemon, caching a per-connection health snapshot that `Status`/`ConnectionL
 **Recovery is report-only.** A crashed root daemon is reflected as `unhealthy`/`disconnected`
 within ~2s, but the user daemon does **not** respawn it: spawning the root daemon needs
 interactive privilege escalation ([34-privilege-escalation.md](34-privilege-escalation.md)), which
-a detached background daemon has no TTY for. Re-launch happens on the next CLI command's
-`StartupDaemon` (foreground). At that startup the user daemon also runs `ReconcileSudoConnections`
-to reap orphaned data-plane sessions left by daemon drift.
+a detached background daemon has no TTY for. A subsequent command that is permitted to start daemons
+may perform that launch and run `RestoreAndReconcile`/`ReconcileSudoConnections`. Read-only
+`status`, `connection list`, `logs`, and `route search` never start daemons, replay connections, or
+repair resources; they report the persisted/observed state only.
 
 ### 3.2 Proxy Flow (User Daemon only)
 
@@ -253,7 +259,7 @@ CLI: kubevpn proxy deploy/web --headers version=v1
   ▼
 User Daemon: Proxy RPC
   ├── Connect (same flow as above)
-  ├── findConnection(connectionID)  ← finds the User Daemon's ConnectOptions
+  ├── svr.registry.find(connectionID)  ← finds the exact User Daemon ConnectOptions
   └── CreateRemoteInboundPod()
         ├── inject.NewInjector(InjectOptions{OwnerID: c.OwnerID})
         │     └── addEnvoyConfig(..., ownerID)
@@ -268,20 +274,38 @@ CLI: kubevpn disconnect
   │
   ▼
 User Daemon: Disconnect RPC
-  ├── Forward to Root Daemon ──────────────┐
-  │                                        ▼
-  │                            Root Daemon: Disconnect RPC
-  │                              └── cleanupDataPlane()
-  │                                    ├── rollback functions
-  │                                    ├── CancelDNS
-  │                                    └── cancel context → TUN/routes stop
-  │
-  └── cleanupControlPlane()
-        ├── Delete temporary Pod/Job (CNI pod, Helm job)
-        ├── LeaveAllProxyResources (clean up Envoy Rules, matched by OwnerID)
-        ├── rollback functions
-        └── Note: TUN IP is NOT explicitly released — DHCP lease expiry handles reclaim
+  ├── Resolve target ConnectionID(s), including Store CleanupPending retries
+  ├── lifecycle.Manager.Delete(Connection)
+  │     ├── ProxyAttachment / SyncRoute while DataPlane is still available
+  │     ├── SyncClone / SyncSession workers
+  │     ├── ManagedSOCKS / Route
+  │     ├── RootDataPlane.Delete ──────────┐
+  │     │                                  ▼
+  │     │                    Root Daemon: Disconnect RPC
+  │     │                      └── DataSession.Cleanup / cleanupDataPlane
+  │     │                            ├── rollback functions
+  │     │                            ├── CancelDNS
+  │     │                            └── cancel context → TUN/routes stop
+  │     └── ConnectionAdapter.Delete → ConnectOptions.Cleanup
+  │           ├── Delete temporary Pod/Job (CNI pod, Helm job)
+  │           ├── LeaveAllProxyResources (idempotent final convergence)
+  │           └── rollback functions
+  └── Only a fully Removed graph drops registry and sync-runtime references
 ```
+
+The shared TrafficManager is a `Requires` dependency, not an owned child, so ordinary
+disconnect never deletes it. A failed child remains `CleanupPending`; any failed dependent
+that still requires DataPlane blocks its root disconnect. Once SyncRoute is removed, an
+independent SyncClone failure does not prevent DataPlane removal. Connection and sync runtime
+metadata remain available for a later disconnect retry. Partial cleanup returns
+`ErrCleanupFailed` (exit code 92) and writes only Store v2: successful siblings remain Removed and
+failed graphs retain their records; the legacy migration source is never rewritten. Finalization
+follows Removed Store ownership, so even
+an unpublished sync runtime releases its public metadata, worker session, and last shared parent.
+Root cleanup errors are returned to the user adapter, and a failed root DataSession remains
+registered for that retry.
+
+Note: TUN IP is NOT explicitly released — DHCP lease expiry handles reclaim.
 
 ## 4. Rules for Modifying Session Types
 
@@ -290,7 +314,7 @@ User Daemon: Disconnect RPC
 Ask yourself: is this field used by `DoConnect` (data plane), or by `CreateRemoteInboundPod`/`LeaveResource` (control plane)?
 
 - **Data plane** → add to `DataSession`: does not need a json tag, does not need persistence.
-- **Control plane** → add to `ConnectOptions`: needs a json tag (for persistence), needs to be initialized in `redirectConnectToSudoDaemon`.
+- **Control plane** → add to `ConnectOptions`; if it must survive restart, also add it to the versioned `ConnectionPayload`/`SyncPayload` mapping and migration tests. Runtime JSON tags alone do not persist it. Initialize it in `redirectConnectToSudoDaemon`.
 - **Shared** (both daemons read from ConnectRequest) → add to `SessionBase` only if it is NOT set in composite literals by test code. Identity fields (ManagerNamespace, OwnerID, etc.) MUST stay flat on each type.
 
 ### Rule 2: DoConnect lives on DataSession only
@@ -303,7 +327,12 @@ Ask yourself: is this field used by `DoConnect` (data plane), or by `CreateRemot
 
 ### Rule 4: Persistence only happens in the User Daemon
 
-`OffloadToConfig` maps concrete `*handler.ConnectOptions` to `connectionRecord`. `DataSession` is never persisted. New persisted fields require an explicit DTO mapping and JSON compatibility test; runtime JSON tags alone do not persist them. Writes are serialized and atomically replaced with mode `0600`; root `Quit` never deletes this user-owned DB. `SchemaVersion` 0 is the legacy format and 1 is current. A missing DB is valid empty state, while an empty/null document, null record, missing `RequestRaw`, future version, or partial replay skips `ReconcileSudoConnections` rather than treating an incomplete registry as authoritative. Replay suppresses per-connection writes and holds the persistence lock through the complete batch and final snapshot, so external Connect/Disconnect persistence cannot publish a partial registry. Partial recovery leaves the source DB unchanged.
+Only the user daemon writes lifecycle Store v2. Connection and per-source sync fields use explicit,
+versioned DomainPayload mappings; `DataSession` is never persisted. `FileStore` validates the complete
+graph and atomically replaces the 0600 file. Root `Quit` never opens or deletes this user-owned Store.
+The legacy schema-0/1 DB is read only for compatibility/migration and is left unchanged. Missing Store
+state is valid empty state; malformed graphs, missing RequestRaw, future versions, and partial replay
+skip destructive root/orphan reconciliation. See [57-resource-lifecycle.md](57-resource-lifecycle.md).
 
 ### Rule 5: Do not assume the two daemons' session instances share state
 
@@ -333,7 +362,7 @@ type DataSession struct {
 
 ```go
 connect := &handler.ConnectOptions{...}
-connect.DoConnect(ctx)  // Wrong! Returns error: "DoConnect is not available on a control-plane session"
+connect.DoConnect(ctx)  // Wrong! Does not compile: control sessions have no DoConnect method
 ```
 
 ### Correct: Use DataSession for the root daemon

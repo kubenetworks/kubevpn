@@ -134,7 +134,7 @@ them to the CLI.
 ### 3a. Per-connection tagging (`connID`, `tun`) and `kubevpn logs` filtering
 
 Connection-scoped handlers tag their context with the connection ID via
-`plog.WithField(ctx, action.LogFieldConnID, id)`, and the data plane adds the TUN device name via
+`plog.WithField(ctx, plog.FieldConnID, id)`, and the data plane adds the TUN device name via
 `plog.WithField(ctx, plog.FieldTun, name)` (`pkg/tunnel/device_handler.go`, `tunHandler`). The server format renders them as a
 `[connID=xxxx tun=utun5]` prefix (via `GenStr`), so concurrent operations sharing one daemon log
 file can be filtered apart. The StreamHook uses the message-only client format, so the prefix never
@@ -147,10 +147,34 @@ ID from the namespace UID (needs the cluster client up), so its earliest connect
 carry no tag at all.
 
 `kubevpn logs --connection-id <id>` / `--tun <name>` filter on these tags with **lenient** semantics
-(daemon side, `makeLogFilter`): a line is kept when it has no such tag (shared/early/setup logs, or
+(shared `pkg/daemon/logfile.Stream`): a line is kept when it has no such tag (shared/early/setup logs, or
 the user daemon which has no tun) **or** its tag matches; only a line tagged with a *different* value
 is dropped. Tags match as whole tokens, so `connID=abc` doesn't match `connID=abcdef`. `--lines N`
-still seeks the last N raw lines before filtering.
+still seeks the last N raw lines before filtering. The CLI and the Logs RPC call the same reader; the
+CLI reads the local files directly without starting or acquiring a daemon, while the RPC adapts each
+emitted string to `LogResponse`. If only one log is unreadable, the reader emits a warning containing
+its path and continues with the other; if both are unreadable, it returns their joined errors. The
+reader first opens each initial file and sends a complete USER snapshot followed by ROOT using ordinary
+file reads, including an unterminated final line at EOF. Follow mode then opens each ready source once
+at the exact consumed offset. File identity and size are revalidated before that open; replacement or
+truncation recomputes the recent offset rather than seeking a shorter file past its existing content.
+The same tail handles new lines and rotation/reopen. One source closing does not close its peer; real
+terminal errors are retained and joined. On cancellation or output failure, cleanup kills every producer,
+drains each unbuffered `Lines` channel until closure, and waits for tail termination, so a blocked
+producer cannot deadlock shutdown.
+
+### Lifecycle diagnostics and read-only log access
+
+`SessionLifecycle.Teardown` detaches the per-RPC logger after cancellation; joined resource cleanup
+is owned separately by handler/network runtime and the lifecycle Manager. Connection logs keep
+`connID`; lifecycle failures retain structured resource/operation context and Store `LastError`
+without serializing kubeconfig or other sensitive DomainPayloads. A failed disconnect is logged as
+partial and classified `CleanupFailed=92`, never followed by blanket cleanup success.
+
+The shared LogReader reads existing user/root files after partial cleanup and after daemon shutdown.
+It does not open the lifecycle Store, start a daemon, replay connections, or repair resources. Log
+rotation remains External to the lifecycle graph. See
+[57-resource-lifecycle.md](57-resource-lifecycle.md).
 
 ### Default anomaly summaries
 
@@ -246,7 +270,8 @@ holds at Debug (Rule 1) — a small number of one-time setup lines that are not 
 | `StreamHook` | `pkg/log/logger.go` | Logrus hook: sends message-only text to a writer at its configured Level |
 | `newServerStreamLogger` | `pkg/daemon/action/writer.go` | Build per-RPC logger: file and StreamHook both at streamLevel (req.Level) |
 | `initStreamLogger` | `pkg/daemon/action/writer.go` | `newServerStreamLogger` + `WithLogger(resp.Context())` |
-| `LogFieldConnID` | `pkg/daemon/action/writer.go` | ctx field key `"connID"` → `[connID=xxxx]` prefix for per-connection isolation |
+| `logfile.Stream` | `pkg/daemon/logfile/reader.go` | Shared local user/root log tail, lenient filters, follow, and partial-failure handling for CLI and Logs RPC |
+| `plog.FieldConnID` | `pkg/log/context.go` | Shared ctx/log-filter field key `"connID"` → `[connID=xxxx]` prefix for per-connection isolation; `action.LogFieldConnID` is a compatibility alias |
 | `serverFormat` | `pkg/log/logger.go` | `2006-01-02 15:04:05.000 file.go:42 level: message` |
 | `format` (client) | `pkg/log/logger.go` | `message\n` |
 

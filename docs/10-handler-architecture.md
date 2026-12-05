@@ -25,24 +25,25 @@ cannot remove a same-ID replacement. Setup, cleanup, status rendering and peer R
 run outside the registry lock; `connectMu` still spans connect decision through
 publication.
 
-`handler.Connection` exposes shared identity/lifecycle and value status only.
-`GetClusterName` replaces factory access by status consumers; `StatusSnapshot`
-returns cached Envoy text and copied sync presentation fields, never a Kubernetes
-client, informer or `SyncOptions`. `DataPlane` owns initialization, rollback
-registration and networking operations; `ProxyController` owns proxy/sync operations
-and the pod/cache-refresh capabilities those operations consume. Concrete control
-and sync types retain CLI-facing Kubernetes initialization/accessors. Control
-`Context()` still returns nil when no runtime context exists. No root proxy/sync
-stubs are needed.
+`handler.Connection` exposes shared identity/lifecycle, value status and detached
+sync-session collection reads. `GetClusterName` replaces factory access by status
+consumers; `StatusSnapshot` returns cached Envoy text and deterministically ordered,
+deep-copied sync presentation fields, never a Kubernetes client, informer or
+`SyncOptions`. `DataPlane` owns initialization, rollback registration and networking
+operations; `ProxyController` owns proxy/sync operations and the pod/cache-refresh
+capabilities those operations consume. Concrete control and sync types retain
+CLI-facing Kubernetes initialization/accessors. Control `Context()` still returns nil
+when no runtime context exists. No root proxy/sync stubs are needed.
 
-Persistence serializes `connectionRecord` and dedicated `syncRecord`/`routeRecord`
-values, not runtime session types. Explicit mapping retains the existing JSON
-names, null/omitempty behavior, original request bytes, OwnerID, SOCKS, route and
-sync configuration. Only concrete control sessions are persisted. Replay still
-replays `RequestRaw` through Connect and overrides its OwnerID with the stored
-nonempty owner; it does not independently restart sync workloads. No schema
-migration was introduced. SessionLifecycle remains logging-context teardown;
-handler rollback and ConfigMapStore remain session-owned.
+Lifecycle Store v2 persists explicit versioned Connection/Sync/Socks payloads, not runtime session
+types. ConnectionPayload retains RequestRaw, OwnerID, namespace, image, SOCKS and route configuration;
+each source has an independent SyncSession record and ObjectRef. Legacy `connectionRecord`, `Sync`,
+and `SyncSessions` DTOs remain compatibility/migration input, including their historical JSON names
+and omission behavior, but normal operations never rewrite that legacy DB. Store replay reuses
+RequestRaw and OwnerID, reconstructs sync deletion ownership, and does not start Syncthing workers.
+Ambiguous source/session ownership fails closed before replay or orphan cleanup. SessionLifecycle
+remains logging-context teardown; handler rollback and ConfigMapStore remain session-owned. See
+[57-resource-lifecycle.md](57-resource-lifecycle.md).
 
 ## Session Types — C2-A Split
 
@@ -68,9 +69,9 @@ ConnectOptions (= ControlSession)     DataSession
 ├── ConnectionID         string       ├── ConnectionID         string
 ├── RequestRaw           []byte       ├── Lock  *sync.Mutex
 ├── SshHosts             []net.IP     ├── ReservedTunIPs func() []net.IP
-├── syncMu + Sync                     ├── ctx    context.Context    (set at start of DoConnect)
-├── syncMu + Sync                     ├── cancel context.CancelFunc
-└── ProxyController role             ├── nm     *network.Runtime
+├── syncMu + SyncSessions             ├── ctx    context.Context    (set at start of DoConnect)
+└── ProxyController role             ├── cancel context.CancelFunc
+                                      ├── nm     *network.Runtime
                                       └── DataPlane role
 ```
 
@@ -84,7 +85,7 @@ ConnectOptions (= ControlSession)     DataSession
 | IP acquisition | queries sudo daemon via `getSudoTunIPs` | `network.Runtime.rentIP` (in startTUN) |
 | Sub-managers | configMapStore | nm (*network.Runtime), configMapStore |
 | Cleanup path | always `cleanupControlPlane` | always `cleanupDataPlane` |
-| Persistence | ✅ OffloadToConfig (json tags) | ❌ never persisted |
+| Persistence | ✅ lifecycle Store v2 DomainPayloads; legacy DB is migration input only | ❌ never persisted |
 
 ### IP Allocation Flow
 
@@ -285,6 +286,9 @@ pkg/xds   → pkg/dhcp, pkg/daemon/rpc (server-side DHCP + TunConfigService)
   `DataSession` (root daemon). Both implement `Connection` and embed `SessionBase`. Cleanup routes
   by type identity — no nil-check or flag needed. `DoConnect` exists only on `DataSession`.
   All interim types (`dataPlaneState`, `isDataPlane`) are gone.
+- **Unified resource lifecycle** (IMPLEMENTED; real-cluster acceptance pending): Store v2, graph
+  cleanup/recovery, multiple SyncSessions, read-only queries, and process-scoped resources are
+  specified in [57-resource-lifecycle.md](57-resource-lifecycle.md).
 - **Stage 4: Registry and session boundary** (DONE): explicit registry ownership,
   disk-only connection/sync records, and role-specific capabilities replace shared
   Kubernetes/cache/sync access and wrong-plane stubs.

@@ -18,9 +18,12 @@ type syncRouteController interface {
 // SyncOptions holds CLI configuration and adapts the daemon session to the sync runtime.
 type SyncOptions struct {
 	K8sClient
-	WorkloadNamespace    string
-	Headers              map[string]string
-	Workloads            []string
+	WorkloadNamespace string
+	Headers           map[string]string
+	Workloads         []string
+	// RequestWorkloads preserves the user's original resource aliases for status
+	// presentation. Workloads remains canonical for runtime and identity operations.
+	RequestWorkloads     []string
 	ExtraRouteInfo       ExtraRouteInfo
 	TargetContainer      string
 	TargetImage          string
@@ -28,6 +31,9 @@ type SyncOptions struct {
 	OriginKubeconfigPath string
 	LocalDir             string
 	RemoteDir            string
+	ConnectionID         string
+	SyncSessionID        string
+	OwnerID              string
 
 	rollbackList
 	ctx             context.Context
@@ -54,6 +60,12 @@ func (d *SyncOptions) SetRouteController(controller syncRouteController) {
 	d.routeController = controller
 }
 
+// SyncPodSelectorLabels exposes the runtime's generated pod-label contract to
+// daemon observation without allowing source-only controller labels into selectors.
+func SyncPodSelectorLabels(originName, cloneName string) map[string]string {
+	return syncworkload.GeneratedPodLabels(originName, cloneName)
+}
+
 func (d *SyncOptions) syncRuntime(ctx context.Context) *syncworkload.Runtime {
 	if d.runtime == nil {
 		if d.ctx != nil {
@@ -67,6 +79,9 @@ func (d *SyncOptions) syncRuntime(ctx context.Context) *syncworkload.Runtime {
 			TargetImage:       d.TargetImage,
 			LocalDir:          d.LocalDir,
 			RemoteDir:         d.RemoteDir,
+			ConnectionID:      d.ConnectionID,
+			SyncSessionID:     d.SyncSessionID,
+			OwnerID:           d.OwnerID,
 		}, d.clientset, d.factory, d.config, d.TargetWorkloadNames)
 	}
 	return d.runtime
@@ -102,13 +117,36 @@ func (d *SyncOptions) Cleanup(ctx context.Context, workloads ...string) error {
 		}
 		err = r.Cleanup(ctx, workloads...)
 	}
-	executeRollbackFuncs(ctx, d.getRollbackFuncs())
+	rollbackErr := executeRollbackFuncs(ctx, d.getRollbackFuncs())
 	if uninitialized {
 		plog.StepDone(ctx, "Stopped file sync")
 	} else {
 		plog.StepDone(ctx, "Stopped file sync for %d workloads", count)
 	}
-	return err
+	return errors.Join(err, rollbackErr)
+}
+
+// DeleteRoutes removes only this session's routes. Session rollback and clone
+// cleanup remain separate lifecycle stages for the resource adapters.
+func (d *SyncOptions) DeleteRoutes(ctx context.Context) error {
+	return d.cleanupRoutes(ctx, d.Workloads)
+}
+
+// DeleteClones deletes only this session's clones without running session rollback.
+func (d *SyncOptions) DeleteClones(ctx context.Context) error {
+	if d.runtime == nil && d.factory == nil {
+		plog.G(ctx).Debug("Skipping workload cleanup: kubernetes client not initialized")
+		return nil
+	}
+	return d.syncRuntime(ctx).Cleanup(ctx)
+}
+
+// StopWorkers stops and joins this session's local workers. Runtime.Stop is
+// idempotent, so this is safe after DeleteClones and on cleanup retries.
+func (d *SyncOptions) StopWorkers() {
+	if d.runtime != nil {
+		d.runtime.Stop()
+	}
 }
 
 func (d *SyncOptions) cleanupRoutes(ctx context.Context, requested []string) error {

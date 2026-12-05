@@ -24,7 +24,6 @@ import (
 	"k8s.io/utils/ptr"
 
 	clusterworkload "github.com/wencaiwulue/kubevpn/v2/pkg/cluster/workload"
-	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/inject"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
@@ -38,6 +37,9 @@ type Config struct {
 	TargetImage       string
 	LocalDir          string
 	RemoteDir         string
+	ConnectionID      string
+	SyncSessionID     string
+	OwnerID           string
 }
 
 // Runtime owns cloned workloads and local sync workers. Its context is a child
@@ -123,12 +125,18 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 		originName := u.GetName()
 		u.SetName(fmt.Sprintf("%s-sync-%s", u.GetName(), newUUID.String()[:5]))
 		d.targetWorkloadNames[workload] = fmt.Sprintf("%s/%s", controller.Mapping.Resource.GroupResource().Resource, u.GetName())
-		labelsMap := map[string]string{
-			config.ManageBy:   config.ConfigMapPodTrafficManager,
-			"owner-ref":       u.GetName(),
-			"origin-workload": originName,
+		selectorLabels := GeneratedPodLabels(originName, u.GetName())
+		metadataLabels := maps.Clone(selectorLabels)
+		if d.ConnectionID != "" {
+			metadataLabels["kubevpn.io/connection-id"] = d.ConnectionID
 		}
-		u.SetLabels(labels.Merge(u.GetLabels(), labelsMap))
+		if d.SyncSessionID != "" {
+			metadataLabels["kubevpn.io/sync-session-id"] = d.SyncSessionID
+		}
+		if d.OwnerID != "" {
+			metadataLabels["kubevpn.io/owner-id"] = d.OwnerID
+		}
+		u.SetLabels(labels.Merge(u.GetLabels(), metadataLabels))
 		u.SetDeletionGracePeriodSeconds(ptr.To[int64](60))
 		var path []string
 		var spec *v1.PodTemplateSpec
@@ -140,7 +148,7 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 			return err
 		}
 
-		err = unstructured.SetNestedStringMap(u.Object, labelsMap, "spec", "selector", "matchLabels")
+		err = unstructured.SetNestedStringMap(u.Object, selectorLabels, "spec", "selector", "matchLabels")
 		if err != nil {
 			return err
 		}
@@ -155,7 +163,7 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 				u:      u,
 				image:  image,
 				path:   path,
-				labels: labelsMap,
+				labels: metadataLabels,
 			}); err != nil {
 				return err
 			}
@@ -167,12 +175,12 @@ func (d *Runtime) DoSync(ctx context.Context, image string) error {
 		}
 		plog.G(ctx).Debugf("Created sync resource %s/%s in target cluster", u.GetObjectKind().GroupVersionKind().GroupKind().String(), u.GetName())
 		plog.G(ctx).Debugf("Waiting for sync resource %s/%s to be ready", u.GetObjectKind().GroupVersionKind().GroupKind().String(), u.GetName())
-		err = clusterworkload.WaitPodReady(ctx, d.clientset.CoreV1(), d.WorkloadNamespace, fields.SelectorFromSet(labelsMap).String(), "")
+		err = clusterworkload.WaitPodReady(ctx, d.clientset.CoreV1(), d.WorkloadNamespace, fields.SelectorFromSet(selectorLabels).String(), "")
 		if err != nil {
 			return err
 		}
 		if d.LocalDir != "" {
-			err = d.syncDir(ctx, fields.SelectorFromSet(labelsMap).String())
+			err = d.syncDir(ctx, fields.SelectorFromSet(selectorLabels).String())
 			if err != nil {
 				return err
 			}

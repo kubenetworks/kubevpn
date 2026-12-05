@@ -3,12 +3,14 @@ package action
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -81,10 +83,14 @@ users:
 	old.ManagerNamespace = "default"
 	old.OwnerID = "original-owner"
 	old.RequestRaw = raw
-	old.SetSync(&handler.SyncOptions{Workloads: []string{"deployment/web"}})
+	old.SetSyncSession("test", &handler.SyncOptions{Workloads: []string{"deployment/web"}})
 	logFile := &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "daemon.log")}
 	t.Cleanup(func() { _ = logFile.Close() })
-	svr := &Server{LogFile: logFile, GetClient: func(bool) (rpc.DaemonClient, error) { return cli, nil }, registry: connectionRegistry{list: []handler.Connection{old, &handler.ConnectOptions{ConnectionID: "other"}}}}
+	other := &handler.ConnectOptions{ConnectionID: "other"}
+	svr := &Server{
+		LogFile: logFile, GetClient: func(bool) (rpc.DaemonClient, error) { return cli, nil },
+		registry: connectionRegistry{list: []handler.Connection{old, other}}, resourceStore: selectionTestStore(old, other),
+	}
 	// A cached healthy result must never mask the fresh root verdict.
 	svr.sudoHealth = map[string]tunIP{old.ConnectionID: {status: StatusOk}}
 	return svr, old, req
@@ -165,7 +171,7 @@ func TestConnectRecovery_UserRetainsControlAndOriginalEndpoint(t *testing.T) {
 		t.Run(initial, func(t *testing.T) {
 			peer := &recoveryPeer{state: initial}
 			svr, old, req := recoveryUserFixture(t, recoveryGRPCClient(t, peer))
-			originalSync := old.GetSync()
+			originalSync := old.GetSyncSessions()["test"]
 			other := svr.registry.list[1]
 			lifecycle := NewSessionLifecycle(logrus.New())
 			defer lifecycle.Teardown()
@@ -175,7 +181,7 @@ func TestConnectRecovery_UserRetainsControlAndOriginalEndpoint(t *testing.T) {
 				if err := svr.redirectConnectToSudoDaemon(proto.Clone(req).(*rpc.ConnectRequest), stream, logrus.New()); err != nil {
 					t.Fatal(err)
 				}
-				if len(svr.registry.list) != 2 || svr.registry.list[0] != old || svr.registry.list[1] != other || old.GetSync() != originalSync || lifecycle.Ctx.Err() != nil {
+				if len(svr.registry.list) != 2 || svr.registry.list[0] != old || svr.registry.list[1] != other || old.GetSyncSessions()["test"] != originalSync || lifecycle.Ctx.Err() != nil {
 					t.Fatal("recovery replaced/cleaned control metadata, SSH lifecycle, or sibling")
 				}
 			}
@@ -271,7 +277,7 @@ func TestConnectRecovery_StatusErrorIsNotSuccess(t *testing.T) {
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected root Status failure, got %v", err)
 	}
-	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSync() == nil {
+	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSyncSessions()["test"] == nil {
 		t.Fatal("transient failure discarded metadata")
 	}
 	peer.mu.Lock()
@@ -288,7 +294,7 @@ func TestConnectRecovery_RebuildFailureCanRetry(t *testing.T) {
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("rebuild error hidden: %v", err)
 	}
-	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSync() == nil {
+	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSyncSessions()["test"] == nil {
 		t.Fatal("failed recovery discarded control state")
 	}
 	peer.mu.Lock()
@@ -325,23 +331,209 @@ type recoveryDataSession struct {
 	once           sync.Once
 	heartbeat      time.Time
 	configMapErr   error
+	cleanupErr     error
+	doConnectErr   error
 }
 
-func (s *recoveryDataSession) DoConnect(ctx context.Context) error { s.ctx = ctx; return nil }
-func (s *recoveryDataSession) Context() context.Context            { return s.ctx }
-func (s *recoveryDataSession) GetLastHeartbeat() time.Time         { return s.heartbeat }
-func (s *recoveryDataSession) GetLocalTunIP() (string, string)     { return "127.0.0.1", "" }
+func (s *recoveryDataSession) DoConnect(ctx context.Context) error {
+	s.ctx = ctx
+	s.heartbeat = time.Now()
+	return s.doConnectErr
+}
+func (s *recoveryDataSession) Context() context.Context        { return s.ctx }
+func (s *recoveryDataSession) GetLastHeartbeat() time.Time     { return s.heartbeat }
+func (s *recoveryDataSession) GetLocalTunIP() (string, string) { return "127.0.0.1", "" }
 func (s *recoveryDataSession) StatusSnapshot(context.Context) (handler.SessionStatus, error) {
 	return handler.SessionStatus{}, s.configMapErr
 }
-func (s *recoveryDataSession) Cleanup(ctx context.Context) {
+func (s *recoveryDataSession) Cleanup(ctx context.Context) error {
 	s.once.Do(func() {
 		if s.cleanupStarted != nil {
 			close(s.cleanupStarted)
 			<-s.cleanupRelease
 		}
-		s.DataSession.Cleanup(ctx)
 	})
+	return s.DataSession.Cleanup(ctx)
+}
+
+func TestFinalReviewRecoveryCleanupReturnsUnderlyingErrorEveryCall(t *testing.T) {
+	session := &recoveryDataSession{DataSession: &handler.DataSession{ConnectionID: "cleanup-error"}}
+	cleanupErr := errors.New("underlying cleanup failure")
+	session.AddRollbackFunc(func() error { return cleanupErr })
+	for call := 1; call <= 2; call++ {
+		if err := session.Cleanup(context.Background()); !errors.Is(err, cleanupErr) {
+			t.Fatalf("cleanup call %d error = %v, want underlying cause", call, err)
+		}
+	}
+}
+
+func finalReviewRootConnect(cli rpc.DaemonClient, req *rpc.ConnectRequest) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := cli.Connect(ctx)
+	if err != nil {
+		return err
+	}
+	if err = stream.Send(req); err != nil {
+		return err
+	}
+	_ = stream.CloseSend()
+	for {
+		_, err = stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func finalReviewRPCErrorContains(err, cause error) bool {
+	return err != nil && cause != nil && strings.Contains(err.Error(), cause.Error())
+}
+
+func TestFinalReviewRootFailedReplacementRetainsOldSession(t *testing.T) {
+	root := &Server{IsSudo: true, LogFile: &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "root-replacement.log")}}
+	t.Cleanup(func() { _ = root.LogFile.Close() })
+	var built []*recoveryDataSession
+	root.newDataSession = func(ds *handler.DataSession) handler.DataPlane {
+		session := &recoveryDataSession{DataSession: ds}
+		session.AddRollbackFunc(func() error { return session.cleanupErr })
+		built = append(built, session)
+		return session
+	}
+	cli := recoveryGRPCClient(t, root)
+	req := &rpc.ConnectRequest{ConnectionID: "root-replace", Namespace: "default", ManagerNamespace: "default", KubeconfigBytes: actionSyncKubeconfig}
+	if err := finalReviewRootConnect(cli, req); err != nil {
+		t.Fatal(err)
+	}
+	old := built[0]
+	cleanupErr := errors.New("replacement cleanup failed")
+	old.cleanupErr = cleanupErr
+	cancel, cancelFunc := context.WithCancel(context.Background())
+	cancelFunc()
+	old.ctx = cancel
+
+	err := finalReviewRootConnect(cli, req)
+	if !finalReviewRPCErrorContains(err, cleanupErr) {
+		t.Fatalf("replacement Connect error = %v, want cleanup cause", err)
+	}
+	if current, _ := root.registry.find(req.ConnectionID); current != old || len(built) != 1 {
+		t.Fatal("failed replacement discarded old identity or allocated a duplicate")
+	}
+	old.cleanupErr = nil
+	if err = finalReviewRootConnect(cli, req); err != nil {
+		t.Fatal(err)
+	}
+	if current, _ := root.registry.find(req.ConnectionID); current == old || len(built) != 2 {
+		t.Fatal("successful retry did not replace the old session exactly once")
+	}
+}
+
+func TestFinalReviewRootRetainsPartialDataSessionForRetry(t *testing.T) {
+	root := &Server{IsSudo: true, LogFile: &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "root-partial.log")}}
+	t.Cleanup(func() { _ = root.LogFile.Close() })
+	var built []*recoveryDataSession
+	root.newDataSession = func(ds *handler.DataSession) handler.DataPlane {
+		session := &recoveryDataSession{DataSession: ds}
+		session.AddRollbackFunc(func() error { return session.cleanupErr })
+		built = append(built, session)
+		return session
+	}
+	cli := recoveryGRPCClient(t, root)
+	req := &rpc.ConnectRequest{ConnectionID: "root-partial", Namespace: "default", ManagerNamespace: "default", KubeconfigBytes: actionSyncKubeconfig}
+	connectErr := errors.New("data plane initialization failed")
+	cleanupErr := errors.New("partial cleanup failed")
+	var first *recoveryDataSession
+	root.newDataSession = func(ds *handler.DataSession) handler.DataPlane {
+		session := &recoveryDataSession{DataSession: ds, doConnectErr: connectErr, cleanupErr: cleanupErr}
+		session.AddRollbackFunc(func() error { return session.cleanupErr })
+		built = append(built, session)
+		return session
+	}
+	err := finalReviewRootConnect(cli, req)
+	if !finalReviewRPCErrorContains(err, connectErr) || !finalReviewRPCErrorContains(err, cleanupErr) {
+		t.Fatalf("partial Connect error = %v, want initialization and cleanup causes", err)
+	}
+	partial, _ := root.registry.find(req.ConnectionID)
+	if partial == nil || len(built) != 1 {
+		t.Fatal("failed partial DataSession lost its retry identity")
+	}
+	first = built[0]
+	err = finalReviewRootConnect(cli, req)
+	if !finalReviewRPCErrorContains(err, cleanupErr) || len(built) != 1 {
+		t.Fatalf("partial retry error = %v, built = %d; want cleanup retry without duplicate", err, len(built))
+	}
+	first.doConnectErr = nil
+	first.cleanupErr = nil
+	connectErr = nil
+	cleanupErr = nil
+	if err = finalReviewRootConnect(cli, req); err != nil {
+		t.Fatal(err)
+	}
+	if current, _ := root.registry.find(req.ConnectionID); current == first || len(built) != 2 {
+		t.Fatal("partial retry did not publish exactly one healthy replacement")
+	}
+}
+
+func TestFinalReviewRootRetainsInitializationCleanupFailure(t *testing.T) {
+	root := &Server{IsSudo: true, LogFile: &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "root-init-cleanup.log")}}
+	t.Cleanup(func() { _ = root.LogFile.Close() })
+	cleanupErr := errors.New("initialization cleanup failed")
+	var built []*recoveryDataSession
+	root.newDataSession = func(ds *handler.DataSession) handler.DataPlane {
+		session := &recoveryDataSession{DataSession: ds, cleanupErr: cleanupErr}
+		session.AddRollbackFunc(func() error { return session.cleanupErr })
+		built = append(built, session)
+		return session
+	}
+	cli := recoveryGRPCClient(t, root)
+	req := &rpc.ConnectRequest{ConnectionID: "root-init-partial", Namespace: "default", ManagerNamespace: "default", KubeconfigBytes: "not-a-kubeconfig"}
+	err := finalReviewRootConnect(cli, req)
+	if !finalReviewRPCErrorContains(err, cleanupErr) {
+		t.Fatalf("initialization Connect error = %v, want cleanup cause", err)
+	}
+	partial, _ := root.registry.find(req.ConnectionID)
+	if partial == nil || len(built) != 1 {
+		t.Fatal("initialization cleanup failure lost the partial DataSession")
+	}
+	err = finalReviewRootConnect(cli, req)
+	if !finalReviewRPCErrorContains(err, cleanupErr) || len(built) != 1 {
+		t.Fatalf("initialization retry error = %v, built = %d", err, len(built))
+	}
+}
+
+func TestFinalReviewSuccessfulRootDisconnectClearsPartialMarker(t *testing.T) {
+	root := &Server{IsSudo: true, LogFile: &lumberjack.Logger{Filename: filepath.Join(t.TempDir(), "root-marker.log")}}
+	t.Cleanup(func() { _ = root.LogFile.Close() })
+	cleanupErr := errors.New("partial marker cleanup")
+	var partial *recoveryDataSession
+	root.newDataSession = func(ds *handler.DataSession) handler.DataPlane {
+		partial = &recoveryDataSession{DataSession: ds, doConnectErr: errors.New("partial startup"), cleanupErr: cleanupErr}
+		partial.AddRollbackFunc(func() error { return partial.cleanupErr })
+		return partial
+	}
+	cli := recoveryGRPCClient(t, root)
+	req := &rpc.ConnectRequest{ConnectionID: "partial-marker", Namespace: "default", ManagerNamespace: "default", KubeconfigBytes: actionSyncKubeconfig}
+	if err := finalReviewRootConnect(cli, req); !finalReviewRPCErrorContains(err, cleanupErr) {
+		t.Fatalf("partial Connect error = %v", err)
+	}
+	if _, ok := root.partialDataSessions[partial]; !ok {
+		t.Fatal("partial session marker was not retained")
+	}
+	root.registry.add(&handler.DataSession{ConnectionID: "remaining-marker-test"}, false)
+	partial.cleanupErr = nil
+	connectionID := req.ConnectionID
+	if err := root.Disconnect(&disconnectGraphStream{ctx: context.Background(), req: &rpc.DisconnectRequest{ConnectionID: &connectionID}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := root.partialDataSessions[partial]; ok {
+		t.Fatal("successful direct Disconnect leaked the obsolete partial-session marker")
+	}
+	if current, _ := root.registry.find(connectionID); current != nil {
+		t.Fatal("successful direct Disconnect retained the partial runtime")
+	}
 }
 
 func TestConnectRecovery_RootSerializedReplacement(t *testing.T) {
@@ -453,7 +645,7 @@ func TestConnectRecovery_RootSerializedReplacement(t *testing.T) {
 	if len(built) != 3 || replacement == old || retained != replacement || sibling != other || count != 2 {
 		t.Fatal("replacement duplicated, erased by delayed retirement, or removed sibling")
 	}
-	if user.registry.list[0] != control || control.GetSync() == nil {
+	if user.registry.list[0] != control || control.GetSyncSessions()["test"] == nil {
 		t.Fatal("control metadata lost")
 	}
 	if err := connect(rootReq); err != nil {
@@ -486,7 +678,7 @@ func TestConnectRecovery_StatusTimeoutPreservesControl(t *testing.T) {
 	if err == nil || time.Since(start) > time.Second {
 		t.Fatalf("unbounded or successful stalled Status: %v", err)
 	}
-	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSync() == nil {
+	if len(svr.registry.list) != 2 || svr.registry.list[0] != old || old.GetSyncSessions()["test"] == nil {
 		t.Fatal("timeout discarded control state")
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 // makeKubeconfig builds a minimal kubeconfig YAML with the given server URL.
@@ -229,6 +230,96 @@ func TestConvertToTempKubeconfigFile(t *testing.T) {
 			t.Fatalf("expected %d unique temp kubeconfig paths, got %d (collision)", n, len(seen))
 		}
 	})
+}
+
+func TestConvertToTempKubeconfigFileReplacesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	path := filepath.Join(dir, "kubeconfig")
+	oldContent := makeKubeconfig("https://old.example.com:6443")
+	newContent := makeKubeconfig("https://new.example.com:6443")
+	if err := os.WriteFile(target, oldContent, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows symlink creation requires additional privileges: %v", err)
+		}
+		t.Fatal(err)
+	}
+
+	got, err := ConvertToTempKubeconfigFile(newContent, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != path {
+		t.Fatalf("returned path=%q, want %q", got, path)
+	}
+	assertKubeconfigFileContent(t, path, newContent)
+	assertKubeconfigFileContent(t, target, oldContent)
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("materialized path is still a symlink")
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatalf("replacement mode=%o, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestConvertToTempKubeconfigFileReplacesPermissiveExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "kubeconfig")
+	observer := filepath.Join(dir, "existing-inode-observer")
+	oldContent := makeKubeconfig("https://old.example.com:6443")
+	newContent := makeKubeconfig("https://new.example.com:6443")
+	if err := os.WriteFile(path, oldContent, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, observer); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows hard link creation is unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+
+	got, err := ConvertToTempKubeconfigFile(newContent, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != path {
+		t.Fatalf("returned path=%q, want %q", got, path)
+	}
+	assertKubeconfigFileContent(t, path, newContent)
+	assertKubeconfigFileContent(t, observer, oldContent)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0600 {
+			t.Fatalf("replacement mode=%o, want 0600", info.Mode().Perm())
+		}
+	}
+}
+
+func assertKubeconfigFileContent(t *testing.T, path string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("%s content differs", path)
+	}
+	if _, err = clientcmd.Load(got); err != nil {
+		t.Fatalf("%s is not loadable kubeconfig: %v", path, err)
+	}
 }
 
 func TestInitFactoryByBytes(t *testing.T) {

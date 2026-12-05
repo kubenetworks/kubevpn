@@ -153,6 +153,12 @@ func GetTempPath() string {
 	return filepath.Join(homePath, TempDir)
 }
 
+// GetProcessReferencePath returns the cross-process, file-backed reference
+// directory. These records are deliberately separate from the lifecycle Store.
+func GetProcessReferencePath() string {
+	return filepath.Join(GetTempPath(), "process-references")
+}
+
 // GetDaemonLogPath returns the log file path for the user or root daemon.
 func GetDaemonLogPath(isSudo bool) string {
 	if isSudo {
@@ -169,4 +175,9 @@ func GetPProfPath() string {
 // GetDBPath returns the file path for the local embedded database.
 func GetDBPath() string {
 	return filepath.Join(daemonPath, DBFile)
+}
+
+// GetLifecycleStorePath returns the file path for the lifecycle resource store.
+func GetLifecycleStorePath() string {
+	return filepath.Join(daemonPath, "resources.yaml")
 }

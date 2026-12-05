@@ -125,14 +125,15 @@ func (o *SvrOption) Start(ctx context.Context) error {
 	handler := createDowngradingHandler(svr, http.HandlerFunc(http.DefaultServeMux.ServeHTTP))
 	downgradingServer.Handler = h2c.NewHandler(handler, &h2Server)
 	o.uptime = time.Now().Unix()
-	// remember to close http server, otherwise daemon will not quit successfully
+	// Cancel is invoked by Quit after resource cleanup. It must only shut down
+	// the server: calling Quit here would re-enter beginQuit while the outer Quit
+	// still holds the daemon admission write lock, deadlocking before Close.
 	cleanup := func() {
-		o.svr.Cancel = nil
-		_ = o.svr.Quit(nil)
 		_ = downgradingServer.Close()
 		closeLogging()
 	}
-	o.svr = &action.Server{Cancel: cleanup, IsSudo: o.IsSudo, GetClient: GetClient, InvalidateClient: InvalidateClient, LogFile: l, ID: o.ID}
+	o.svr = &action.Server{IsSudo: o.IsSudo, GetClient: GetClient, InvalidateClient: InvalidateClient, LogFile: l, ID: o.ID}
+	o.svr.SetCancel(cleanup)
 	if !o.IsSudo {
 		go o.svr.RestoreAndReconcile(o.ctx)
 		// Continuously track root-daemon liveness so `kubevpn status` reflects a crashed
@@ -143,13 +144,14 @@ func (o *SvrOption) Start(ctx context.Context) error {
 	return downgradingServer.Serve(lis)
 }
 
-// Stop cancels the server context and invokes the server's cleanup callback to shut down gracefully.
+// Stop cancels the server context and enters the same one-shot cleanup as a Quit
+// RPC. The action server serializes concurrent calls and suppresses duplicates.
 func (o *SvrOption) Stop() {
 	if o.cancel != nil {
 		o.cancel()
 	}
-	if o.svr != nil && o.svr.Cancel != nil {
-		o.svr.Cancel()
+	if o.svr != nil {
+		_ = o.svr.Quit(nil)
 	}
 }
 

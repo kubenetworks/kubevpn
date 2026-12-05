@@ -4,21 +4,90 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 
 	"k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	v2 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/resource"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/restmapper"
 	"k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/polymorphichelpers"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 )
 
+// contextRESTClientGetter applies one caller context to every request made by
+// kubectl's builder, whose discovery and resource helpers otherwise use TODO.
+type contextRESTClientGetter struct {
+	genericclioptions.RESTClientGetter
+	ctx context.Context
+}
+
+type contextRoundTripper struct {
+	ctx  context.Context
+	next http.RoundTripper
+}
+
+func (t *contextRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return t.next.RoundTrip(request.WithContext(t.ctx))
+}
+
+func (g *contextRESTClientGetter) ToRESTConfig() (*rest.Config, error) {
+	config, err := g.RESTClientGetter.ToRESTConfig()
+	if err != nil {
+		return nil, err
+	}
+	config = rest.CopyConfig(config)
+	wrap := config.WrapTransport
+	config.WrapTransport = func(next http.RoundTripper) http.RoundTripper {
+		if wrap != nil {
+			next = wrap(next)
+		}
+		return &contextRoundTripper{ctx: g.ctx, next: next}
+	}
+	return config, nil
+}
+
+func (g *contextRESTClientGetter) ToDiscoveryClient() (discovery.CachedDiscoveryInterface, error) {
+	config, err := g.ToRESTConfig()
+	if err != nil {
+		return nil, err
+	}
+	client, err := discovery.NewDiscoveryClientForConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	return memory.NewMemCacheClient(client), nil
+}
+
+func (g *contextRESTClientGetter) ToRESTMapper() (meta.RESTMapper, error) {
+	client, err := g.ToDiscoveryClient()
+	if err != nil {
+		return nil, err
+	}
+	mapper := restmapper.NewDeferredDiscoveryRESTMapper(client)
+	return restmapper.NewShortcutExpander(mapper, client, func(string) {}), nil
+}
+
 // GetUnstructuredObject fetches a single Kubernetes resource by type/name string and returns its resource.Info.
 func GetUnstructuredObject(f util.Factory, ns string, workloads string) (*resource.Info, error) {
+	return getUnstructuredObject(f, ns, workloads)
+}
+
+// GetUnstructuredObjectWithContext applies ctx to discovery and object retrieval.
+func GetUnstructuredObjectWithContext(ctx context.Context, f util.Factory, ns string, workloads string) (*resource.Info, error) {
+	getter := &contextRESTClientGetter{RESTClientGetter: f, ctx: ctx}
+	return getUnstructuredObject(util.NewFactory(util.NewMatchVersionFlags(getter)), ns, workloads)
+}
+
+func getUnstructuredObject(f util.Factory, ns string, workloads string) (*resource.Info, error) {
 	do := f.NewBuilder().
 		Unstructured().
 		NamespaceParam(ns).DefaultNamespace().AllNamespaces(false).

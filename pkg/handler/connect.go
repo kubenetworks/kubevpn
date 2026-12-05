@@ -45,9 +45,9 @@ type ConnectOptions struct {
 	// Control-plane only: SSH jump host IPs (added to API server IPs at CIDR detection).
 	SshHosts []net.IP `json:"-"`
 
-	// Control-plane only: file sync.
-	syncMu sync.RWMutex
-	Sync   *SyncOptions
+	// Control-plane only: independent file sync sessions keyed by session ID.
+	syncMu       sync.RWMutex
+	SyncSessions map[string]*SyncOptions
 
 	// Control-plane only: user-daemon-managed local SOCKS5 proxy for this connection.
 	// Persisted so status can report them and daemon-restart replay reflects them. The
@@ -95,11 +95,16 @@ func (c *ConnectOptions) StatusSnapshot(ctx context.Context) (SessionStatus, err
 	if cm != nil {
 		status.Envoy = cm.Data[config.KeyEnvoy]
 	}
-	if s := c.GetSync(); s != nil {
-		status.Sync = &SyncStatus{
-			Workloads: slices.Clone(s.Workloads), Headers: maps.Clone(s.Headers),
-			TargetWorkloadNames: maps.Clone(s.TargetWorkloadNames), SyncthingGUIAddr: s.GetSyncthingGUIAddr(),
+	sessions := c.GetSyncSessions()
+	for _, id := range slices.Sorted(maps.Keys(sessions)) {
+		s := sessions[id]
+		if s == nil {
+			continue
 		}
+		status.Syncs = append(status.Syncs, SyncStatus{
+			Workloads: slices.Clone(s.Workloads), RequestWorkloads: slices.Clone(s.RequestWorkloads), Headers: maps.Clone(s.Headers),
+			TargetWorkloadNames: maps.Clone(s.TargetWorkloadNames), SyncthingGUIAddr: s.GetSyncthingGUIAddr(),
+		})
 	}
 	return status, err
 }
@@ -240,18 +245,32 @@ func (c *ConnectOptions) GetConfigMapInformer() cache.SharedInformer {
 	return c.getConfigMapStore().GetInformer()
 }
 
-// GetSync returns the SyncOptions associated with this connection, or nil.
-func (c *ConnectOptions) GetSync() *SyncOptions {
+// GetSyncSessions returns a detached map of the connection's sync sessions.
+func (c *ConnectOptions) GetSyncSessions() map[string]*SyncOptions {
 	c.syncMu.RLock()
 	defer c.syncMu.RUnlock()
-	return c.Sync
+	out := make(map[string]*SyncOptions, len(c.SyncSessions))
+	for id, opts := range c.SyncSessions {
+		out[id] = opts
+	}
+	return out
 }
 
-// SetSync stores the SyncOptions associated with this connection.
-func (c *ConnectOptions) SetSync(s *SyncOptions) {
+// SetSyncSession stores an independent sync session by its stable session ID.
+func (c *ConnectOptions) SetSyncSession(id string, opts *SyncOptions) {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
-	c.Sync = s
+	if c.SyncSessions == nil {
+		c.SyncSessions = map[string]*SyncOptions{}
+	}
+	c.SyncSessions[id] = opts
+}
+
+// RemoveSyncSession removes only the selected sync session.
+func (c *ConnectOptions) RemoveSyncSession(id string) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	delete(c.SyncSessions, id)
 }
 
 // CreateRemoteInboundPod attaches workloads to node-boundary agents for inbound

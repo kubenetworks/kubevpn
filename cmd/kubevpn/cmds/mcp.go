@@ -7,6 +7,8 @@ import (
 	"k8s.io/kubectl/pkg/util/templates"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	pkgmcp "github.com/wencaiwulue/kubevpn/v2/pkg/mcp"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
@@ -21,6 +23,19 @@ workflow (status, connect, proxy, leave, disconnect, logs) to AI coding agents.
 Destructive operations (uninstall, reset, quit) are intentionally not exposed.
 See https://kubevpn.dev for the agent usage guide.`)),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			process := lifecycle.StartProcess(lifecycle.ResourceKey{Kind: lifecycle.KindProcessSession, ID: "mcp"})
+			defer func() {
+				cleanupCtx, cancel := detachedCleanupContext(cmd.Context())
+				defer cancel()
+				if err := process.Close(cleanupCtx); err != nil {
+					plog.G(cleanupCtx).Errorf("mcp cleanup failed: %v", err)
+				}
+			}()
+			runtimeCtx, err := contextWithProcessCleanup(cmd.Context(), process)
+			if err != nil {
+				return err
+			}
+
 			bytes, ns, err := util.ConvertToKubeConfigBytes(f)
 			if err != nil {
 				return err
@@ -31,7 +46,7 @@ See https://kubevpn.dev for the agent usage guide.`)),
 				OriginKubeconfigPath: util.GetKubeConfigPath(f),
 				Version:              config.Version,
 			}
-			return pkgmcp.Run(cmd.Context(), opts)
+			return pkgmcp.Run(runtimeCtx, opts)
 		},
 	}
 	return cmd

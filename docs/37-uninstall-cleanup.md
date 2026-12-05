@@ -7,9 +7,10 @@ This document covers two related teardown paths:
 - **`kubevpn uninstall`** — a deliberate, cluster-wide removal of *all* server-side KubeVPN
   resources from a namespace (the traffic manager Deployment, Service, ConfigMap, Secret, RBAC,
   Jobs, helper pod) plus the local Docker network.
-- **Process-exit cleanup** (`ConnectOptions.Cleanup`) — the automatic, best-effort teardown a
-  daemon runs when a connection ends or the daemon catches a termination signal. It is
-  *connection-scoped* (releases leases, leaves proxies, runs rollbacks), not cluster-wide.
+- **Process-exit cleanup** (`ConnectOptions.Cleanup`) — the retryable, connection-scoped teardown
+  coordinated by the lifecycle Manager when a connection ends or the daemon catches a termination
+  signal. Partial failure is returned, retained as `CleanupPending`, and never presented as complete
+  success; it is not cluster-wide.
 
 The two are complementary: cleanup unwinds one connection; uninstall removes the shared
 infrastructure that survives across connections. Workload-level restore (leave/reset) is a third,
@@ -17,9 +18,12 @@ narrower concern — see [36-workload-restore.md](36-workload-restore.md).
 
 ## 2. Uninstall (`action.Uninstall`)
 
-The `Uninstall` RPC builds a self-contained client from the request kubeconfig (no active
-connection needed) and calls the package-level `Uninstall`, which deletes every resource by the
-shared name `config.ConfigMapPodTrafficManager`, each with `GracePeriodSeconds=0`:
+The `Uninstall` RPC builds a self-contained client from the request kubeconfig, derives the exact
+ConnectionID through manager-namespace detection plus that cluster's namespace UID, and attempts
+to delete that Connection graph through the lifecycle Manager. A namespace string alone is never
+used to choose a connection because different clusters can share it. The RPC independently invokes
+the shared `TrafficManagerAdapter`. The adapter deletes every resource by the shared name
+`config.ConfigMapPodTrafficManager`, each with `GracePeriodSeconds=0`:
 
 ```
 Uninstall(ctx, clientset, ns)                          pkg/daemon/action/uninstall.go
@@ -35,13 +39,20 @@ Uninstall(ctx, clientset, ns)                          pkg/daemon/action/uninsta
   └── cleanupLocalContainer(ctx)                        ── remove local Docker network if empty
 ```
 
-- Every delete error is **ignored** (`_ =`): uninstall is idempotent and must make progress even
-  if some resources were already gone or partially created.
+- Kubernetes `NotFound` responses are successful idempotent deletion. Every other deletion error
+  is joined and returned; a Connection or identity-resolution failure never skips shared-manager
+  deletion, and manager success is not printed as overall success when any stage failed. Identity
+  resolution errors enter the same partial-result aggregate and suppress `StepDone`. Partial cleanup is wrapped
+  with `config.ErrCleanupFailed` (exit code 92), while the original causes remain available through
+  `errors.Is`/`errors.As`. A failed Connection remains `CleanupPending` for retry. If the Store
+  cannot open, the exact runtime target is still cleaned directly, the shared-manager deletion is
+  still attempted, and all independent errors are joined.
 - `cleanupLocalContainer` inspects the `kubevpn-traffic-manager` Docker network and removes it only
   when it has no remaining containers (relevant to `kubevpn run`/`dev` — see
-  [20-kubevpn-run.md](20-kubevpn-run.md)).
-- The CLI `uninstall` command first `StartupDaemon` + `Disconnect` (best-effort) so the local VPN
-  is torn down before the cluster resources disappear.
+  [20-kubevpn-run.md](20-kubevpn-run.md)). This legacy local cleanup remains best-effort.
+- The CLI `uninstall` command starts the daemon and sends one `Uninstall` request. The RPC owns
+  both graph and shared-manager deletion, so their errors are returned together rather than a
+  best-effort CLI disconnect being discarded.
 
 This is the inverse of the deployment described in
 [24-traffic-manager-deployment.md](24-traffic-manager-deployment.md).
@@ -110,15 +121,16 @@ expires and the reaper reclaims it — see [03-dhcp-ip-allocation.md](03-dhcp-ip
 
 Both cleanup paths run `executeRollbackFuncs(getRollbackFuncs())`. Components register undo
 closures during setup via `ConnectOptions.AddRollbackFunc` (and `SyncOptions.AddRollbackFunc` for
-sync). Each is invoked best-effort; errors are logged as warnings, never fatal. This is the
-generic "undo what I did" hook (e.g. restoring a Service targetPort, removing an injected route).
+sync). Every non-nil function runs; errors are logged, joined, and returned so the containing graph
+stays retryable. This is the generic "undo what I did" hook (for example removing an injected route),
+not a blanket success path.
 
 ## 5. Related Files
 
 | File | Purpose |
 |---|---|
 | `pkg/daemon/action/uninstall.go` | `Uninstall` RPC + package `Uninstall` + `cleanupLocalContainer` |
-| `cmd/kubevpn/cmds/uninstall.go` | CLI: disconnect then uninstall |
+| `cmd/kubevpn/cmds/uninstall.go` | CLI: one Uninstall RPC owns connection-graph then shared-manager cleanup |
 | `pkg/handler/cleaner.go` | `ConnectOptions.Cleanup`, `cleanupControlPlane`, `executeRollbackFuncs` |
 | `pkg/handler/data_session.go` | `DataSession.Cleanup`, `cleanupDataPlane`, `setupSignalHandler` |
 | `pkg/handler/session_base.go` | `SessionBase.cleanup` (shared mutex gate), `AddRollbackFunc`, `getRollbackFuncs` |
@@ -130,3 +142,4 @@ generic "undo what I did" hook (e.g. restoring a Service targetPort, removing an
 - [02-dual-daemon.md](02-dual-daemon.md) — control-plane vs data-plane split
 - [03-dhcp-ip-allocation.md](03-dhcp-ip-allocation.md) — why TUN IP is reclaimed by lease expiry
 - [12-session-lifecycle.md](12-session-lifecycle.md) — `SessionLifecycle` cleanup ordering
+- [57-resource-lifecycle.md](57-resource-lifecycle.md) — graph ownership, CleanupPending, Store v2 and acceptance
