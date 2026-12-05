@@ -78,6 +78,11 @@ so a stall in the gate itself never becomes a false failure.
 A and B are layered defenses, not alternatives: A lowers the chance of a stall; B tolerates one
 if it still happens.
 
+The macOS Pod Ready wait is bounded by `build/ci/wait_for_pods.sh`: 15 minutes by
+default, with a 20-minute workflow step hard limit. Timeout prints Pod status and
+descriptions and fails the job instead of restarting a fresh one-hour wait forever.
+Set `POD_WAIT_DEADLINE_SECONDS` only for deliberate local diagnostics.
+
 ## 5. Limitations
 
 - minikube `cpus/memory` are already `max` on the runner — no further headroom there.

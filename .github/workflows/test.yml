@@ -288,8 +288,9 @@ jobs:
           kubevpn version
 
       - name: Wait for pods reviews to be ready
+        timeout-minutes: 20
         run: |
-          while ! kubectl wait --for=condition=Ready pods --all --timeout=3600s; do sleep 2; done
+          bash build/ci/wait_for_pods.sh
           kubectl get svc -A -o wide || true
           kubectl get pod -A -o wide || true
           kubectl get all -o wide || true
