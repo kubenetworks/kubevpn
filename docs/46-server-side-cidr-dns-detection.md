@@ -104,15 +104,19 @@ on the client** (see below).
   per-client view: it depends on the client's connect scope / namespace model
   (`07-namespace-model.md`) and the client's own RBAC. Moving it to the manager would force
   the manager SA to hold cluster-wide `namespaces list` and could surface namespaces the
-  client is not entitled to resolve. Keep it client-side. If the initial client List fails,
+  client is not entitled to resolve. Keep it client-side. One enumeration drains Namespace List continuation pages until empty while
+  retaining workload-first order and duplicate/empty filtering. If the initial client List fails,
   the connection proceeds with the workload namespace and a single recovery worker retries
   with the existing watcher backoff. Recovery applies namespace/search, hosts, and platform
-  DNS as a transaction: the last complete state stays published on failure, previous hosts
-  are restored before previous platform DNS, and rollback errors are joined. Only a fully
-  successful update starts missing per-namespace route watchers (Windows retains its single
-  watcher) and clears the degraded flag; empty recovered namespaces are never admitted. It
-  exits after successful enumeration;
-  there is no steady-state polling and namespace enumeration is not moved into the manager.
+  DNS as a transaction: the last complete state stays published on failure, an exact snapshot
+  of previous desired managed hosts entries is restored without Service re-resolution before
+  previous platform DNS, and rollback errors are joined. Only a fully successful update starts
+  missing per-namespace route watchers (Windows retains its single watcher) and clears the
+  degraded flag; empty recovered namespaces are never admitted. A legacy initial empty-namespace
+  diagnostic stream is independently canceled and joined, removed from the registry, and its
+  Service bucket cleared before recovered session-owned watchers start. Recovery exits after
+  successful enumeration; there is no steady-state polling and namespace enumeration is not
+  moved into the manager.
 
 ## Stays on the client (non-goals)
 

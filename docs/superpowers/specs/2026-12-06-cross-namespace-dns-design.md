@@ -83,8 +83,9 @@ The client retains `listResolvableNamespaces`. Its ordered namespace list is the
 policy:
 
 - `WorkloadNamespace` is always first.
-- Other successfully listed namespaces follow in deterministic API List order.
+- Other successfully listed namespaces follow in deterministic API List order across all continuation pages.
 - Duplicate and empty names are omitted.
+- Enumeration drains `Continue` until empty; any page error is an enumeration error, not partial success.
 - The ordered list becomes `dns.Config.Ns`, which defines short-name priority.
 
 A Namespace List error is logged with the actual error. The connection initially continues with
@@ -98,6 +99,11 @@ On recovery, the client:
 2. Starts subscriptions for newly visible namespaces.
 3. Updates platform search domains without replacing the global resolver.
 4. Applies subsequent Service snapshots through the same hosts path.
+
+If legacy startup created an empty-namespace diagnostic stream, successful recovery cancels and
+joins that stream, removes its registration, and clears its Service bucket through normal
+reconciliation before starting recovered session-owned subscriptions. The retry worker exits;
+its context never owns long-lived replacement watchers. Windows keeps its existing single watcher.
 
 ### 4.2 Existing per-namespace server streams
 
@@ -183,6 +189,7 @@ macOS:
 
 - Retains current initial hosts population and `/etc/resolver` files.
 - Reuses the common priority and reconciliation rules.
+- Captures Services, Search, and Ns in one locked live snapshot and serializes resolver generation/application with namespace candidate publication.
 - Does not assume a domain-specific resolver file independently provides global short-name search
   expansion.
 

@@ -18,14 +18,21 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
 
+type namespaceWatcher struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 type dnsState struct {
 	extraHost []dns.Entry
 	dnsConfig *dns.Config
 
-	mu                  sync.RWMutex
-	namespaces          []string
-	namespaceListFailed bool
-	watchingNamespaces  map[string]struct{}
+	mu                    sync.RWMutex
+	namespaces            []string
+	namespaceListFailed   bool
+	watchingNamespaces    map[string]struct{}
+	emptyNamespaceWatcher *namespaceWatcher
 }
 
 // GetExtraHost returns the extra DNS host entries accumulated by AddExtraRoute.
@@ -123,23 +130,29 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 // workload fallback (including an uninitialized empty value) and actual error are returned.
 func (nm *Runtime) listResolvableNamespaces(ctx context.Context) ([]string, error) {
 	ns := []string{nm.cfg.WorkloadNamespace}
-	list, err := nm.cfg.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{Limit: 500})
-	if err != nil {
-		plog.G(ctx).Debugf("list namespaces for DNS search expansion failed; using only %q: %v", nm.cfg.WorkloadNamespace, err)
-		return ns, err
-	}
-	resolved := make([]string, 0, len(list.Items)+1)
+	resolved := make([]string, 0, 1)
 	if nm.cfg.WorkloadNamespace != "" {
 		resolved = append(resolved, nm.cfg.WorkloadNamespace)
 	}
 	seen := sets.New[string](resolved...)
-	for _, item := range list.Items {
-		if item.Name != "" && !seen.Has(item.Name) {
-			seen.Insert(item.Name)
-			resolved = append(resolved, item.Name)
+	continueToken := ""
+	for {
+		list, err := nm.cfg.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{Limit: 500, Continue: continueToken})
+		if err != nil {
+			plog.G(ctx).Debugf("list namespaces for DNS search expansion failed; using only %q: %v", nm.cfg.WorkloadNamespace, err)
+			return ns, err
+		}
+		for _, item := range list.Items {
+			if item.Name != "" && !seen.Has(item.Name) {
+				seen.Insert(item.Name)
+				resolved = append(resolved, item.Name)
+			}
+		}
+		continueToken = list.Continue
+		if continueToken == "" {
+			return resolved, nil
 		}
 	}
-	return resolved, nil
 }
 
 // listServicesForHosts lists services in the given namespaces for /etc/hosts population on macOS.

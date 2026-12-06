@@ -46,10 +46,24 @@ func (c *Config) applyResolvers(ctx context.Context) {
 }
 
 func (c *Config) usingResolver(ctx context.Context) {
-	var clientConfig = c.Config
-	// clientConfig.Servers[0] is used below; bail out safely if the pod resolv.conf yielded no
-	// nameserver (Linux/Windows already guard this — keep macOS consistent instead of panicking).
-	if clientConfig == nil || len(clientConfig.Servers) == 0 {
+	// Keep one coherent live snapshot through resolver generation and application.
+	// Namespace recovery holds the live lock across candidate setup/publication, so
+	// an older live update cannot overwrite resolver files after that publication.
+	c.Lock.Lock()
+	defer c.Lock.Unlock()
+	if c.Config == nil || len(c.Config.Servers) == 0 {
+		return
+	}
+	clientConfig := *c.Config
+	clientConfig.Servers = slices.Clone(c.Config.Servers)
+	clientConfig.Search = slices.Clone(c.Config.Search)
+	services := cloneServices(c.Services)
+	namespaces := slices.Clone(c.Ns)
+	if c.beforeResolverGeneration != nil {
+		c.beforeResolverGeneration()
+	}
+	if c.applyResolverSnapshot != nil {
+		c.applyResolverSnapshot(ctx, clientConfig.Search, namespaces, services)
 		return
 	}
 
@@ -69,10 +83,7 @@ func (c *Config) usingResolver(ctx context.Context) {
 		Ndots:   clientConfig.Ndots,
 		Timeout: clientConfig.Timeout,
 	}
-	c.Lock.Lock()
-	services := c.Services
-	c.Lock.Unlock()
-	for _, filename := range getResolvers(c.Config.Search, c.Ns, services) {
+	for _, filename := range getResolvers(clientConfig.Search, namespaces, services) {
 		// ignore search suffix like com, io, net, org, cn, ru, those are top dns server
 		if slices.Contains(ignoreSearchSuffix, filepath.Base(filename)) {
 			continue

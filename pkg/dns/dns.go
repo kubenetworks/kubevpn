@@ -45,6 +45,10 @@ type Config struct {
 	readHosts  func() ([]byte, error)
 	writeHosts func(string) error
 
+	// Darwin resolver tests intercept generation/application without /etc/resolver.
+	beforeResolverGeneration func()
+	applyResolverSnapshot    func(context.Context, []string, []string, []corev1.Service)
+
 	HowToGetExternalName func(name string) (string, error)
 
 	// only set it on linux

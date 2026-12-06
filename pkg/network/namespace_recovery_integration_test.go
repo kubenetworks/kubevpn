@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"google.golang.org/grpc/stats"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +21,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
@@ -38,6 +40,67 @@ func (b *synchronizedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buffer.String()
+}
+
+type namespaceStreamMonitor struct {
+	mu      sync.Mutex
+	active  map[string]int
+	streams map[*namespaceStreamState]struct{}
+}
+
+type namespaceStreamState struct {
+	namespace string
+	active    bool
+}
+
+type namespaceStreamStatsKey struct{}
+
+func newNamespaceStreamMonitor() *namespaceStreamMonitor {
+	return &namespaceStreamMonitor{active: make(map[string]int), streams: make(map[*namespaceStreamState]struct{})}
+}
+
+func (m *namespaceStreamMonitor) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	state := &namespaceStreamState{}
+	m.mu.Lock()
+	m.streams[state] = struct{}{}
+	m.mu.Unlock()
+	return context.WithValue(ctx, namespaceStreamStatsKey{}, state)
+}
+
+func (m *namespaceStreamMonitor) HandleRPC(ctx context.Context, rpcStats stats.RPCStats) {
+	state, _ := ctx.Value(namespaceStreamStatsKey{}).(*namespaceStreamState)
+	if state == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch value := rpcStats.(type) {
+	case *stats.InPayload:
+		request, ok := value.Payload.(*rpc.NamespaceRoutesRequest)
+		if ok && !state.active {
+			state.namespace = request.Namespace
+			state.active = true
+			m.active[state.namespace]++
+		}
+	case *stats.End:
+		if state.active {
+			m.active[state.namespace]--
+			state.active = false
+		}
+		delete(m.streams, state)
+	}
+}
+
+func (m *namespaceStreamMonitor) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (m *namespaceStreamMonitor) HandleConn(context.Context, stats.ConnStats) {}
+
+func (m *namespaceStreamMonitor) activeStreams(namespace string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.active[namespace]
 }
 
 func TestIntegrationNamespaceListRecovery(t *testing.T) {
@@ -135,6 +198,87 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 	}
 }
 
+func TestIntegrationNamespaceRecoveryDrainsNamespacePages(t *testing.T) {
+	clientset := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn", UID: "uid-manager"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "uid-default"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "z-target", UID: "uid-target"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "kubevpn"}, Data: map[string]string{config.KeyTunIPPool: "", config.KeyEnvoy: ""}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "z-target"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
+	)
+	var calls atomic.Int32
+	clientset.Fake.PrependReactor("list", "namespaces", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		switch calls.Add(1) {
+		case 1:
+			return true, nil, apierrors.NewServiceUnavailable("injected namespace outage")
+		case 2:
+			return true, &corev1.NamespaceList{
+				ListMeta: metav1.ListMeta{Continue: "page-2"},
+				Items:    []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default"}}},
+			}, nil
+		case 3:
+			return true, &corev1.NamespaceList{Items: []corev1.Namespace{
+				{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn"}},
+				{ObjectMeta: metav1.ObjectMeta{Name: ""}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "z-target"}},
+			}}, nil
+		default:
+			return true, nil, apierrors.NewBadRequest("unexpected continuation token")
+		}
+	})
+	ctx, nm, _ := newRouteWatcherRuntime(t, clientset, []string{"kubevpn"})
+	nm.cfg.Clientset = clientset
+	nm.dns.namespaces = []string{"kubevpn"}
+	nm.dns.namespaceListFailed = true
+	nm.dns.watchingNamespaces = map[string]struct{}{"kubevpn": {}}
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		nm.retryNamespaceDiscovery(watchCtx)
+	}()
+	defer func() { cancel(); workers.Wait() }()
+
+	wantNamespaces := []string{"kubevpn", "default", "z-target"}
+	for {
+		namespaces, failed := nm.namespaceSnapshot()
+		nm.dns.dnsConfig.Lock.Lock()
+		services := append([]corev1.Service(nil), nm.dns.dnsConfig.Services...)
+		nm.dns.dnsConfig.Lock.Unlock()
+		foundTarget := false
+		for _, service := range services {
+			if service.Namespace == "z-target" && service.Name == "details" {
+				foundTarget = true
+			}
+		}
+		if !failed && slices.Equal(namespaces, wantNamespaces) && foundTarget {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("later Namespace page was not recovered: namespaces=%v failed=%v services=%v calls=%d", namespaces, failed, services, calls.Load())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("recovery did not drain exactly two successful pages after the initial failure: calls=%d", calls.Load())
+	}
+	nm.dns.mu.RLock()
+	_, watchingTarget := nm.dns.watchingNamespaces["z-target"]
+	nm.dns.mu.RUnlock()
+	if !watchingTarget {
+		t.Fatal("later-page namespace was published without a route watcher")
+	}
+	recoveredCalls := calls.Load()
+	time.Sleep(50 * time.Millisecond)
+	if calls.Load() != recoveredCalls {
+		t.Fatalf("successful pagination became permanent polling: calls=%d, want %d", calls.Load(), recoveredCalls)
+	}
+}
+
 func TestIntegrationNamespaceRecoveryRetriesDNSUpdate(t *testing.T) {
 	clientset := fake.NewSimpleClientset(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn", UID: "uid-manager"}},
@@ -218,8 +362,10 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn", UID: "uid-manager"}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "uid-default"}},
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "kubevpn"}, Data: map[string]string{config.KeyTunIPPool: "", config.KeyEnvoy: ""}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "seed", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
 	)
-	ctx, nm, _ := newRouteWatcherRuntime(t, clientset, []string{""})
+	monitor := newNamespaceStreamMonitor()
+	ctx, nm, _ := newRouteWatcherRuntimeWithStats(t, clientset, []string{""}, monitor)
 	nm.cfg.Clientset = clientset
 	nm.cfg.WorkloadNamespace = ""
 	nm.dns.namespaces = []string{""}
@@ -227,45 +373,101 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 	nm.dns.watchingNamespaces = make(map[string]struct{})
 
 	watchCtx, cancel := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		nm.retryNamespaceDiscovery(watchCtx)
+	nm.startNamespaceWatchers(watchCtx, []string{""}, true)
+	defer func() {
+		cancel()
+		nm.Stop()
 	}()
-	defer func() { cancel(); workers.Wait() }()
 
-	var namespaces []string
+	countService := func(namespace, name string) int {
+		nm.dns.dnsConfig.Lock.Lock()
+		defer nm.dns.dnsConfig.Lock.Unlock()
+		count := 0
+		for _, service := range nm.dns.dnsConfig.Services {
+			if service.Namespace == namespace && service.Name == name {
+				count++
+			}
+		}
+		return count
+	}
+
+	// Preserve the real legacy {"":{}} diagnostic startup before allowing recovery.
+	for monitor.activeStreams("") != 1 || countService("default", "seed") != 1 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("initial empty-namespace diagnostic stream did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	nm.dns.mu.RLock()
+	_, emptyRegistered := nm.dns.watchingNamespaces[""]
+	watcherCount := len(nm.dns.watchingNamespaces)
+	nm.dns.mu.RUnlock()
+	if !emptyRegistered || watcherCount != 1 {
+		t.Fatalf("initial diagnostic registry is not {\"\":{}}: %v", nm.dns.watchingNamespaces)
+	}
+	nm.transport.startWatchWorker(watchCtx, func(retryCtx context.Context) {
+		nm.retryNamespaceDiscoveryWithWatcherContext(retryCtx, watchCtx)
+	})
+
+	want := []string{"default", "kubevpn"}
 	for {
-		var failed bool
-		namespaces, failed = nm.namespaceSnapshot()
-		if !failed {
+		namespaces, failed := nm.namespaceSnapshot()
+		nm.dns.mu.RLock()
+		_, emptyStillRegistered := nm.dns.watchingNamespaces[""]
+		watchers := len(nm.dns.watchingNamespaces)
+		nm.dns.mu.RUnlock()
+		if !failed && slices.Equal(namespaces, want) && !emptyStillRegistered && watchers == len(want) &&
+			monitor.activeStreams("") == 0 && monitor.activeStreams("default") == 1 && monitor.activeStreams("kubevpn") == 1 {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("empty workload namespace did not recover: namespaces=%v", namespaces)
+			t.Fatalf("empty diagnostic stream survived recovery: namespaces=%v failed=%v emptyRegistered=%v watchers=%d activeEmpty=%d", namespaces, failed, emptyStillRegistered, watchers, monitor.activeStreams(""))
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	want := []string{"default", "kubevpn"}
-	if !slices.Equal(namespaces, want) {
-		t.Fatalf("recovery published an empty workload namespace: got %v, want %v", namespaces, want)
-	}
-	nm.dns.dnsConfig.Lock.Lock()
-	appliedNamespaces := slices.Clone(nm.dns.dnsConfig.Ns)
-	nm.dns.dnsConfig.Lock.Unlock()
-	if !slices.Equal(appliedNamespaces, want) {
-		t.Fatalf("DNS config retained an empty recovered namespace: got %v, want %v", appliedNamespaces, want)
-	}
-	nm.dns.mu.RLock()
-	defer nm.dns.mu.RUnlock()
-	if _, exists := nm.dns.watchingNamespaces[""]; exists {
-		t.Fatalf("recovery admitted an empty namespace watcher: %v", nm.dns.watchingNamespaces)
-	}
 	for _, namespace := range want {
-		if _, exists := nm.dns.watchingNamespaces[namespace]; !exists {
-			t.Fatalf("recovered namespace %q has no watcher: %v", namespace, nm.dns.watchingNamespaces)
+		nm.dns.mu.RLock()
+		_, watching := nm.dns.watchingNamespaces[namespace]
+		nm.dns.mu.RUnlock()
+		if !watching {
+			t.Fatalf("recovered namespace %q has no watcher", namespace)
+		}
+	}
+
+	for countService("default", "seed") != 1 {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("empty Service bucket was not cleared through reconciliation: seed rows=%d", countService("default", "seed"))
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if _, err := clientset.CoreV1().Services("default").Create(ctx, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "after-recovery", Namespace: "default"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.101"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		nm.dns.dnsConfig.Lock.Lock()
+		count := 0
+		for _, service := range nm.dns.dnsConfig.Services {
+			if service.Namespace == "default" && service.Name == "after-recovery" {
+				count++
+			}
+		}
+		nm.dns.dnsConfig.Lock.Unlock()
+		if count == 1 && monitor.activeStreams("") == 0 {
+			break
+		}
+		if count > 1 {
+			t.Fatalf("retired empty stream continued writing serviceSets[\\\"\\\"]: %d rows", count)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("post-recovery Service was not published by its namespace watcher")
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
 }

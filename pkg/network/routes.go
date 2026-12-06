@@ -421,6 +421,7 @@ func (nm *Runtime) startNamespaceWatchers(ctx context.Context, namespaces []stri
 		nm.dns.watchingNamespaces = make(map[string]struct{})
 	}
 	var missing []string
+	var emptyWatcher *namespaceWatcher
 	for _, namespace := range namespaces {
 		if namespace == "" && !allowEmpty {
 			continue
@@ -428,13 +429,59 @@ func (nm *Runtime) startNamespaceWatchers(ctx context.Context, namespaces []stri
 		if _, exists := nm.dns.watchingNamespaces[namespace]; !exists {
 			nm.dns.watchingNamespaces[namespace] = struct{}{}
 			missing = append(missing, namespace)
+			if namespace == "" {
+				watchCtx, cancel := context.WithCancel(ctx)
+				emptyWatcher = &namespaceWatcher{ctx: watchCtx, cancel: cancel, done: make(chan struct{})}
+				nm.dns.emptyNamespaceWatcher = emptyWatcher
+			}
 		}
 	}
 	nm.dns.mu.Unlock()
 	for _, namespace := range missing {
+		if namespace == "" {
+			watcher := emptyWatcher
+			started := nm.transport.startWatchWorker(watcher.ctx, func(ctx context.Context) {
+				defer close(watcher.done)
+				nm.watchNamespaceRoutes(ctx, namespace)
+			})
+			if !started {
+				watcher.cancel()
+				close(watcher.done)
+				nm.dns.mu.Lock()
+				delete(nm.dns.watchingNamespaces, namespace)
+				if nm.dns.emptyNamespaceWatcher == watcher {
+					nm.dns.emptyNamespaceWatcher = nil
+				}
+				nm.dns.mu.Unlock()
+			}
+			continue
+		}
 		nm.transport.startWatchWorker(ctx, func(ctx context.Context) {
 			nm.watchNamespaceRoutes(ctx, namespace)
 		})
+	}
+}
+
+// retireEmptyNamespaceWatcher cancels and joins only the initial diagnostic
+// stream. Waiting for its worker prevents later empty-stream Service updates
+// before the caller clears that namespace through normal reconciliation.
+func (nm *Runtime) retireEmptyNamespaceWatcher(ctx context.Context) (retired, stopped bool) {
+	nm.dns.mu.Lock()
+	watcher := nm.dns.emptyNamespaceWatcher
+	_, registered := nm.dns.watchingNamespaces[""]
+	delete(nm.dns.watchingNamespaces, "")
+	nm.dns.emptyNamespaceWatcher = nil
+	nm.dns.mu.Unlock()
+	retired = registered || watcher != nil
+	if watcher == nil {
+		return retired, true
+	}
+	watcher.cancel()
+	select {
+	case <-watcher.done:
+		return true, true
+	case <-ctx.Done():
+		return true, false
 	}
 }
 
@@ -442,6 +489,10 @@ func (nm *Runtime) startNamespaceWatchers(ctx context.Context, namespaces []stri
 // returns after the recovered namespaces and search domains are fully applied,
 // so successful enumeration never turns into permanent polling.
 func (nm *Runtime) retryNamespaceDiscovery(ctx context.Context) {
+	nm.retryNamespaceDiscoveryWithWatcherContext(ctx, ctx)
+}
+
+func (nm *Runtime) retryNamespaceDiscoveryWithWatcherContext(ctx, watcherCtx context.Context) {
 	warnings := plog.NewThrottle(time.Minute)
 	for ctx.Err() == nil {
 		namespaces, err := nm.listResolvableNamespaces(ctx)
@@ -458,12 +509,24 @@ func (nm *Runtime) retryNamespaceDiscovery(ctx context.Context) {
 					continue
 				}
 			}
+			if runtime.GOOS != "windows" {
+				retired, stopped := nm.retireEmptyNamespaceWatcher(ctx)
+				if !stopped {
+					return
+				}
+				if retired && config != nil {
+					config.UpdateServices(ctx, "", nil)
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
 			nm.dns.mu.Lock()
 			nm.dns.namespaces = slices.Clone(namespaces)
 			nm.dns.namespaceListFailed = false
 			nm.dns.mu.Unlock()
 			if runtime.GOOS != "windows" {
-				nm.startNamespaceWatchers(ctx, namespaces, false)
+				nm.startNamespaceWatchers(watcherCtx, namespaces, false)
 			}
 			return
 		}
@@ -493,7 +556,11 @@ func (nm *Runtime) StartRouteWatcher(ctx context.Context) {
 	}
 	nm.startNamespaceWatchers(ctx, namespaces, true)
 	if namespaceListFailed {
-		nm.transport.startWatchWorker(ctx, nm.retryNamespaceDiscovery)
+		nm.transport.startWatchWorker(ctx, func(retryCtx context.Context) {
+			// Recovered watchers are siblings of the short-lived retry worker, not
+			// children canceled when that worker returns after successful recovery.
+			nm.retryNamespaceDiscoveryWithWatcherContext(retryCtx, ctx)
+		})
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 
 	miekgdns "github.com/miekg/dns"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/stats"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -24,6 +25,10 @@ import (
 )
 
 func newRouteWatcherRuntime(t *testing.T, clientset *fake.Clientset, namespaces []string) (context.Context, *Runtime, string) {
+	return newRouteWatcherRuntimeWithStats(t, clientset, namespaces, nil)
+}
+
+func newRouteWatcherRuntimeWithStats(t *testing.T, clientset *fake.Clientset, namespaces []string, statsHandler stats.Handler) (context.Context, *Runtime, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
@@ -32,7 +37,11 @@ func newRouteWatcherRuntime(t *testing.T, clientset *fake.Clientset, namespaces 
 		t.Fatal(err)
 	}
 	t.Cleanup(server.Close)
-	grpcServer := grpc.NewServer()
+	var serverOptions []grpc.ServerOption
+	if statsHandler != nil {
+		serverOptions = append(serverOptions, grpc.StatsHandler(statsHandler))
+	}
+	grpcServer := grpc.NewServer(serverOptions...)
 	rpc.RegisterTunConfigServiceServer(grpcServer, server)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -510,8 +510,8 @@ func (nm *transportSupervisor) superviseTransport(ctx context.Context) {
 		}
 	}
 }
-func (nm *transportSupervisor) startWatchWorker(ctx context.Context, fn func(context.Context)) {
-	nm.startWorker(func() {
+func (nm *transportSupervisor) startWatchWorker(ctx context.Context, fn func(context.Context)) bool {
+	return nm.startWorker(func() {
 		watchCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		if nm.ctx != nil {

@@ -4,6 +4,8 @@ package dns
 
 import (
 	"context"
+	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -25,6 +27,54 @@ func TestSetupCancelDNS_EmptyServers(t *testing.T) {
 		t.Fatalf("SetupDNS with empty servers returned error: %v", err)
 	}
 	c.CancelDNS()
+}
+
+func TestUsingResolverSerializesNamespaceUpdateSnapshot(t *testing.T) {
+	oldServices := []corev1.Service{{ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"}}}
+	c := &Config{
+		Config:   &miekgdns.ClientConfig{Servers: []string{"10.96.0.53"}, Search: []string{"default.svc.cluster.local"}},
+		Ns:       []string{"default"},
+		Services: oldServices,
+		Lock:     &sync.Mutex{},
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	c.beforeResolverGeneration = func() {
+		close(entered)
+		<-release
+	}
+	var gotSearch, gotNamespaces []string
+	var gotServices []corev1.Service
+	c.applyResolverSnapshot = func(_ context.Context, search, namespaces []string, services []corev1.Service) {
+		gotSearch = slices.Clone(search)
+		gotNamespaces = slices.Clone(namespaces)
+		gotServices = slices.Clone(services)
+	}
+	done := make(chan struct{})
+	go func() {
+		c.usingResolver(context.Background())
+		close(done)
+	}()
+	<-entered
+
+	updatedDuringGeneration := c.Lock.TryLock()
+	if updatedDuringGeneration {
+		c.Config.Search = []string{"other.svc.cluster.local"}
+		c.Ns = []string{"other"}
+		c.Services = []corev1.Service{{ObjectMeta: metav1.ObjectMeta{Name: "reviews", Namespace: "other"}}}
+		c.Lock.Unlock()
+	}
+	close(release)
+	<-done
+
+	if updatedDuringGeneration {
+		t.Error("namespace update acquired the live lock during resolver generation/application")
+	}
+	if !slices.Equal(gotSearch, []string{"default.svc.cluster.local"}) ||
+		!slices.Equal(gotNamespaces, []string{"default"}) ||
+		!reflect.DeepEqual(gotServices, oldServices) {
+		t.Fatalf("resolver used a mixed live snapshot: search=%v namespaces=%v services=%v", gotSearch, gotNamespaces, gotServices)
+	}
 }
 
 func TestGetResolversWithExtendedSearchDomains(t *testing.T) {
