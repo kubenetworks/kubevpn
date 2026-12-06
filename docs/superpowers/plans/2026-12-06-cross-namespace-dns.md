@@ -94,10 +94,11 @@ Expected: compilation fails because `UpdateServices` currently accepts only `(ct
 
 - [ ] **Step 3: Implement per-namespace Service sets**
 
-Add the following private field to `dns.Config`:
+Add the following private fields to `dns.Config`:
 
 ```go
-serviceSets map[string]map[string]corev1.Service
+serviceSets          map[string]map[string]corev1.Service // live watcher state only; safe for applyResolvers
+hostsOnlyServiceSets map[string]map[string]corev1.Service // ResolverServices seeds; never exposed through Config.Services
 ```
 
 Add these helpers to `pkg/dns/dns.go`:
@@ -128,12 +129,21 @@ func flattenServiceSets(sets map[string]map[string]corev1.Service) []corev1.Serv
 	return result
 }
 
+func (c *Config) hostsServicesLocked() []corev1.Service {
+	if c.serviceSets == nil {
+		return append(cloneServices(c.ResolverServices), cloneServices(c.Services)...)
+	}
+	hostsServices := flattenServiceSets(c.hostsOnlyServiceSets)
+	return append(hostsServices, c.Services...)
+}
+
 func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Service) []corev1.Service {
 	if c.serviceSets == nil {
 		c.serviceSets = make(map[string]map[string]corev1.Service)
-		// ResolverServices and Services are the initial snapshot supplied by setup.
-		// The first update for a namespace subsequently replaces that namespace only.
-		for _, service := range append(cloneServices(c.ResolverServices), c.Services...) {
+		c.hostsOnlyServiceSets = make(map[string]map[string]corev1.Service)
+		// Services are resolver-facing live state. ResolverServices are hosts-only
+		// seeds and must never be flattened into Config.Services/applyResolvers.
+		for _, service := range cloneServices(c.Services) {
 			ns := service.Namespace
 			if ns == "" {
 				ns = namespace
@@ -142,6 +152,16 @@ func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Ser
 				c.serviceSets[ns] = make(map[string]corev1.Service)
 			}
 			c.serviceSets[ns][service.Name] = service
+		}
+		for _, service := range cloneServices(c.ResolverServices) {
+			ns := service.Namespace
+			if ns == "" {
+				ns = namespace
+			}
+			if c.hostsOnlyServiceSets[ns] == nil {
+				c.hostsOnlyServiceSets[ns] = make(map[string]corev1.Service)
+			}
+			c.hostsOnlyServiceSets[ns][service.Name] = service
 		}
 	}
 	set := make(map[string]corev1.Service, len(services))
@@ -154,8 +174,11 @@ func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Ser
 		set[service.Name] = service
 	}
 	c.serviceSets[namespace] = set
+	// The first live snapshot supersedes only this namespace's hosts-only seed.
+	// Seeds for namespaces without a live snapshot continue feeding hosts generation.
+	delete(c.hostsOnlyServiceSets, namespace)
 	c.Services = flattenServiceSets(c.serviceSets)
-	return c.Services
+	return c.hostsServicesLocked()
 }
 ```
 
@@ -195,7 +218,7 @@ func (c *Config) appendHostsFile(content string) error {
 		return c.writeHosts(content)
 	}
 	return withHostsFileLockAt(c.hostsPath(), func() error {
-		file, err := os.OpenFile(c.hostsPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, config.FileModeFile)
+		file, err := os.OpenFile(c.hostsPath(), os.O_APPEND|os.O_WRONLY, config.FileModeFile)
 		if err != nil {
 			return err
 		}
@@ -205,6 +228,10 @@ func (c *Config) appendHostsFile(content string) error {
 	})
 }
 ```
+
+`AddServiceNameToHosts` must obtain its input through `hostsServicesLocked`. `Config.Services` and `applyResolvers` contain live watcher Services only. `ResolverServices` remain hosts-only: the first live snapshot for a namespace deletes only that namespace's entry from `hostsOnlyServiceSets`, while other namespace seeds continue feeding hosts generation. Add `TestIntegrationUpdateServicesKeepsResolverServicesHostsOnly` to prove this boundary.
+
+Do not add `O_CREATE` to `appendHostsFile`: a missing default or explicit hosts file must return the previous open error rather than being recreated. Add `TestIntegrationHostsFileRealIOAndMissingFile` with no read/write hooks. Its real-I/O subtest must pre-create a temporary `HostsFile`, append through `AddServiceNameToHosts`, clean up through `removeHosts`, and preserve unrelated rows. Its missing-file subtest must assert an error and `os.IsNotExist` on the hosts path afterward.
 
 `readHostsFile` uses `os.ReadFile(c.hostsPath())` when no test reader is installed. Add path-aware locks and retain the existing global wrappers:
 
@@ -542,7 +569,7 @@ git commit -m "feat: subscribe DNS discovery across namespaces"
 - Docs: `docs/19-dns-resolution.md`, `docs/44-server-side-route-discovery.md`
 
 **Interfaces:**
-- Consumes: Task 1's `serviceSets`, path-aware `Config.HostsFile`, Task 2's per-namespace updates, and existing `preferServiceNamespaces`.
+- Consumes: Task 1's `serviceSets`, `hostsOnlyServiceSets`, `hostsServicesLocked`, path-aware `Config.HostsFile`, Task 2's per-namespace updates, and existing `preferServiceNamespaces`.
 - Produces: full Service-host update/delete semantics.
 
 - [ ] **Step 1: Write failing update/delete and preservation tests**
@@ -664,14 +691,12 @@ func (c *Config) reconcileHosts(services []corev1.Service) (int, error) {
 	next := retained.String() + c.entryList2String(managed)
 	if next == string(content) {
 		c.Hosts = cloneEntries(managed)
-		c.Services = cloneServices(services)
 		return 0, nil
 	}
 	if err = c.replaceHostsFile(next); err != nil {
 		return 0, err
 	}
 	c.Hosts = cloneEntries(managed)
-	c.Services = cloneServices(services)
 	return len(desired), nil
 }
 
@@ -680,29 +705,20 @@ func cloneEntries(entries []Entry) []Entry {
 }
 ```
 
-Change `AddServiceNameToHosts` and `UpdateServices` to call `reconcileHosts` while holding `c.Lock`, then release the lock before `applyResolvers`. `AddServiceNameToHosts` must materialize its initial Services before reconciliation, so macOS `ResolverServices` are not lost:
+Change `AddServiceNameToHosts` and `UpdateServices` to call `reconcileHosts` while holding `c.Lock`, then release the lock before `applyResolvers`. Both must pass the hosts view returned by `hostsServicesLocked`/`replaceServiceSetLocked`. Neither path may assign that combined hosts view to `c.Services`: it contains hosts-only seeds, while `c.Services` is exclusively live watcher state consumed by `applyResolvers`. `replaceServiceSetLocked` has already updated `c.Services` before the file write, so discovery state survives a write error:
 
 ```go
 // AddServiceNameToHosts, under c.Lock after assigning c.extra:
-if c.serviceSets == nil {
-	c.serviceSets = make(map[string]map[string]corev1.Service)
-	for _, service := range append(cloneServices(c.ResolverServices), cloneServices(c.Services)...) {
-		if c.serviceSets[service.Namespace] == nil {
-			c.serviceSets[service.Namespace] = make(map[string]corev1.Service)
-		}
-		c.serviceSets[service.Namespace][service.Name] = service
-	}
-}
-c.Services = flattenServiceSets(c.serviceSets)
-n, err := c.reconcileHosts(c.Services)
+n, err := c.reconcileHosts(c.hostsServicesLocked())
 
 // UpdateServices, under c.Lock:
 services = c.replaceServiceSetLocked(namespace, services)
-c.Services = cloneServices(services) // discovery state survives a file-write error
 n, err := c.reconcileHosts(services)
 ```
 
-Log `n` as reconciled Service entries, not as newly appended entries. Return write errors from `AddServiceNameToHosts`; preserve `UpdateServices`'s log-and-continue behavior and always update in-memory Service state before attempting the file write.
+`reconcileHosts` updates only hosts-file state and `c.Hosts`; it must never modify `c.Services`, `serviceSets`, or `hostsOnlyServiceSets`. In particular, do not restore `c.Services = cloneServices(services)` in either the unchanged-content or successful-write branch. Keep `TestIntegrationUpdateServicesKeepsResolverServicesHostsOnly` passing after reconciliation: same-namespace seeds are superseded by the first live snapshot, other namespace seeds remain in hosts, and no seed appears in `Config.Services`.
+
+Log `n` as reconciled Service entries, not as newly appended entries. Return write errors from `AddServiceNameToHosts`; preserve `UpdateServices`'s log-and-continue behavior and always update in-memory live Service state before attempting the file write.
 
 Remove the now-unused `appendHosts`, `appendHostsFile`, and `generateAppendHosts` production functions. Update their former unit tests to exercise `reconcileHosts` with temporary files rather than retaining tests for removed behavior.
 
@@ -1032,7 +1048,7 @@ func (c *Config) UpdateNamespaces(ctx context.Context, namespaces []string, sear
 	if c.Config != nil {
 		c.Config.Search = slices.Clone(search)
 	}
-	services := flattenServiceSets(c.serviceSets)
+	services := c.hostsServicesLocked()
 	_, err := c.reconcileHosts(services)
 	c.Lock.Unlock()
 	if err != nil {

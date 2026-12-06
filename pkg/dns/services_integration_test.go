@@ -99,6 +99,68 @@ func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 	}
 }
 
+func TestIntegrationHostsFileRealIOAndMissingFile(t *testing.T) {
+	ctx := context.Background()
+	t.Run("real append lock and cleanup use temporary file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "hosts")
+		if err := os.WriteFile(path, []byte("127.0.0.1 localhost\n192.0.2.10 user-owned\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := &Config{Lock: &sync.Mutex{}, TunName: "test-hosts-file", HostsFile: path}
+		n, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.96.0.10", Domain: "details"})
+		if err != nil || n != 1 {
+			t.Fatalf("real HostsFile append = %d, %v", n, err)
+		}
+		assertServiceHosts(t, path, "localhost", "user-owned", "details")
+		if err := c.removeHosts(); err != nil {
+			t.Fatalf("real HostsFile cleanup: %v", err)
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(content), "\n") {
+			if lineHasDomain(line, "details") {
+				t.Fatalf("cleanup left managed hosts entry: %s", content)
+			}
+		}
+		assertServiceHosts(t, path, "localhost", "user-owned")
+	})
+
+	t.Run("missing HostsFile is not recreated", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing-hosts")
+		c := &Config{Lock: &sync.Mutex{}, TunName: "test-hosts-file", HostsFile: path}
+		if _, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.96.0.10", Domain: "details"}); err == nil {
+			t.Fatal("missing HostsFile append succeeded; previous open error was not preserved")
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("missing HostsFile was recreated or returned an unexpected stat error: %v", err)
+		}
+	})
+}
+
+func TestIntegrationUpdateServicesKeepsResolverServicesHostsOnly(t *testing.T) {
+	c, path, ctx, _ := serviceHostsEnv(t)
+	c.Ns = []string{"default", "other"}
+	c.ResolverServices = []corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "reviews", Namespace: "other"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.200"}},
+	}
+	if _, err := c.AddServiceNameToHosts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertServiceHosts(t, path, "details", "reviews")
+
+	c.UpdateServices(ctx, "default", []corev1.Service{{
+		ObjectMeta: metav1.ObjectMeta{Name: "ratings", Namespace: "default"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.101"},
+	}})
+	if len(c.Services) != 1 || c.Services[0].Namespace != "default" || c.Services[0].Name != "ratings" {
+		t.Fatalf("hosts-only ResolverServices leaked into live Services: %+v", c.Services)
+	}
+	assertServiceHosts(t, path, "reviews", "ratings")
+}
+
 func TestIntegrationUpdateServicesNamespaceIsolation(t *testing.T) {
 	c, path, ctx, _ := serviceHostsEnv(t)
 	c.Ns = []string{"kubevpn", "default"}

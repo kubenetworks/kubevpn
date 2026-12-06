@@ -37,8 +37,9 @@ type Config struct {
 
 	// extra is the base set of host entries (extra domains) always applied,
 	// preserved so a push-driven UpdateServices can re-fold them in.
-	extra       []Entry
-	serviceSets map[string]map[string]corev1.Service
+	extra                []Entry
+	serviceSets          map[string]map[string]corev1.Service
+	hostsOnlyServiceSets map[string]map[string]corev1.Service
 
 	// Hosts I/O defaults to the system file and lock; tests can isolate both.
 	readHosts  func() ([]byte, error)
@@ -57,7 +58,7 @@ type Config struct {
 func (c *Config) AddServiceNameToHosts(ctx context.Context, hosts ...Entry) (int, error) {
 	c.Lock.Lock()
 	c.extra = hosts
-	combinedServices := append(append([]corev1.Service{}, c.ResolverServices...), c.Services...)
+	combinedServices := c.hostsServicesLocked()
 	appendHosts := c.generateAppendHosts(combinedServices, hosts)
 	err := c.appendHosts(appendHosts)
 	c.Lock.Unlock()
@@ -114,12 +115,21 @@ func flattenServiceSets(sets map[string]map[string]corev1.Service) []corev1.Serv
 	return result
 }
 
+func (c *Config) hostsServicesLocked() []corev1.Service {
+	if c.serviceSets == nil {
+		return append(cloneServices(c.ResolverServices), cloneServices(c.Services)...)
+	}
+	hostsServices := flattenServiceSets(c.hostsOnlyServiceSets)
+	return append(hostsServices, c.Services...)
+}
+
 func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Service) []corev1.Service {
 	if c.serviceSets == nil {
 		c.serviceSets = make(map[string]map[string]corev1.Service)
-		// ResolverServices and Services are the initial snapshot supplied by setup.
-		// The first update for a namespace subsequently replaces that namespace only.
-		for _, service := range append(cloneServices(c.ResolverServices), c.Services...) {
+		c.hostsOnlyServiceSets = make(map[string]map[string]corev1.Service)
+		// Services are resolver-facing live state. ResolverServices are hosts-only
+		// seeds and must never be flattened into Config.Services/applyResolvers.
+		for _, service := range cloneServices(c.Services) {
 			ns := service.Namespace
 			if ns == "" {
 				ns = namespace
@@ -128,6 +138,16 @@ func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Ser
 				c.serviceSets[ns] = make(map[string]corev1.Service)
 			}
 			c.serviceSets[ns][service.Name] = service
+		}
+		for _, service := range cloneServices(c.ResolverServices) {
+			ns := service.Namespace
+			if ns == "" {
+				ns = namespace
+			}
+			if c.hostsOnlyServiceSets[ns] == nil {
+				c.hostsOnlyServiceSets[ns] = make(map[string]corev1.Service)
+			}
+			c.hostsOnlyServiceSets[ns][service.Name] = service
 		}
 	}
 	set := make(map[string]corev1.Service, len(services))
@@ -140,8 +160,11 @@ func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Ser
 		set[service.Name] = service
 	}
 	c.serviceSets[namespace] = set
+	// The first live snapshot supersedes only this namespace's hosts-only seed.
+	// Seeds for namespaces without a live snapshot continue feeding hosts generation.
+	delete(c.hostsOnlyServiceSets, namespace)
 	c.Services = flattenServiceSets(c.serviceSets)
-	return c.Services
+	return c.hostsServicesLocked()
 }
 
 // param: entry list is needs to added
@@ -183,7 +206,7 @@ func (c *Config) appendHostsFile(content string) error {
 		return c.writeHosts(content)
 	}
 	return withHostsFileLockAt(c.hostsPath(), func() error {
-		file, err := os.OpenFile(c.hostsPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, config.FileModeFile)
+		file, err := os.OpenFile(c.hostsPath(), os.O_APPEND|os.O_WRONLY, config.FileModeFile)
 		if err != nil {
 			return err
 		}
