@@ -504,7 +504,7 @@ func (nm *Runtime) doWatchNamespaceRoutes(ctx context.Context, version *int64) e
 				},
 				func(svcs []v1.Service) {
 					if nm.dns.dnsConfig != nil {
-						nm.dns.dnsConfig.UpdateServices(ctx, svcs)
+						nm.dns.dnsConfig.UpdateServices(ctx, nm.cfg.WorkloadNamespace, svcs)
 					}
 				},
 			)

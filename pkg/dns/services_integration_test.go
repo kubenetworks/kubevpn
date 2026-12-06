@@ -66,7 +66,7 @@ func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 		t.Fatalf("initial hosts = %d, %v", n, err)
 	}
 	services := []corev1.Service{svc("web", "10.96.0.1"), svc("headless", "None"), svc("kubernetes", "10.96.0.2")}
-	c.UpdateServices(ctx, services)
+	c.UpdateServices(ctx, "default", services)
 	assertServiceHosts(t, path, "localhost", "extra", "web")
 	if !strings.Contains(logs.String(), "Added 1 hosts entries from service discovery") {
 		t.Errorf("missing successful append count: %s", logs.String())
@@ -75,7 +75,7 @@ func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 		t.Errorf("missing input service count: %s", logs.String())
 	}
 	logs.Reset()
-	c.UpdateServices(ctx, services)
+	c.UpdateServices(ctx, "default", services)
 	if strings.Contains(logs.String(), "info:") {
 		t.Errorf("duplicate update reported new entries: %s", logs.String())
 	}
@@ -83,7 +83,7 @@ func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 
 	// A delta changes the known service set, but hosts remain add-only.
 	logs.Reset()
-	c.UpdateServices(ctx, []corev1.Service{svc("later", "10.96.0.3")})
+	c.UpdateServices(ctx, "default", []corev1.Service{svc("later", "10.96.0.3")})
 	assertServiceHosts(t, path, "web", "later", "extra")
 	if len(c.Services) != 1 || c.Services[0].Name != "later" {
 		t.Fatalf("service set not replaced: %v", c.Services)
@@ -92,11 +92,33 @@ func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 		t.Errorf("delta append missing: %s", logs.String())
 	}
 	logs.Reset()
-	c.UpdateServices(ctx, nil)
+	c.UpdateServices(ctx, "default", nil)
 	assertServiceHosts(t, path, "web", "later", "extra")
 	if strings.Contains(logs.String(), "info:") {
 		t.Errorf("empty update reported new entries: %s", logs.String())
 	}
+}
+
+func TestIntegrationUpdateServicesNamespaceIsolation(t *testing.T) {
+	c, path, ctx, _ := serviceHostsEnv(t)
+	c.Ns = []string{"kubevpn", "default"}
+
+	c.UpdateServices(ctx, "kubevpn", []corev1.Service{{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubevpn-traffic-manager", Namespace: "kubevpn"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.50"},
+	}})
+	c.UpdateServices(ctx, "default", []corev1.Service{{
+		ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.100"},
+	}})
+	assertServiceHosts(t, path, "kubevpn-traffic-manager", "details")
+
+	// An empty snapshot from kubevpn replaces only kubevpn. It must not erase default/details.
+	c.UpdateServices(ctx, "kubevpn", nil)
+	if len(c.Services) != 1 || c.Services[0].Namespace != "default" || c.Services[0].Name != "details" {
+		t.Fatalf("one namespace snapshot replaced the global Service set: %+v", c.Services)
+	}
+	assertServiceHosts(t, path, "details")
 }
 
 func TestIntegrationHostsPreferWorkloadNamespaceForDuplicateServiceNames(t *testing.T) {
@@ -140,10 +162,10 @@ func TestIntegration_UpdateServicesHostsFailureRecovery(t *testing.T) {
 			case "canceled-parent":
 				canceled, cancel := context.WithCancel(ctx)
 				cancel()
-				c.UpdateServices(canceled, services)
+				c.UpdateServices(canceled, "default", services)
 			}
 			if failure != "canceled-parent" {
-				c.UpdateServices(ctx, services)
+				c.UpdateServices(ctx, "default", services)
 			}
 			if strings.Contains(logs.String(), "info:") {
 				t.Errorf("failed/canceled update reported success: %s", logs.String())
@@ -157,7 +179,7 @@ func TestIntegration_UpdateServicesHostsFailureRecovery(t *testing.T) {
 			}
 			c.writeHosts = write
 			logs.Reset()
-			c.UpdateServices(ctx, services)
+			c.UpdateServices(ctx, "default", services)
 			assertServiceHosts(t, path, "localhost", "web")
 			if !strings.Contains(logs.String(), "Added 1 hosts entries") {
 				t.Errorf("recovery success missing: %s", logs.String())

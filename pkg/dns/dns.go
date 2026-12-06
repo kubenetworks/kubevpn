@@ -30,13 +30,15 @@ type Config struct {
 	Services         []corev1.Service
 	ResolverServices []corev1.Service // additional services used ONLY for /etc/hosts entries, not for /etc/resolver generation
 	TunName          string
+	HostsFile        string
 
 	Hosts []Entry
 	Lock  *sync.Mutex
 
 	// extra is the base set of host entries (extra domains) always applied,
 	// preserved so a push-driven UpdateServices can re-fold them in.
-	extra []Entry
+	extra       []Entry
+	serviceSets map[string]map[string]corev1.Service
 
 	// Hosts I/O defaults to the system file and lock; tests can isolate both.
 	readHosts  func() ([]byte, error)
@@ -66,16 +68,15 @@ func (c *Config) AddServiceNameToHosts(ctx context.Context, hosts ...Entry) (int
 	return len(appendHosts), nil
 }
 
-// UpdateServices replaces the known service set (push-driven by the client route
-// watcher, which receives ServiceRecords from the traffic manager) and appends any
-// new service-name host entries. Hosts are add-only, matching the previous
-// informer-driven behavior. On macOS it also refreshes the per-service resolver files.
-func (c *Config) UpdateServices(ctx context.Context, services []corev1.Service) {
+// UpdateServices replaces one namespace's known service set (push-driven by the
+// client route watcher, which receives ServiceRecords from the traffic manager)
+// and appends any new service-name host entries. Hosts are add-only, matching the
+// previous informer-driven behavior. On macOS it also refreshes the per-service resolver files.
+func (c *Config) UpdateServices(ctx context.Context, namespace string, services []corev1.Service) {
 	c.Lock.Lock()
-	c.Services = services
-	combinedServices := append(append([]corev1.Service{}, c.ResolverServices...), services...)
-	appendHosts := c.generateAppendHosts(combinedServices, c.extra)
-	plog.G(ctx).Debugf("UpdateServices: processing %d services, %d hosts entries to append", len(services), len(appendHosts))
+	services = c.replaceServiceSetLocked(namespace, services)
+	appendHosts := c.generateAppendHosts(services, c.extra)
+	plog.G(ctx).Debugf("UpdateServices: namespace %q, processing %d services, %d hosts entries to append", namespace, len(services), len(appendHosts))
 	err := c.appendHosts(appendHosts)
 	c.Lock.Unlock()
 	if err != nil {
@@ -86,6 +87,61 @@ func (c *Config) UpdateServices(ctx context.Context, services []corev1.Service) 
 		plog.G(ctx).Infof("Added %d hosts entries from service discovery", len(appendHosts))
 	}
 	c.applyResolvers(ctx)
+}
+
+func cloneServices(services []corev1.Service) []corev1.Service {
+	return append([]corev1.Service(nil), services...)
+}
+
+func flattenServiceSets(sets map[string]map[string]corev1.Service) []corev1.Service {
+	namespaces := make([]string, 0, len(sets))
+	for namespace := range sets {
+		namespaces = append(namespaces, namespace)
+	}
+	sort.Strings(namespaces)
+	var result []corev1.Service
+	for _, namespace := range namespaces {
+		set := sets[namespace]
+		names := make([]string, 0, len(set))
+		for name := range set {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			result = append(result, set[name])
+		}
+	}
+	return result
+}
+
+func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Service) []corev1.Service {
+	if c.serviceSets == nil {
+		c.serviceSets = make(map[string]map[string]corev1.Service)
+		// ResolverServices and Services are the initial snapshot supplied by setup.
+		// The first update for a namespace subsequently replaces that namespace only.
+		for _, service := range append(cloneServices(c.ResolverServices), c.Services...) {
+			ns := service.Namespace
+			if ns == "" {
+				ns = namespace
+			}
+			if c.serviceSets[ns] == nil {
+				c.serviceSets[ns] = make(map[string]corev1.Service)
+			}
+			c.serviceSets[ns][service.Name] = service
+		}
+	}
+	set := make(map[string]corev1.Service, len(services))
+	for _, service := range services {
+		ns := service.Namespace
+		if ns == "" {
+			ns = namespace
+		}
+		service.Namespace = ns
+		set[service.Name] = service
+	}
+	c.serviceSets[namespace] = set
+	c.Services = flattenServiceSets(c.serviceSets)
+	return c.Services
 }
 
 // param: entry list is needs to added
@@ -108,32 +164,38 @@ func (c *Config) appendHosts(appendHosts []Entry) error {
 	return c.appendHostsFile(c.entryList2String(appendHosts))
 }
 
+func (c *Config) hostsPath() string {
+	if c.HostsFile != "" {
+		return c.HostsFile
+	}
+	return getHostFile()
+}
+
 func (c *Config) readHostsFile() ([]byte, error) {
 	if c.readHosts != nil {
 		return c.readHosts()
 	}
-	return os.ReadFile(getHostFile())
+	return os.ReadFile(c.hostsPath())
 }
 
 func (c *Config) appendHostsFile(content string) error {
 	if c.writeHosts != nil {
 		return c.writeHosts(content)
 	}
-	return withHostsFileLock(func() error {
-		hostFile := getHostFile()
-		f, err := os.OpenFile(hostFile, os.O_APPEND|os.O_WRONLY, config.FileModeFile)
+	return withHostsFileLockAt(c.hostsPath(), func() error {
+		file, err := os.OpenFile(c.hostsPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, config.FileModeFile)
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		_, err = f.WriteString(content)
+		defer file.Close()
+		_, err = file.WriteString(content)
 		return err
 	})
 }
 
 func (c *Config) removeHosts() error {
 	keyword := fmt.Sprintf(config.HostsDeviceKeyword, c.TunName)
-	return filterHostsFile(keyword)
+	return filterHostsFileAt(c.hostsPath(), keyword)
 }
 
 // Entry represents a single IP-to-domain mapping for the system hosts file.
@@ -268,9 +330,12 @@ func CleanupHosts() error {
 
 // filterHostsFile removes all lines containing the given keyword from the hosts file.
 func filterHostsFile(keyword string) error {
-	return withHostsFileLock(func() error {
-		hostFile := getHostFile()
-		content, err := os.ReadFile(hostFile)
+	return filterHostsFileAt(getHostFile(), keyword)
+}
+
+func filterHostsFileAt(path, keyword string) error {
+	return withHostsFileLockAt(path, func() error {
+		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
@@ -300,6 +365,6 @@ func filterHostsFile(keyword string) error {
 			sb.WriteString(s)
 		}
 		str := strings.TrimSuffix(sb.String(), "\n")
-		return os.WriteFile(hostFile, []byte(str), config.FileModeFile)
+		return os.WriteFile(path, []byte(str), config.FileModeFile)
 	})
 }
