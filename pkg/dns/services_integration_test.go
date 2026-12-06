@@ -338,6 +338,33 @@ func TestIntegrationRemoveHostsDeleteBetweenReadAndWrite(t *testing.T) {
 	}
 }
 
+func TestIntegrationRemoveHostsUsesPairedHooksWithoutTouchingHostsPath(t *testing.T) {
+	c, path, _, _ := serviceHostsEnv(t)
+	if _, err := c.AddServiceNameToHosts(context.Background(), Entry{IP: "10.96.0.10", Domain: "details"}); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedPath := filepath.Join(t.TempDir(), "hosts")
+	unrelatedContent := []byte("192.0.2.200 do-not-touch\n")
+	if err := os.WriteFile(unrelatedPath, unrelatedContent, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The hooks own path, while HostsFile is a sentinel for any accidental path
+	// based lock/write. Production never installs these private hooks.
+	c.HostsFile = unrelatedPath
+	if err := c.removeHosts(); err != nil {
+		t.Fatalf("paired-hook cleanup failed: %v", err)
+	}
+	assertServiceHosts(t, path, "localhost")
+	assertManagedHostAbsent(t, path, c.TunName, "details")
+	content, err := os.ReadFile(unrelatedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(content, unrelatedContent) {
+		t.Fatalf("paired-hook cleanup touched HostsFile instead of its writer: got %q, want %q", content, unrelatedContent)
+	}
+}
+
 func TestIntegrationUpdateServicesKeepsResolverServicesHostsOnly(t *testing.T) {
 	c, path, ctx, _ := serviceHostsEnv(t)
 	c.Ns = []string{"default", "other"}

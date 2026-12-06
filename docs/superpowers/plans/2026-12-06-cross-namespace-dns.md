@@ -1278,6 +1278,17 @@ Focused RED evidence included managed-row deletion after an injected ExternalNam
 
 ---
 
+### Task 7: Re-review Transaction and Harness Corrections
+
+- [x] Clone and prune candidate Darwin hosts-only seed buckets absent from successful recovery, retain selected namespaces awaiting snapshots, and publish the map only after complete success without mutating live Service state or ResolverServices.
+- [x] Pass coherent cleanup read/write hooks and preserve the both-hooks lock bypass while retaining production non-creating checked writes.
+- [x] Exercise actual public Darwin `UpdateServices` and `UpdateNamespaces`/candidate `SetupDNS` concurrency hermetically, proving candidate-local locking and candidate/newer snapshot ordering.
+- [x] Delete the unsafe test-only retry wrapper and make all tests pass explicit retry/session contexts.
+
+The stale-seed regression was RED with `ghost` still present after recovery; paired-hook cleanup was RED with its managed row left in the hooked file; the public Darwin protocol test first required its deterministic pre-application seam. All became GREEN after the corrections. The public protocol and wrapper changes are behavior-preserving coverage/hygiene, not claims of a production failure beyond the confirmed seed and cleanup-hook defects.
+
+---
+
 ## Final Review Checklist
 
 - [ ] `rg -n 'Services\((v1\.)?NamespaceAll\)' pkg/network` returns no all-namespace Service List.

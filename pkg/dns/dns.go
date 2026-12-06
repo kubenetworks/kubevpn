@@ -46,6 +46,7 @@ type Config struct {
 	writeHosts func(string) error
 
 	// Darwin resolver tests intercept generation/application without /etc/resolver.
+	beforeApplyResolvers     func()
 	beforeResolverGeneration func()
 	applyResolverSnapshot    func(context.Context, []string, []string, []corev1.Service)
 
@@ -87,9 +88,9 @@ func (c *Config) updateNamespaces(ctx context.Context, namespaces []string, sear
 	c.Lock.Lock()
 	defer c.Lock.Unlock()
 
-	services := c.hostsServicesLocked()
 	previousHosts := cloneEntries(c.Hosts)
 	candidate := c.namespaceUpdateCandidate(namespaces, search)
+	services := candidate.hostsServicesLocked()
 	if _, err := candidate.reconcileHosts(services); err != nil {
 		applyErr := fmt.Errorf("reconcile hosts after namespace update: %w", err)
 		_, rollbackErr := c.reconcileHostEntries(previousHosts)
@@ -130,6 +131,18 @@ func (c *Config) namespaceUpdateCandidate(namespaces []string, search []string) 
 	candidate := *c
 	candidate.Ns = slices.Clone(namespaces)
 	candidate.Hosts = cloneEntries(c.Hosts)
+	candidate.hostsOnlyServiceSets = cloneServiceSets(c.hostsOnlyServiceSets)
+	if candidate.hostsOnlyServiceSets != nil {
+		selected := make(map[string]struct{}, len(namespaces))
+		for _, namespace := range namespaces {
+			selected[namespace] = struct{}{}
+		}
+		for namespace := range candidate.hostsOnlyServiceSets {
+			if _, ok := selected[namespace]; !ok {
+				delete(candidate.hostsOnlyServiceSets, namespace)
+			}
+		}
+	}
 	candidate.Lock = &sync.Mutex{}
 	if c.Config != nil {
 		clientConfig := *c.Config
@@ -145,6 +158,7 @@ func (c *Config) publishNamespaceUpdate(candidate *Config) {
 		c.Config.Search = slices.Clone(candidate.Config.Search)
 	}
 	c.Hosts = cloneEntries(candidate.Hosts)
+	c.hostsOnlyServiceSets = cloneServiceSets(candidate.hostsOnlyServiceSets)
 	c.OSConfigurator = candidate.OSConfigurator
 }
 
@@ -164,11 +178,28 @@ func (c *Config) UpdateServices(ctx context.Context, namespace string, services 
 	} else if ctx.Err() == nil && n > 0 {
 		plog.G(ctx).Infof("Reconciled %d managed hosts entries", n)
 	}
+	if c.beforeApplyResolvers != nil {
+		c.beforeApplyResolvers()
+	}
 	c.applyResolvers(ctx)
 }
 
 func cloneServices(services []corev1.Service) []corev1.Service {
 	return append([]corev1.Service(nil), services...)
+}
+
+func cloneServiceSets(sets map[string]map[string]corev1.Service) map[string]map[string]corev1.Service {
+	if sets == nil {
+		return nil
+	}
+	cloned := make(map[string]map[string]corev1.Service, len(sets))
+	for namespace, services := range sets {
+		cloned[namespace] = make(map[string]corev1.Service, len(services))
+		for name, service := range services {
+			cloned[namespace][name] = service
+		}
+	}
+	return cloned
 }
 
 func flattenServiceSets(sets map[string]map[string]corev1.Service) []corev1.Service {
@@ -390,7 +421,13 @@ func replaceHostsFileAt(path, content string) error {
 
 func (c *Config) removeHosts() error {
 	keyword := fmt.Sprintf(config.HostsDeviceKeyword, c.TunName)
-	return filterHostsFileAtRead(c.hostsPath(), keyword, c.readHostsFile)
+	filter := func() error {
+		return filterHostsFileAtRead(keyword, c.readHostsFile, c.replaceHostsFile)
+	}
+	if c.readHosts != nil && c.writeHosts != nil {
+		return filter()
+	}
+	return withHostsFileLockAt(c.hostsPath(), filter)
 }
 
 // Entry represents a single IP-to-domain mapping for the system hosts file.
@@ -451,41 +488,44 @@ func filterHostsFile(keyword string) error {
 }
 
 func filterHostsFileAt(path, keyword string) error {
-	return filterHostsFileAtRead(path, keyword, func() ([]byte, error) { return os.ReadFile(path) })
+	return withHostsFileLockAt(path, func() error {
+		return filterHostsFileAtRead(keyword,
+			func() ([]byte, error) { return os.ReadFile(path) },
+			func(content string) error { return replaceHostsFileAt(path, content) },
+		)
+	})
 }
 
-func filterHostsFileAtRead(path, keyword string, readHosts func() ([]byte, error)) error {
-	return withHostsFileLockAt(path, func() error {
-		content, err := readHosts()
-		if err != nil {
-			return err
-		}
-		if !strings.Contains(string(content), config.HostsKeyword) {
-			return nil
-		}
+func filterHostsFileAtRead(keyword string, readHosts func() ([]byte, error), writeHosts func(string) error) error {
+	content, err := readHosts()
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(string(content), config.HostsKeyword) {
+		return nil
+	}
 
-		var retain []string
-		reader := bufio.NewReader(bytes.NewReader(content))
-		for {
-			line, readErr := reader.ReadString('\n')
-			if !strings.Contains(line, keyword) {
-				retain = append(retain, line)
-			}
-			if errors.Is(readErr, io.EOF) {
-				break
-			} else if readErr != nil {
-				return readErr
-			}
+	var retain []string
+	reader := bufio.NewReader(bytes.NewReader(content))
+	for {
+		line, readErr := reader.ReadString('\n')
+		if !strings.Contains(line, keyword) {
+			retain = append(retain, line)
 		}
-		if len(retain) == 0 {
-			return fmt.Errorf("hosts file would be empty after filtering")
+		if errors.Is(readErr, io.EOF) {
+			break
+		} else if readErr != nil {
+			return readErr
 		}
+	}
+	if len(retain) == 0 {
+		return fmt.Errorf("hosts file would be empty after filtering")
+	}
 
-		var sb strings.Builder
-		for _, s := range retain {
-			sb.WriteString(s)
-		}
-		str := strings.TrimSuffix(sb.String(), "\n")
-		return replaceHostsFileAt(path, str)
-	})
+	var sb strings.Builder
+	for _, s := range retain {
+		sb.WriteString(s)
+	}
+	str := strings.TrimSuffix(sb.String(), "\n")
+	return writeHosts(str)
 }

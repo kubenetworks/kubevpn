@@ -143,6 +143,13 @@ current Service set. It never treats one namespace's snapshot as a replacement f
 The same aggregation path serves Linux and macOS. macOS retains its existing initial Service hosts
 seed. Windows retains its existing single namespace watcher.
 
+If an empty diagnostic snapshot distributes hosts-only seeds by real namespace, recovery clones and
+prunes that map inside the namespace candidate: buckets absent from the recovered enumeration are
+removed, while selected namespaces awaiting their first live snapshot retain their seeds. Only a
+fully successful candidate publishes the pruned map. Namespace publication does not mutate live
+`serviceSets`, `Config.Services`, or `ResolverServices`, and hosts-only seeds never feed resolver
+file generation.
+
 ### 4.4 Hosts selection and reconciliation
 
 Before generating hosts entries, Services are grouped by short `Service.Name` and selected using

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	miekgdns "github.com/miekg/dns"
 	corev1 "k8s.io/api/core/v1"
@@ -74,6 +75,85 @@ func TestUsingResolverSerializesNamespaceUpdateSnapshot(t *testing.T) {
 		!slices.Equal(gotNamespaces, []string{"default"}) ||
 		!reflect.DeepEqual(gotServices, oldServices) {
 		t.Fatalf("resolver used a mixed live snapshot: search=%v namespaces=%v services=%v", gotSearch, gotNamespaces, gotServices)
+	}
+}
+
+func TestIntegrationUpdateServicesAndNamespacesSerializeCandidatePublication(t *testing.T) {
+	c, _, ctx, _ := serviceHostsEnv(t)
+	c.Config = &miekgdns.ClientConfig{Servers: []string{"10.96.0.53"}, Search: []string{"default.svc.cluster.local"}}
+	c.Ns = []string{"default"}
+	liveReady := make(chan struct{})
+	releaseLive := make(chan struct{})
+	c.beforeApplyResolvers = func() {
+		close(liveReady)
+		<-releaseLive
+	}
+	type application struct {
+		search     []string
+		namespaces []string
+		services   []corev1.Service
+	}
+	var mu sync.Mutex
+	var applications []application
+	c.applyResolverSnapshot = func(_ context.Context, search, namespaces []string, services []corev1.Service) {
+		mu.Lock()
+		applications = append(applications, application{
+			search:     slices.Clone(search),
+			namespaces: slices.Clone(namespaces),
+			services:   slices.Clone(services),
+		})
+		mu.Unlock()
+	}
+	liveDone := make(chan struct{})
+	go func() {
+		c.UpdateServices(ctx, "default", []corev1.Service{{
+			ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"},
+			Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.100"},
+		}})
+		close(liveDone)
+	}()
+	<-liveReady
+
+	newNamespaces := []string{"other", "default"}
+	newSearch := []string{"other.svc.cluster.local", "default.svc.cluster.local"}
+	candidateDone := make(chan error, 1)
+	go func() {
+		candidateDone <- c.UpdateNamespaces(ctx, newNamespaces, newSearch)
+	}()
+	select {
+	case err := <-candidateDone:
+		if err != nil {
+			t.Fatalf("public UpdateNamespaces failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("candidate SetupDNS deadlocked against the live namespace lock")
+	}
+
+	mu.Lock()
+	candidateApplications := slices.Clone(applications)
+	mu.Unlock()
+	if len(candidateApplications) != 1 ||
+		!slices.Equal(candidateApplications[0].search, newSearch) ||
+		!slices.Equal(candidateApplications[0].namespaces, newNamespaces) {
+		t.Fatalf("candidate SetupDNS did not apply its complete snapshot: %+v", candidateApplications)
+	}
+	close(releaseLive)
+	select {
+	case <-liveDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("older live Service application did not finish")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(applications) != 2 {
+		t.Fatalf("resolver applications = %d, want candidate then live: %+v", len(applications), applications)
+	}
+	olderLive := applications[1]
+	if !slices.Equal(olderLive.search, newSearch) || !slices.Equal(olderLive.namespaces, newNamespaces) {
+		t.Fatalf("older live application overwrote published candidate state: %+v", olderLive)
+	}
+	if len(olderLive.services) != 1 || olderLive.services[0].Name != "details" || olderLive.services[0].Namespace != "default" {
+		t.Fatalf("older live application lost its Service snapshot: %+v", olderLive.services)
 	}
 }
 
