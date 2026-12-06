@@ -128,7 +128,7 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		nm.retryNamespaceDiscovery(watchCtx)
+		nm.retryNamespaceDiscoveryWithWatcherContext(watchCtx, watchCtx)
 	}()
 	defer func() { cancel(); workers.Wait() }()
 
@@ -238,7 +238,7 @@ func TestIntegrationNamespaceRecoveryDrainsNamespacePages(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		nm.retryNamespaceDiscovery(watchCtx)
+		nm.retryNamespaceDiscoveryWithWatcherContext(watchCtx, watchCtx)
 	}()
 	defer func() { cancel(); workers.Wait() }()
 
@@ -308,7 +308,7 @@ func TestIntegrationNamespaceRecoveryRetriesDNSUpdate(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		nm.retryNamespaceDiscovery(watchCtx)
+		nm.retryNamespaceDiscoveryWithWatcherContext(watchCtx, watchCtx)
 	}()
 	defer func() { cancel(); workers.Wait() }()
 

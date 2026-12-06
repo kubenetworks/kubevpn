@@ -485,13 +485,9 @@ func (nm *Runtime) retireEmptyNamespaceWatcher(ctx context.Context) (retired, st
 	}
 }
 
-// retryNamespaceDiscovery recovers only an initially failed Namespace List. It
-// returns after the recovered namespaces and search domains are fully applied,
-// so successful enumeration never turns into permanent polling.
-func (nm *Runtime) retryNamespaceDiscovery(ctx context.Context) {
-	nm.retryNamespaceDiscoveryWithWatcherContext(ctx, ctx)
-}
-
+// retryNamespaceDiscoveryWithWatcherContext recovers only an initially failed
+// Namespace List. It returns after the recovered namespaces and search domains
+// are fully applied, so successful enumeration never turns into permanent polling.
 func (nm *Runtime) retryNamespaceDiscoveryWithWatcherContext(ctx, watcherCtx context.Context) {
 	warnings := plog.NewThrottle(time.Minute)
 	for ctx.Err() == nil {
