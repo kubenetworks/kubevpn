@@ -68,8 +68,13 @@ dialers and fences updates after retirement; `pkg/network/dns.go` owns DNS state
   to the subscribed namespace.
 
 The client no longer runs any pod/service informer. DNS (`pkg/dns`) dropped its
-`SvcInformer` dependency: hosts are written push-driven by `UpdateServices` (add-only,
-matching prior behavior) and macOS resolver files are refreshed via `applyResolvers`.
+`SvcInformer` dependency: `UpdateServices` reconciles the current TUN's managed hosts rows
+from each namespace's current Service set, and macOS resolver files are refreshed via
+`applyResolvers` exclusively from live Service state. Service updates and deletions therefore
+replace stale addresses instead of leaving add-only rows. ExtraDomain entries, unrelated
+user-managed rows, and rows owned by other TUN devices are preserved. The full hosts-file
+read/filter/truncate/write sequence holds the existing path-aware inter-process lock, never
+creates a missing hosts file, and skips both the write and success log for an unchanged snapshot.
 
 ### Connection deadlines and diagnostics
 

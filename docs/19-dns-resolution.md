@@ -7,9 +7,11 @@ The DNS package (`pkg/dns`) configures the local machine's DNS to resolve Kubern
 > **Service records source:** the `/etc/hosts` short-name entries (and macOS resolver files)
 > are no longer driven by a client-side service informer. The traffic manager discovers
 > services and pushes them to the client, which feeds them to `dns.Config.UpdateServices`
-> (see [44-server-side-route-discovery.md](44-server-side-route-discovery.md)). Hosts remain
-> add-only. If server discovery is unavailable, short-name hosts entries are simply absent
-> (name resolution still works via the cluster DNS forward server + search domains).
+> (see [44-server-side-route-discovery.md](44-server-side-route-discovery.md)). Each
+> snapshot/delta reconciles the current TUN's Service-host records, including ClusterIP
+> updates and deletions. If server discovery is unavailable, newly pushed short-name hosts
+> entries are absent (name resolution still works via the cluster DNS forward server +
+> search domains).
 
 ## 2. Architecture
 
@@ -97,7 +99,7 @@ by systemd-resolved when the TUN device is destroyed; nothing was written to
 Uses the `/etc/resolver/` directory for split DNS:
 
 - Creates resolver files (e.g., `/etc/resolver/svc.cluster.local`) pointing to the cluster DNS
-- Watches K8s services via informer and creates per-service resolver files for short-name resolution
+- Applies pushed per-namespace Service snapshots to per-service resolver files for short-name resolution
 - Filters out common TLDs (`com`, `io`, `net`, `org`, `cn`, `ru`) to avoid hijacking real domains
 
 ### 4.3 Windows (`dns_windows.go`)
@@ -135,13 +137,14 @@ For service short-name resolution (e.g., `curl my-svc:8080`), KubeVPN adds entri
 
 ### Entry Management
 
-- **Generation**: `generateAppendHosts()` maps each K8s Service ClusterIP to its short name, deduplicating against existing hosts entries in O(n) via a single reused membership set (not a per-entry set rebuild)
-- **Watching**: Service informer watches for adds/updates/deletes, debouncing at `DNSRouteDebounceInterval` then refreshing at `DNSRouteRefreshInterval`
+- **Reconciliation**: `reconcileHosts()` builds the complete managed set from ExtraDomain entries plus selected Service ClusterIPs, replacing only the current TUN's rows on every snapshot/delta. Updates and deletions therefore remove stale addresses.
+- **Preservation**: unrelated user-managed hosts rows and KubeVPN rows owned by other TUN devices are retained. ExtraDomain entries remain managed until explicitly changed. Duplicate Service short names still select the highest-priority namespace in `Ns`.
+- **Discovery**: per-namespace traffic-manager gRPC watchers feed full Service sets to `UpdateServices`; no client-side Service informer remains. Repeating an unchanged snapshot performs no write and emits no successful-write log.
 - **Cleanup**: `CleanupHosts()` removes all lines containing the KubeVPN marker keyword
 
 ### Hosts File Locking
 
-`withHostsFileLock()` uses `flock(LOCK_EX)` on Unix (`dns_lock_unix.go`) or a global named Mutex on Windows (`dns_lock_windows.go`, via `windows.CreateMutex`/`WaitForSingleObject`) to prevent concurrent writes from multiple KubeVPN instances. If the lock cannot be acquired, `fn` runs unlocked as a best-effort fallback (single-instance usage stays correct) on both platforms.
+`withHostsFileLockAt()` uses `flock(LOCK_EX)` on Unix (`dns_lock_unix.go`) or a global named Mutex on Windows (`dns_lock_windows.go`, via `windows.CreateMutex`/`WaitForSingleObject`) to prevent concurrent writes from multiple KubeVPN instances. Reconciliation holds that lock across the entire read/filter/truncate/write sequence, not just the final write, and opens an existing file without `O_CREATE` so a missing or concurrently deleted hosts file is never recreated. If the lock cannot be acquired, `fn` runs unlocked as a best-effort fallback (single-instance usage stays correct) on both platforms.
 
 ## 6. Cross-Namespace Short Name Resolution
 
@@ -166,7 +169,7 @@ When connecting to a Kubernetes cluster in one namespace (e.g., `kubevpn`) but p
 
 ### Hosts file fallback:
 
-In addition to search domain expansion, KubeVPN receives service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream and adds them to `/etc/hosts`. macOS also seeds initial records through client-side per-namespace Service Lists. If multiple namespaces contain the same Service name, hosts generation writes only the highest-priority namespace in `Ns`; the workload namespace is first, matching search-domain precedence.
+In addition to search domain expansion, KubeVPN receives service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream and reconciles them in `/etc/hosts`. macOS also seeds initial records through client-side per-namespace Service Lists. If multiple namespaces contain the same Service name, hosts generation writes only the highest-priority namespace in `Ns`; the workload namespace is first, matching search-domain precedence. Subsequent snapshots replace that managed row when its address or owning namespace changes.
 
 ## 7. Related Files
 

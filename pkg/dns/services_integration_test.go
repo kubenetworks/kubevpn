@@ -3,6 +3,8 @@ package dns
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
 
@@ -27,13 +30,15 @@ func serviceHostsEnv(t *testing.T) (*Config, string, context.Context, *bytes.Buf
 	c := &Config{Lock: &sync.Mutex{}, TunName: "test-services"}
 	c.readHosts = func() ([]byte, error) { return os.ReadFile(path) }
 	c.writeHosts = func(content string) error {
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		_, err = f.WriteString(content)
-		return err
+		n, writeErr := file.WriteString(content)
+		if writeErr == nil && n != len(content) {
+			writeErr = io.ErrShortWrite
+		}
+		return errors.Join(writeErr, file.Close())
 	}
 	buf := &bytes.Buffer{}
 	ctx := plog.WithLogger(context.Background(), plog.GetLoggerForServer(int32(logrus.DebugLevel), buf))
@@ -59,6 +64,19 @@ func assertServiceHosts(t *testing.T, path string, domains ...string) {
 	}
 }
 
+func assertManagedHostAbsent(t *testing.T, path, tunName, domain string) {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(content), "\n") {
+		if lineHasDomain(line, domain) && strings.Contains(line, tunName) && strings.Contains(line, config.HostsKeyword) {
+			t.Fatalf("%s remains in managed hosts: %s", domain, content)
+		}
+	}
+}
+
 func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 	c, path, ctx, logs := serviceHostsEnv(t)
 	n, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.1.0.1", Domain: "extra"})
@@ -68,40 +86,109 @@ func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 	services := []corev1.Service{svc("web", "10.96.0.1"), svc("headless", "None"), svc("kubernetes", "10.96.0.2")}
 	c.UpdateServices(ctx, "default", services)
 	assertServiceHosts(t, path, "localhost", "extra", "web")
-	if !strings.Contains(logs.String(), "Added 1 hosts entries from service discovery") {
-		t.Errorf("missing successful append count: %s", logs.String())
+	if !strings.Contains(logs.String(), "Reconciled 2 managed hosts entries") {
+		t.Errorf("missing reconciled managed-entry count: %s", logs.String())
 	}
 	if !strings.Contains(logs.String(), "3 services") {
 		t.Errorf("missing input service count: %s", logs.String())
 	}
+
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := c.writeHosts
+	writes := 0
+	c.writeHosts = func(content string) error {
+		writes++
+		return write(content)
+	}
 	logs.Reset()
 	c.UpdateServices(ctx, "default", services)
+	c.writeHosts = write
+	if writes != 0 {
+		t.Errorf("unchanged snapshot rewrote hosts %d times", writes)
+	}
 	if strings.Contains(logs.String(), "info:") {
-		t.Errorf("duplicate update reported new entries: %s", logs.String())
+		t.Errorf("unchanged snapshot reported a successful write: %s", logs.String())
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("unchanged snapshot modified hosts:\nbefore: %q\nafter:  %q", before, after)
 	}
 	assertServiceHosts(t, path, "extra", "web")
 
-	// A delta changes the known service set, but hosts remain add-only.
+	// A delta replaces the namespace's Service set and removes stale managed rows.
 	logs.Reset()
 	c.UpdateServices(ctx, "default", []corev1.Service{svc("later", "10.96.0.3")})
-	assertServiceHosts(t, path, "web", "later", "extra")
+	assertServiceHosts(t, path, "localhost", "later", "extra")
+	assertManagedHostAbsent(t, path, c.TunName, "web")
 	if len(c.Services) != 1 || c.Services[0].Name != "later" {
 		t.Fatalf("service set not replaced: %v", c.Services)
 	}
-	if !strings.Contains(logs.String(), "Added 1 hosts entries") {
-		t.Errorf("delta append missing: %s", logs.String())
+	if !strings.Contains(logs.String(), "Reconciled 2 managed hosts entries") {
+		t.Errorf("delta reconciliation missing: %s", logs.String())
 	}
 	logs.Reset()
 	c.UpdateServices(ctx, "default", nil)
-	assertServiceHosts(t, path, "web", "later", "extra")
-	if strings.Contains(logs.String(), "info:") {
-		t.Errorf("empty update reported new entries: %s", logs.String())
+	assertServiceHosts(t, path, "localhost", "extra")
+	assertManagedHostAbsent(t, path, c.TunName, "later")
+	if !strings.Contains(logs.String(), "Reconciled 1 managed hosts entries") {
+		t.Errorf("delete reconciliation did not report the managed ExtraDomain row: %s", logs.String())
+	}
+}
+
+func TestIntegrationUpdateServicesReconcilesOwnedHosts(t *testing.T) {
+	c, path, ctx, _ := serviceHostsEnv(t)
+	c.Ns = []string{"kubevpn", "default"}
+	otherDevice := "10.96.0.250 other-device # For dev other-tun " + config.HostsKeyword
+	if err := os.WriteFile(path, []byte("127.0.0.1 localhost\n192.0.2.10 user-owned\n"+otherDevice+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.UpdateServices(ctx, "default", []corev1.Service{{
+		ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.100"},
+	}})
+	c.UpdateServices(ctx, "default", []corev1.Service{{
+		ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.101"},
+	}})
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(content)
+	if strings.Contains(text, "10.96.0.100") || !strings.Contains(text, "10.96.0.101") {
+		t.Fatalf("ClusterIP update left a stale hosts address: %s", text)
+	}
+	if !strings.Contains(text, "192.0.2.10 user-owned") || !strings.Contains(text, "127.0.0.1 localhost") {
+		t.Fatalf("reconciliation removed unrelated hosts rows: %s", text)
+	}
+	if !strings.Contains(text, otherDevice) {
+		t.Fatalf("reconciliation removed another TUN's managed row: %s", text)
+	}
+
+	c.UpdateServices(ctx, "default", nil)
+	content, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(content), "\n") {
+		if lineHasDomain(line, "details") && strings.Contains(line, config.HostsKeyword) {
+			t.Fatalf("deleted Service remains in managed hosts: %s", content)
+		}
+	}
+	if !strings.Contains(string(content), otherDevice) || !strings.Contains(string(content), "192.0.2.10 user-owned") {
+		t.Fatalf("deleting a Service removed unrelated hosts rows: %s", content)
 	}
 }
 
 func TestIntegrationHostsFileRealIOAndMissingFile(t *testing.T) {
 	ctx := context.Background()
-	t.Run("real append lock and cleanup use temporary file", func(t *testing.T) {
+	t.Run("real replacement lock and cleanup use temporary file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "hosts")
 		if err := os.WriteFile(path, []byte("127.0.0.1 localhost\n192.0.2.10 user-owned\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -109,7 +196,7 @@ func TestIntegrationHostsFileRealIOAndMissingFile(t *testing.T) {
 		c := &Config{Lock: &sync.Mutex{}, TunName: "test-hosts-file", HostsFile: path}
 		n, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.96.0.10", Domain: "details"})
 		if err != nil || n != 1 {
-			t.Fatalf("real HostsFile append = %d, %v", n, err)
+			t.Fatalf("real HostsFile reconciliation = %d, %v", n, err)
 		}
 		assertServiceHosts(t, path, "localhost", "user-owned", "details")
 		if err := c.removeHosts(); err != nil {
@@ -131,10 +218,34 @@ func TestIntegrationHostsFileRealIOAndMissingFile(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "missing-hosts")
 		c := &Config{Lock: &sync.Mutex{}, TunName: "test-hosts-file", HostsFile: path}
 		if _, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.96.0.10", Domain: "details"}); err == nil {
-			t.Fatal("missing HostsFile append succeeded; previous open error was not preserved")
+			t.Fatal("missing HostsFile reconciliation succeeded; previous open error was not preserved")
 		}
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("missing HostsFile was recreated or returned an unexpected stat error: %v", err)
+		}
+	})
+
+	t.Run("delete between read and replacement is not recreated", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "hosts")
+		if err := os.WriteFile(path, []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := &Config{Lock: &sync.Mutex{}, TunName: "test-hosts-file", HostsFile: path}
+		c.readHosts = func() ([]byte, error) {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				return nil, err
+			}
+			if err = os.Remove(path); err != nil {
+				return nil, err
+			}
+			return content, nil
+		}
+		if _, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.96.0.10", Domain: "details"}); err == nil {
+			t.Fatal("replacement succeeded after the hosts file was deleted")
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("deleted HostsFile was recreated or returned an unexpected stat error: %v", err)
 		}
 	})
 }
@@ -159,6 +270,7 @@ func TestIntegrationUpdateServicesKeepsResolverServicesHostsOnly(t *testing.T) {
 		t.Fatalf("hosts-only ResolverServices leaked into live Services: %+v", c.Services)
 	}
 	assertServiceHosts(t, path, "reviews", "ratings")
+	assertManagedHostAbsent(t, path, c.TunName, "details")
 }
 
 func TestIntegrationUpdateServicesNamespaceIsolation(t *testing.T) {
@@ -181,6 +293,7 @@ func TestIntegrationUpdateServicesNamespaceIsolation(t *testing.T) {
 		t.Fatalf("one namespace snapshot replaced the global Service set: %+v", c.Services)
 	}
 	assertServiceHosts(t, path, "details")
+	assertManagedHostAbsent(t, path, c.TunName, "kubevpn-traffic-manager")
 }
 
 func TestIntegrationHostsPreferWorkloadNamespaceForDuplicateServiceNames(t *testing.T) {
@@ -243,7 +356,7 @@ func TestIntegration_UpdateServicesHostsFailureRecovery(t *testing.T) {
 			logs.Reset()
 			c.UpdateServices(ctx, "default", services)
 			assertServiceHosts(t, path, "localhost", "web")
-			if !strings.Contains(logs.String(), "Added 1 hosts entries") {
+			if !strings.Contains(logs.String(), "Reconciled 1 managed hosts entries") {
 				t.Errorf("recovery success missing: %s", logs.String())
 			}
 		})

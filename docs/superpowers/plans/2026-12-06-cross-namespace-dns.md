@@ -565,12 +565,24 @@ git commit -m "feat: subscribe DNS discovery across namespaces"
 - Modify: `pkg/dns/dns.go`
 - Modify: `pkg/dns/services_integration_test.go`
 - Modify: `pkg/dns/dns_unix_test.go`
+- Modify: `pkg/dns/dns_test.go`
+- Modify: `pkg/dns/dns_dedup_test.go`
 - Modify: `pkg/network/route_watcher_namespaces_integration_test.go`
 - Docs: `docs/19-dns-resolution.md`, `docs/44-server-side-route-discovery.md`
+- Plan: this document and `.superpowers/sdd/cross-dns-task-3-brief.md`
 
 **Interfaces:**
 - Consumes: Task 1's `serviceSets`, `hostsOnlyServiceSets`, `hostsServicesLocked`, path-aware `Config.HostsFile`, Task 2's per-namespace updates, and existing `preferServiceNamespaces`.
 - Produces: full Service-host update/delete semantics.
+
+**Approved implementation clarifications (these override the illustrative helper and logging sketches below):**
+
+1. Preserve Task 1's missing-file behavior. The initial read error is fatal, and the real full-file writer opens an existing file with `O_WRONLY|O_TRUNC` (never `O_CREATE`), writes all bytes, and joins write/close errors. A delete between read and write returns an error without recreating the file.
+2. Hold `withHostsFileLockAt` across the entire default production read/filter/truncate/write sequence. Split the locked outer reconciliation from an unlocked content-write helper so locking is never nested. When both test I/O hooks are installed they may bypass the OS lock; any default file I/O remains inside the single production lock.
+3. Preserve `AddServiceNameToHosts`'s public count contract: an ExtraDomain-only write returns 1. Successful writes return the number of managed entries written (ExtraDomain plus selected Service entries), and logging describes managed entries rather than claiming they are new Service records. Unchanged snapshots return zero, do not invoke the writer, and emit no successful-write log.
+4. `pkg/dns/dns_test.go` and `pkg/dns/dns_dedup_test.go` are included in this task. Replace all removed add-only helper tests with temporary-file reconciliation coverage; no test may require deleted Service records to remain. A pure desired-entry helper is allowed only when production reconciliation calls it.
+5. Reconciliation changes only hosts-file state and `Config.Hosts`. It never assigns the combined hosts view to live `Config.Services` and never leaks `ResolverServices` into resolver state. The real gRPC watcher test must observe the actual isolated temporary hosts row without writing the system hosts file.
+6. Keep test replacement writers non-creating as well, so the existing open-failure case still exercises a real error. Managed-host formatting must be idempotent: repeated snapshots must not accumulate separator blank lines.
 
 - [ ] **Step 1: Write failing update/delete and preservation tests**
 
@@ -773,7 +785,7 @@ In `docs/19-dns-resolution.md` and `docs/44-server-side-route-discovery.md`, rep
 Commit:
 
 ```bash
-git add pkg/dns/dns.go pkg/dns/services_integration_test.go pkg/dns/dns_unix_test.go pkg/network/route_watcher_namespaces_integration_test.go docs/19-dns-resolution.md docs/44-server-side-route-discovery.md
+git add pkg/dns/dns.go pkg/dns/services_integration_test.go pkg/dns/dns_unix_test.go pkg/dns/dns_test.go pkg/dns/dns_dedup_test.go pkg/network/route_watcher_namespaces_integration_test.go docs/19-dns-resolution.md docs/44-server-side-route-discovery.md docs/superpowers/plans/2026-12-06-cross-namespace-dns.md
 git commit -m "fix: reconcile service hosts across snapshots"
 ```
 

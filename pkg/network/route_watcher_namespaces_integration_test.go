@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -71,7 +72,7 @@ func TestIntegrationRouteWatchersPreserveMultipleNamespaces(t *testing.T) {
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn-traffic-manager", Namespace: "kubevpn"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.50"}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
 	)
-	ctx, nm, _ := newRouteWatcherRuntime(t, clientset, []string{"kubevpn", "default"})
+	ctx, nm, hostsPath := newRouteWatcherRuntime(t, clientset, []string{"kubevpn", "default"})
 	watchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -101,5 +102,21 @@ func TestIntegrationRouteWatchersPreserveMultipleNamespaces(t *testing.T) {
 			t.Fatalf("namespace Services did not arrive: %+v", byNamespace)
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+
+	content, err := os.ReadFile(hostsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDetails := false
+	for _, line := range strings.Split(string(content), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "10.96.0.100" && fields[1] == "details" {
+			foundDetails = true
+			break
+		}
+	}
+	if !foundDetails {
+		t.Fatalf("default/details did not reach the temporary hosts file: %s", content)
 	}
 }

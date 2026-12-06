@@ -16,7 +16,6 @@ import (
 
 	miekgdns "github.com/miekg/dns"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"tailscale.com/net/dns"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
@@ -51,41 +50,37 @@ type Config struct {
 	OSConfigurator dns.OSConfigurator
 }
 
-// AddServiceNameToHosts writes the initial service-name host entries. Unlike the
-// former informer-driven design, it does NOT start a watch goroutine: service
-// records now arrive server-side via the route watcher, which calls UpdateServices.
-// It returns the number of host entries written.
+// AddServiceNameToHosts writes the initial service-name and ExtraDomain host entries.
+// Unlike the former informer-driven design, it does NOT start a watch goroutine:
+// service records arrive server-side via the route watcher, which calls UpdateServices.
+// It returns the number of managed host entries written, or zero for a no-op.
 func (c *Config) AddServiceNameToHosts(ctx context.Context, hosts ...Entry) (int, error) {
 	c.Lock.Lock()
-	c.extra = hosts
-	combinedServices := c.hostsServicesLocked()
-	appendHosts := c.generateAppendHosts(combinedServices, hosts)
-	err := c.appendHosts(appendHosts)
+	c.extra = cloneEntries(hosts)
+	n, err := c.reconcileHosts(c.hostsServicesLocked())
 	c.Lock.Unlock()
 	if err != nil {
-		plog.G(ctx).Errorf("Failed to add hosts(%s): %v", c.entryList2String(appendHosts), err)
+		plog.G(ctx).Errorf("Failed to reconcile hosts: %v", err)
 		return 0, err
 	}
-	return len(appendHosts), nil
+	return n, nil
 }
 
-// UpdateServices replaces one namespace's known service set (push-driven by the
-// client route watcher, which receives ServiceRecords from the traffic manager)
-// and appends any new service-name host entries. Hosts are add-only, matching the
-// previous informer-driven behavior. On macOS it also refreshes the per-service resolver files.
+// UpdateServices replaces one namespace's known live service set (push-driven by
+// the client route watcher) and reconciles the current TUN's managed hosts block.
+// On macOS it also refreshes resolver files exclusively from live Services.
 func (c *Config) UpdateServices(ctx context.Context, namespace string, services []corev1.Service) {
 	c.Lock.Lock()
 	services = c.replaceServiceSetLocked(namespace, services)
-	appendHosts := c.generateAppendHosts(services, c.extra)
-	plog.G(ctx).Debugf("UpdateServices: namespace %q, processing %d services, %d hosts entries to append", namespace, len(services), len(appendHosts))
-	err := c.appendHosts(appendHosts)
+	plog.G(ctx).Debugf("UpdateServices: namespace %q, processing %d services in hosts view", namespace, len(services))
+	n, err := c.reconcileHosts(services)
 	c.Lock.Unlock()
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
-			plog.G(ctx).Errorf("Failed to add hosts(%s) to hosts: %v", c.entryList2String(appendHosts), err)
+			plog.G(ctx).Errorf("Failed to reconcile hosts: %v", err)
 		}
-	} else if ctx.Err() == nil && len(appendHosts) > 0 {
-		plog.G(ctx).Infof("Added %d hosts entries from service discovery", len(appendHosts))
+	} else if ctx.Err() == nil && n > 0 {
+		plog.G(ctx).Infof("Reconciled %d managed hosts entries", n)
 	}
 	c.applyResolvers(ctx)
 }
@@ -167,24 +162,101 @@ func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Ser
 	return c.hostsServicesLocked()
 }
 
-// param: entry list is needs to added
-// 1) check whether already exist, if exist not needs to add
-// 2) check whether already can find this host, not needs to add
-// 3) otherwise add it to hosts file
-func (c *Config) appendHosts(appendHosts []Entry) error {
-	if len(appendHosts) == 0 {
-		return nil
-	}
-
-	existing := sets.New[Entry]().Insert(c.Hosts...)
-	for _, appendHost := range appendHosts {
-		if !existing.Has(appendHost) {
-			existing.Insert(appendHost)
-			c.Hosts = append(c.Hosts, appendHost)
+// managedHostEntries builds the complete current-TUN hosts view without touching
+// live Service discovery state. Exact duplicate entries are emitted only once.
+func (c *Config) managedHostEntries(services []corev1.Service) []Entry {
+	serviceList := preferServiceNamespaces(services, c.Ns)
+	var desired []Entry
+	for _, service := range serviceList {
+		if strings.EqualFold(service.Name, "kubernetes") {
+			continue
+		}
+		var ip net.IP
+		if service.Spec.ClusterIP != "" {
+			ip = net.ParseIP(service.Spec.ClusterIP)
+		}
+		if service.Spec.ExternalName != "" && c.HowToGetExternalName != nil {
+			name, _ := c.HowToGetExternalName(service.Spec.ExternalName)
+			ip = net.ParseIP(name)
+		}
+		if ip != nil {
+			desired = append(desired, Entry{IP: ip.String(), Domain: service.Name})
 		}
 	}
+	sort.SliceStable(desired, func(i, j int) bool { return desired[i].Domain > desired[j].Domain })
 
-	return c.appendHostsFile(c.entryList2String(appendHosts))
+	managed := append(cloneEntries(c.extra), desired...)
+	unique := make([]Entry, 0, len(managed))
+	seen := make(map[Entry]struct{}, len(managed))
+	for _, entry := range managed {
+		if _, ok := seen[entry]; ok {
+			continue
+		}
+		seen[entry] = struct{}{}
+		unique = append(unique, entry)
+	}
+	return unique
+}
+
+// reconcileHosts replaces only rows owned by the current TUN. All default file
+// I/O occurs in one inter-process lock; installing both test hooks bypasses that
+// lock just as the previous test harness did. Live Config.Services is untouched.
+func (c *Config) reconcileHosts(services []corev1.Service) (int, error) {
+	managed := c.managedHostEntries(services)
+	reconcile := func() (int, error) {
+		content, err := c.readHostsFile()
+		if err != nil {
+			return 0, err
+		}
+		keyword := fmt.Sprintf(config.HostsDeviceKeyword, c.TunName)
+		var retained strings.Builder
+		reader := bufio.NewReader(bytes.NewReader(content))
+		for {
+			line, readErr := reader.ReadString('\n')
+			if !strings.Contains(line, keyword) {
+				retained.WriteString(line)
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if readErr != nil {
+				return 0, readErr
+			}
+		}
+
+		next := retained.String()
+		managedContent := strings.TrimPrefix(c.entryList2String(managed), "\n")
+		if managedContent != "" {
+			if next != "" && !strings.HasSuffix(next, "\n") {
+				next += "\n"
+			}
+			next += managedContent
+		}
+		if next == string(content) {
+			c.Hosts = cloneEntries(managed)
+			return 0, nil
+		}
+		if err = c.replaceHostsFile(next); err != nil {
+			return 0, err
+		}
+		c.Hosts = cloneEntries(managed)
+		return len(managed), nil
+	}
+
+	if c.readHosts != nil && c.writeHosts != nil {
+		return reconcile()
+	}
+	var n int
+	err := withHostsFileLockAt(c.hostsPath(), func() error {
+		var err error
+		n, err = reconcile()
+		return err
+	})
+	return n, err
+}
+
+func cloneEntries(entries []Entry) []Entry {
+	return append([]Entry(nil), entries...)
 }
 
 func (c *Config) hostsPath() string {
@@ -201,19 +273,21 @@ func (c *Config) readHostsFile() ([]byte, error) {
 	return os.ReadFile(c.hostsPath())
 }
 
-func (c *Config) appendHostsFile(content string) error {
+// replaceHostsFile writes a complete hosts file without creating a missing path.
+// The caller holds the inter-process lock whenever any default file I/O is used.
+func (c *Config) replaceHostsFile(content string) error {
 	if c.writeHosts != nil {
 		return c.writeHosts(content)
 	}
-	return withHostsFileLockAt(c.hostsPath(), func() error {
-		file, err := os.OpenFile(c.hostsPath(), os.O_APPEND|os.O_WRONLY, config.FileModeFile)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		_, err = file.WriteString(content)
+	file, err := os.OpenFile(c.hostsPath(), os.O_WRONLY|os.O_TRUNC, config.FileModeFile)
+	if err != nil {
 		return err
-	})
+	}
+	n, writeErr := file.WriteString(content)
+	if writeErr == nil && n != len(content) {
+		writeErr = io.ErrShortWrite
+	}
+	return errors.Join(writeErr, file.Close())
 }
 
 func (c *Config) removeHosts() error {
@@ -266,69 +340,6 @@ func preferServiceNamespaces(serviceList []corev1.Service, namespacePriority []s
 		}
 	}
 	return result
-}
-
-func (c *Config) generateAppendHosts(serviceList []corev1.Service, hosts []Entry) []Entry {
-	serviceList = preferServiceNamespaces(serviceList, c.Ns)
-	const ServiceKubernetes = "kubernetes"
-	// seen tracks membership in O(1); reused across the loop instead of rebuilding a set from the
-	// whole entryList per service (which was O(n^2) on large clusters).
-	var seen = sets.New[Entry]().Insert(c.Hosts...).Insert(hosts...)
-	var entryList = seen.UnsortedList()
-
-	// 1) add only if not exist
-	for _, service := range serviceList {
-		if strings.EqualFold(service.Name, ServiceKubernetes) {
-			continue
-		}
-		var ip net.IP
-		if service.Spec.ClusterIP != "" {
-			ip = net.ParseIP(service.Spec.ClusterIP)
-		}
-		if service.Spec.ExternalName != "" {
-			name, _ := c.HowToGetExternalName(service.Spec.ExternalName)
-			ip = net.ParseIP(name)
-		}
-		if ip == nil {
-			continue
-		}
-
-		var e = Entry{IP: ip.String(), Domain: service.Name}
-		if !seen.Has(e) {
-			seen.Insert(e)
-			entryList = append([]Entry{e}, entryList...)
-		}
-	}
-
-	// 2) if hosts file already contains item, not needs to add it to hosts file
-	content, err2 := c.readHostsFile()
-	if err2 == nil {
-		reader := bufio.NewReader(strings.NewReader(string(content)))
-		for {
-			line, err := reader.ReadString('\n')
-			for i := 0; i < len(entryList); i++ {
-				// Match the domain as a whole whitespace-delimited field, not a substring:
-				// hosts lines look like "<ip>\t<domain>\t\t# For dev <tun> Added by KubeVPN",
-				// and HostsKeyword itself ("Added by KubeVPN") contains many letters, so a
-				// substring Contains(domain) would match EVERY managed line for short
-				// domains like "b" or "vpn" and wrongly drop entries that still need adding.
-				if strings.Contains(line, config.HostsKeyword) && lineHasDomain(line, entryList[i].Domain) {
-					entryList = append(entryList[:i], entryList[i+1:]...)
-					i--
-				}
-			}
-			if errors.Is(err, io.EOF) {
-				break
-			} else if err != nil {
-				break
-			}
-		}
-	}
-
-	sort.SliceStable(entryList, func(i, j int) bool {
-		return entryList[i].Domain > entryList[j].Domain
-	})
-	return entryList
 }
 
 // lineHasDomain reports whether domain appears as a whole whitespace-delimited field
