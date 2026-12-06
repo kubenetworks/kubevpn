@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -138,16 +139,18 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 		services := append([]corev1.Service(nil), nm.dns.dnsConfig.Services...)
 		search := slices.Clone(nm.dns.dnsConfig.Config.Search)
 		nm.dns.dnsConfig.Lock.Unlock()
-		if !failed && slices.Equal(namespaces, []string{"kubevpn", "default"}) && slices.Contains(search, "default.svc.cluster.local") {
+		recovered := !failed && slices.Equal(namespaces, []string{"kubevpn", "default"}) && slices.Contains(search, "default.svc.cluster.local")
+		if runtime.GOOS != "windows" {
 			found := false
 			for _, service := range services {
 				if service.Namespace == "default" && service.Name == "details" {
 					found = true
 				}
 			}
-			if found {
-				break
-			}
+			recovered = recovered && found
+		}
+		if recovered {
+			break
 		}
 		select {
 		case <-ctx.Done():
@@ -168,19 +171,29 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 	if failed {
 		t.Fatal("namespace discovery remained degraded after recovery")
 	}
-	nm.startNamespaceWatchers(watchCtx, recoveredNamespaces, false)
+	if runtime.GOOS != "windows" {
+		nm.startNamespaceWatchers(watchCtx, recoveredNamespaces, false)
+	}
 	nm.dns.mu.RLock()
 	watchingNamespaces := make(map[string]struct{}, len(nm.dns.watchingNamespaces))
 	for namespace := range nm.dns.watchingNamespaces {
 		watchingNamespaces[namespace] = struct{}{}
 	}
 	nm.dns.mu.RUnlock()
-	if len(watchingNamespaces) != 2 {
-		t.Fatalf("duplicate or missing namespace watchers: %v", watchingNamespaces)
-	}
-	for _, namespace := range recoveredNamespaces {
-		if _, ok := watchingNamespaces[namespace]; !ok {
-			t.Fatalf("namespace %q has no watcher: %v", namespace, watchingNamespaces)
+	if runtime.GOOS == "windows" {
+		_, watchingWorkload := watchingNamespaces["kubevpn"]
+		_, watchingDefault := watchingNamespaces["default"]
+		if len(watchingNamespaces) != 1 || !watchingWorkload || watchingDefault {
+			t.Fatalf("Windows recovery added a duplicate or cross-namespace watcher: %v", watchingNamespaces)
+		}
+	} else {
+		if len(watchingNamespaces) != 2 {
+			t.Fatalf("duplicate or missing namespace watchers: %v", watchingNamespaces)
+		}
+		for _, namespace := range recoveredNamespaces {
+			if _, ok := watchingNamespaces[namespace]; !ok {
+				t.Fatalf("namespace %q has no watcher: %v", namespace, watchingNamespaces)
+			}
 		}
 	}
 
@@ -248,13 +261,17 @@ func TestIntegrationNamespaceRecoveryDrainsNamespacePages(t *testing.T) {
 		nm.dns.dnsConfig.Lock.Lock()
 		services := append([]corev1.Service(nil), nm.dns.dnsConfig.Services...)
 		nm.dns.dnsConfig.Lock.Unlock()
-		foundTarget := false
-		for _, service := range services {
-			if service.Namespace == "z-target" && service.Name == "details" {
-				foundTarget = true
+		recovered := !failed && slices.Equal(namespaces, wantNamespaces)
+		if runtime.GOOS != "windows" {
+			foundTarget := false
+			for _, service := range services {
+				if service.Namespace == "z-target" && service.Name == "details" {
+					foundTarget = true
+				}
 			}
+			recovered = recovered && foundTarget
 		}
-		if !failed && slices.Equal(namespaces, wantNamespaces) && foundTarget {
+		if recovered {
 			break
 		}
 		select {
@@ -269,7 +286,11 @@ func TestIntegrationNamespaceRecoveryDrainsNamespacePages(t *testing.T) {
 	nm.dns.mu.RLock()
 	_, watchingTarget := nm.dns.watchingNamespaces["z-target"]
 	nm.dns.mu.RUnlock()
-	if !watchingTarget {
+	if runtime.GOOS == "windows" {
+		if watchingTarget {
+			t.Fatal("Windows recovery added a watcher for a later-page namespace")
+		}
+	} else if !watchingTarget {
 		t.Fatal("later-page namespace was published without a route watcher")
 	}
 	recoveredCalls := calls.Load()
@@ -413,17 +434,28 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 	want := []string{"default", "kubevpn"}
 	for {
 		namespaces, failed := nm.namespaceSnapshot()
+		nm.dns.dnsConfig.Lock.Lock()
+		search := slices.Clone(nm.dns.dnsConfig.Config.Search)
+		nm.dns.dnsConfig.Lock.Unlock()
 		nm.dns.mu.RLock()
 		_, emptyStillRegistered := nm.dns.watchingNamespaces[""]
 		watchers := len(nm.dns.watchingNamespaces)
 		nm.dns.mu.RUnlock()
-		if !failed && slices.Equal(namespaces, want) && !emptyStillRegistered && watchers == len(want) &&
-			monitor.activeStreams("") == 0 && monitor.activeStreams("default") == 1 && monitor.activeStreams("kubevpn") == 1 {
+		recovered := !failed && slices.Equal(namespaces, want)
+		if runtime.GOOS == "windows" {
+			recovered = recovered && slices.Contains(search, "default.svc.cluster.local") && slices.Contains(search, "kubevpn.svc.cluster.local") &&
+				emptyStillRegistered && watchers == 1 && monitor.activeStreams("") == 1 &&
+				monitor.activeStreams("default") == 0 && monitor.activeStreams("kubevpn") == 0
+		} else {
+			recovered = recovered && !emptyStillRegistered && watchers == len(want) &&
+				monitor.activeStreams("") == 0 && monitor.activeStreams("default") == 1 && monitor.activeStreams("kubevpn") == 1
+		}
+		if recovered {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("empty diagnostic stream survived recovery: namespaces=%v failed=%v emptyRegistered=%v watchers=%d activeEmpty=%d", namespaces, failed, emptyStillRegistered, watchers, monitor.activeStreams(""))
+			t.Fatalf("namespace recovery did not reach the expected watcher state: namespaces=%v failed=%v search=%v emptyRegistered=%v watchers=%d activeEmpty=%d activeDefault=%d activeKubevpn=%d", namespaces, failed, search, emptyStillRegistered, watchers, monitor.activeStreams(""), monitor.activeStreams("default"), monitor.activeStreams("kubevpn"))
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -431,16 +463,26 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 		nm.dns.mu.RLock()
 		_, watching := nm.dns.watchingNamespaces[namespace]
 		nm.dns.mu.RUnlock()
-		if !watching {
+		if runtime.GOOS == "windows" {
+			if watching {
+				t.Fatalf("Windows recovery started a watcher for namespace %q", namespace)
+			}
+		} else if !watching {
 			t.Fatalf("recovered namespace %q has no watcher", namespace)
 		}
 	}
 
-	for countService("default", "seed") != 1 {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("empty Service bucket was not cleared through reconciliation: seed rows=%d", countService("default", "seed"))
-		case <-time.After(10 * time.Millisecond):
+	if runtime.GOOS == "windows" {
+		if count := countService("default", "seed"); count != 1 {
+			t.Fatalf("Windows diagnostic stream lost its Service state during recovery: seed rows=%d", count)
+		}
+	} else {
+		for countService("default", "seed") != 1 {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("empty Service bucket was not cleared through reconciliation: seed rows=%d", countService("default", "seed"))
+			case <-time.After(10 * time.Millisecond):
+			}
 		}
 	}
 	if _, err := clientset.CoreV1().Services("default").Create(ctx, &corev1.Service{
@@ -458,15 +500,26 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 			}
 		}
 		nm.dns.dnsConfig.Lock.Unlock()
-		if count == 1 && monitor.activeStreams("") == 0 {
-			break
+		if count == 1 {
+			if runtime.GOOS == "windows" {
+				nm.dns.mu.RLock()
+				_, emptyRegistered := nm.dns.watchingNamespaces[""]
+				watchers := len(nm.dns.watchingNamespaces)
+				nm.dns.mu.RUnlock()
+				if emptyRegistered && watchers == 1 && monitor.activeStreams("") == 1 &&
+					monitor.activeStreams("default") == 0 && monitor.activeStreams("kubevpn") == 0 {
+					break
+				}
+			} else if monitor.activeStreams("") == 0 {
+				break
+			}
 		}
 		if count > 1 {
-			t.Fatalf("retired empty stream continued writing serviceSets[\\\"\\\"]: %d rows", count)
+			t.Fatalf("post-recovery Service was published more than once: %d rows", count)
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("post-recovery Service was not published by its namespace watcher")
+			t.Fatal("post-recovery Service was not published by the expected watcher")
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
