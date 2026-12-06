@@ -413,14 +413,18 @@ func (nm *Runtime) namespaceSnapshot() ([]string, bool) {
 
 // startNamespaceWatchers starts each namespace subscription at most once. The
 // registry is updated before worker launch so initial startup and discovery
-// recovery cannot create duplicate watchers for the same namespace.
-func (nm *Runtime) startNamespaceWatchers(ctx context.Context, namespaces []string) {
+// recovery cannot create duplicate watchers for the same namespace. Empty names
+// are admitted only for the legacy initial diagnostic fallback, never recovery.
+func (nm *Runtime) startNamespaceWatchers(ctx context.Context, namespaces []string, allowEmpty bool) {
 	nm.dns.mu.Lock()
 	if nm.dns.watchingNamespaces == nil {
 		nm.dns.watchingNamespaces = make(map[string]struct{})
 	}
 	var missing []string
 	for _, namespace := range namespaces {
+		if namespace == "" && !allowEmpty {
+			continue
+		}
 		if _, exists := nm.dns.watchingNamespaces[namespace]; !exists {
 			nm.dns.watchingNamespaces[namespace] = struct{}{}
 			missing = append(missing, namespace)
@@ -459,7 +463,7 @@ func (nm *Runtime) retryNamespaceDiscovery(ctx context.Context) {
 			nm.dns.namespaceListFailed = false
 			nm.dns.mu.Unlock()
 			if runtime.GOOS != "windows" {
-				nm.startNamespaceWatchers(ctx, namespaces)
+				nm.startNamespaceWatchers(ctx, namespaces, false)
 			}
 			return
 		}
@@ -487,7 +491,7 @@ func (nm *Runtime) StartRouteWatcher(ctx context.Context) {
 	if runtime.GOOS == "windows" || len(namespaces) == 0 {
 		namespaces = []string{nm.cfg.WorkloadNamespace}
 	}
-	nm.startNamespaceWatchers(ctx, namespaces)
+	nm.startNamespaceWatchers(ctx, namespaces, true)
 	if namespaceListFailed {
 		nm.transport.startWatchWorker(ctx, nm.retryNamespaceDiscovery)
 	}

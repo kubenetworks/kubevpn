@@ -1,14 +1,17 @@
 package network
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,7 +20,25 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 )
+
+type synchronizedBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *synchronizedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(p)
+}
+
+func (b *synchronizedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}
 
 func TestIntegrationNamespaceListRecovery(t *testing.T) {
 	clientset := fake.NewSimpleClientset(
@@ -84,7 +105,7 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 	if failed {
 		t.Fatal("namespace discovery remained degraded after recovery")
 	}
-	nm.startNamespaceWatchers(watchCtx, recoveredNamespaces)
+	nm.startNamespaceWatchers(watchCtx, recoveredNamespaces, false)
 	nm.dns.mu.RLock()
 	watchingNamespaces := make(map[string]struct{}, len(nm.dns.watchingNamespaces))
 	for namespace := range nm.dns.watchingNamespaces {
@@ -127,6 +148,11 @@ func TestIntegrationNamespaceRecoveryRetriesDNSUpdate(t *testing.T) {
 	})
 	ctx, nm, hostsPath := newRouteWatcherRuntime(t, clientset, []string{"kubevpn"})
 	nm.cfg.Clientset = clientset
+	var output synchronizedBuffer
+	logger := logrus.New()
+	logger.SetOutput(&output)
+	logger.SetLevel(logrus.DebugLevel)
+	ctx = plog.WithLogger(ctx, logger)
 	nm.dns.namespaces = []string{"kubevpn"}
 	nm.dns.namespaceListFailed = true
 	if err := os.Remove(hostsPath); err != nil {
@@ -142,22 +168,28 @@ func TestIntegrationNamespaceRecoveryRetriesDNSUpdate(t *testing.T) {
 	}()
 	defer func() { cancel(); workers.Wait() }()
 
-	// UpdateNamespaces publishes its candidate priority before reconciling. Waiting
-	// for that candidate while the Runtime remains degraded proves the first apply
-	// failed, rather than allowing the retry to pass without exercising the error.
-	for {
-		nm.dns.dnsConfig.Lock.Lock()
-		candidateNamespaces := slices.Clone(nm.dns.dnsConfig.Ns)
-		nm.dns.dnsConfig.Lock.Unlock()
-		_, failed := nm.namespaceSnapshot()
-		if failed && slices.Equal(candidateNamespaces, []string{"kubevpn", "default"}) {
-			break
-		}
+	// Wait for the complete failed apply, then verify that neither the Runtime nor
+	// dns.Config exposes the candidate state while recovery remains degraded.
+	for !strings.Contains(output.String(), "Failed to apply recovered DNS namespaces") {
 		select {
 		case <-ctx.Done():
-			t.Fatalf("DNS update failure was not attempted: namespaces=%v failed=%v", candidateNamespaces, failed)
+			t.Fatalf("DNS update failure was not attempted: %s", output.String())
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+	namespaces, failed := nm.namespaceSnapshot()
+	if !failed || !slices.Equal(namespaces, []string{"kubevpn"}) {
+		t.Fatalf("failed apply changed Runtime namespaces: namespaces=%v failed=%v", namespaces, failed)
+	}
+	nm.dns.dnsConfig.Lock.Lock()
+	appliedNamespaces := slices.Clone(nm.dns.dnsConfig.Ns)
+	appliedSearch := slices.Clone(nm.dns.dnsConfig.Config.Search)
+	nm.dns.dnsConfig.Lock.Unlock()
+	if !slices.Equal(appliedNamespaces, []string{"kubevpn"}) {
+		t.Fatalf("failed apply published candidate namespaces: %v", appliedNamespaces)
+	}
+	if len(appliedSearch) != 0 || slices.Contains(appliedSearch, "default.svc.cluster.local") {
+		t.Fatalf("failed apply published candidate search domains: %v", appliedSearch)
 	}
 	if err := os.WriteFile(hostsPath, []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -179,4 +211,61 @@ func TestIntegrationNamespaceRecoveryRetriesDNSUpdate(t *testing.T) {
 	}
 	cancel()
 	workers.Wait()
+}
+
+func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
+	clientset := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn", UID: "uid-manager"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "uid-default"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "kubevpn"}, Data: map[string]string{config.KeyTunIPPool: "", config.KeyEnvoy: ""}},
+	)
+	ctx, nm, _ := newRouteWatcherRuntime(t, clientset, []string{""})
+	nm.cfg.Clientset = clientset
+	nm.cfg.WorkloadNamespace = ""
+	nm.dns.namespaces = []string{""}
+	nm.dns.namespaceListFailed = true
+	nm.dns.watchingNamespaces = make(map[string]struct{})
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		nm.retryNamespaceDiscovery(watchCtx)
+	}()
+	defer func() { cancel(); workers.Wait() }()
+
+	var namespaces []string
+	for {
+		var failed bool
+		namespaces, failed = nm.namespaceSnapshot()
+		if !failed {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("empty workload namespace did not recover: namespaces=%v", namespaces)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	want := []string{"default", "kubevpn"}
+	if !slices.Equal(namespaces, want) {
+		t.Fatalf("recovery published an empty workload namespace: got %v, want %v", namespaces, want)
+	}
+	nm.dns.dnsConfig.Lock.Lock()
+	appliedNamespaces := slices.Clone(nm.dns.dnsConfig.Ns)
+	nm.dns.dnsConfig.Lock.Unlock()
+	if !slices.Equal(appliedNamespaces, want) {
+		t.Fatalf("DNS config retained an empty recovered namespace: got %v, want %v", appliedNamespaces, want)
+	}
+	nm.dns.mu.RLock()
+	defer nm.dns.mu.RUnlock()
+	if _, exists := nm.dns.watchingNamespaces[""]; exists {
+		t.Fatalf("recovery admitted an empty namespace watcher: %v", nm.dns.watchingNamespaces)
+	}
+	for _, namespace := range want {
+		if _, exists := nm.dns.watchingNamespaces[namespace]; !exists {
+			t.Fatalf("recovered namespace %q has no watcher: %v", namespace, nm.dns.watchingNamespaces)
+		}
+	}
 }

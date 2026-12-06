@@ -118,9 +118,9 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 }
 
 // listResolvableNamespaces returns the full list of namespaces to use for DNS resolution.
-// WorkloadNamespace is always first. All other namespaces are appended in list order,
-// skipping empty names and duplicates. When the List call fails, only WorkloadNamespace
-// and the actual error are returned so the initial connection can proceed and recover later.
+// A non-empty WorkloadNamespace is always first. All other namespaces are appended in
+// list order, skipping empty names and duplicates. When the List call fails, only the
+// workload fallback (including an uninitialized empty value) and actual error are returned.
 func (nm *Runtime) listResolvableNamespaces(ctx context.Context) ([]string, error) {
 	ns := []string{nm.cfg.WorkloadNamespace}
 	list, err := nm.cfg.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{Limit: 500})
@@ -128,14 +128,18 @@ func (nm *Runtime) listResolvableNamespaces(ctx context.Context) ([]string, erro
 		plog.G(ctx).Debugf("list namespaces for DNS search expansion failed; using only %q: %v", nm.cfg.WorkloadNamespace, err)
 		return ns, err
 	}
-	seen := sets.New[string](ns...)
+	resolved := make([]string, 0, len(list.Items)+1)
+	if nm.cfg.WorkloadNamespace != "" {
+		resolved = append(resolved, nm.cfg.WorkloadNamespace)
+	}
+	seen := sets.New[string](resolved...)
 	for _, item := range list.Items {
 		if item.Name != "" && !seen.Has(item.Name) {
 			seen.Insert(item.Name)
-			ns = append(ns, item.Name)
+			resolved = append(resolved, item.Name)
 		}
 	}
-	return ns, nil
+	return resolved, nil
 }
 
 // listServicesForHosts lists services in the given namespaces for /etc/hosts population on macOS.

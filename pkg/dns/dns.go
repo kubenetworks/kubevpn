@@ -67,30 +67,81 @@ func (c *Config) AddServiceNameToHosts(ctx context.Context, hosts ...Entry) (int
 	return n, nil
 }
 
-// UpdateNamespaces publishes a recovered namespace priority list and its scoped
-// search domains, then reconciles hosts before starting newly discovered watchers.
-// An empty server list is reserved for hermetic tests and skips platform DNS setup.
+// UpdateNamespaces atomically applies a recovered namespace priority list and
+// its scoped search domains. The live config retains its last fully applied
+// Ns/search/hosts state unless hosts and platform DNS both succeed.
 func (c *Config) UpdateNamespaces(ctx context.Context, namespaces []string, search []string) error {
+	return c.updateNamespaces(ctx, namespaces, search, func(ctx context.Context, config *Config) error {
+		return config.SetupDNS(ctx)
+	})
+}
+
+// updateNamespaces performs namespace recovery against candidate copies. The
+// original lock remains held throughout, while each candidate gets its own lock
+// so platform-specific SetupDNS implementations (notably macOS) can lock safely.
+func (c *Config) updateNamespaces(ctx context.Context, namespaces []string, search []string, setupDNS func(context.Context, *Config) error) error {
 	c.Lock.Lock()
-	c.Ns = slices.Clone(namespaces)
-	if c.Config != nil {
-		c.Config.Search = slices.Clone(search)
-	}
+	defer c.Lock.Unlock()
+
 	services := c.hostsServicesLocked()
-	_, err := c.reconcileHosts(services)
-	c.Lock.Unlock()
-	if err != nil {
-		return fmt.Errorf("reconcile hosts after namespace update: %w", err)
+	previousHosts := cloneEntries(c.Hosts)
+	candidate := c.namespaceUpdateCandidate(namespaces, search)
+	if _, err := candidate.reconcileHosts(services); err != nil {
+		applyErr := fmt.Errorf("reconcile hosts after namespace update: %w", err)
+		_, rollbackErr := c.reconcileHosts(services)
+		c.Hosts = cloneEntries(previousHosts)
+		if rollbackErr != nil {
+			rollbackErr = fmt.Errorf("restore hosts after namespace update failure: %w", rollbackErr)
+		}
+		return errors.Join(applyErr, rollbackErr)
 	}
+
 	// Production setup always supplies the detected server. Tests with no server
 	// have no platform resolver to update.
-	if c.Config == nil || len(c.Config.Servers) == 0 {
+	if candidate.Config == nil || len(candidate.Config.Servers) == 0 {
+		c.publishNamespaceUpdate(candidate)
 		return nil
 	}
-	if err := c.SetupDNS(ctx); err != nil {
-		return fmt.Errorf("apply recovered search domains: %w", err)
+	if err := setupDNS(ctx, candidate); err != nil {
+		applyErr := fmt.Errorf("apply recovered search domains: %w", err)
+		// Restore the previous desired hosts before reapplying old platform DNS.
+		_, hostsRollbackErr := c.reconcileHosts(services)
+		c.Hosts = cloneEntries(previousHosts)
+		if hostsRollbackErr != nil {
+			hostsRollbackErr = fmt.Errorf("restore hosts after platform DNS failure: %w", hostsRollbackErr)
+		}
+		previous := c.namespaceUpdateCandidate(c.Ns, c.Config.Search)
+		platformRollbackErr := setupDNS(ctx, previous)
+		if platformRollbackErr != nil {
+			platformRollbackErr = fmt.Errorf("restore platform DNS after namespace update failure: %w", platformRollbackErr)
+		}
+		return errors.Join(applyErr, hostsRollbackErr, platformRollbackErr)
 	}
+
+	c.publishNamespaceUpdate(candidate)
 	return nil
+}
+
+func (c *Config) namespaceUpdateCandidate(namespaces []string, search []string) *Config {
+	candidate := *c
+	candidate.Ns = slices.Clone(namespaces)
+	candidate.Hosts = cloneEntries(c.Hosts)
+	candidate.Lock = &sync.Mutex{}
+	if c.Config != nil {
+		clientConfig := *c.Config
+		clientConfig.Search = slices.Clone(search)
+		candidate.Config = &clientConfig
+	}
+	return &candidate
+}
+
+func (c *Config) publishNamespaceUpdate(candidate *Config) {
+	c.Ns = slices.Clone(candidate.Ns)
+	if c.Config != nil && candidate.Config != nil {
+		c.Config.Search = slices.Clone(candidate.Config.Search)
+	}
+	c.Hosts = cloneEntries(candidate.Hosts)
+	c.OSConfigurator = candidate.OSConfigurator
 }
 
 // UpdateServices replaces one namespace's known live service set (push-driven by

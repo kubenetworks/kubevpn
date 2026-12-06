@@ -801,6 +801,7 @@ git commit -m "fix: reconcile service hosts across snapshots"
 - Modify: `pkg/network/dns_test.go`
 - Modify: `pkg/network/network_helpers_test.go`
 - Create: `pkg/network/namespace_recovery_integration_test.go`
+- Create: `pkg/dns/namespace_update_integration_test.go`
 - Docs: `docs/19-dns-resolution.md`, `docs/46-server-side-cidr-dns-detection.md`
 
 **Interfaces:**
@@ -898,6 +899,8 @@ The test file imports `sync`, `sync/atomic`, `k8sruntime "k8s.io/apimachinery/pk
 
 Fixture corrections (approved during implementation): use `apierrors.NewServiceUnavailable` (the Kubernetes API has no `NewUnavailable`), and assign `nm.cfg.Clientset = clientset` in this new test because Task 2's fixture wires the fake only into its server. Do not modify Task 2's approved fixture solely for this test.
 
+Atomic-recovery regressions: the retry test must observe a completed failed apply and assert the last good Runtime/config Ns and search remain published (including no `default.svc.cluster.local`). Add real-temporary-hosts tests for candidate hosts and platform failures, joined rollback errors, Service-state preservation, and hosts-before-platform rollback ordering. Add an empty-workload recovery transition proving valid recovered Ns/config watchers contain no empty entry while the separate initial uninitialized diagnostic fallback still starts.
+
 - [x] **Step 2: Run the tests and observe RED**
 
 Run:
@@ -948,7 +951,7 @@ Change the namespace list signature to:
 func (nm *Runtime) listResolvableNamespaces(ctx context.Context) ([]string, error)
 ```
 
-Return `[]string{nm.cfg.WorkloadNamespace}` plus the actual error on List failure. On success, append unique non-empty namespace names and return nil error. Update existing tests to check both values.
+Return `[]string{nm.cfg.WorkloadNamespace}` plus the actual error on List failure (including the legacy uninitialized empty fallback). On success, include the workload only when non-empty, append unique non-empty namespace names, and return nil error. Thus an empty-workload failure can preserve initial diagnostics, but successful recovery never publishes an empty namespace. Update existing tests to check both values.
 
 Extend `dnsState` in `pkg/network/dns.go`:
 
@@ -991,13 +994,16 @@ func (nm *Runtime) namespaceSnapshot() ([]string, bool) {
 	return slices.Clone(nm.dns.namespaces), nm.dns.namespaceListFailed
 }
 
-func (nm *Runtime) startNamespaceWatchers(ctx context.Context, namespaces []string) {
+func (nm *Runtime) startNamespaceWatchers(ctx context.Context, namespaces []string, allowEmpty bool) {
 	nm.dns.mu.Lock()
 	if nm.dns.watchingNamespaces == nil {
 		nm.dns.watchingNamespaces = make(map[string]struct{})
 	}
 	var missing []string
 	for _, namespace := range namespaces {
+		if namespace == "" && !allowEmpty {
+			continue
+		}
 		if _, exists := nm.dns.watchingNamespaces[namespace]; !exists {
 			nm.dns.watchingNamespaces[namespace] = struct{}{}
 			missing = append(missing, namespace)
@@ -1033,7 +1039,7 @@ func (nm *Runtime) retryNamespaceDiscovery(ctx context.Context) {
 			nm.dns.namespaceListFailed = false
 			nm.dns.mu.Unlock()
 			if runtime.GOOS != "windows" {
-				nm.startNamespaceWatchers(ctx, namespaces)
+				nm.startNamespaceWatchers(ctx, namespaces, false)
 			}
 			return
 		}
@@ -1049,34 +1055,19 @@ func (nm *Runtime) retryNamespaceDiscovery(ctx context.Context) {
 }
 ```
 
-Change `StartRouteWatcher` to use `namespaceSnapshot` and `startNamespaceWatchers`; Windows passes only `[]string{nm.cfg.WorkloadNamespace}`. If the initial list failed, start one additional worker with `nm.retryNamespaceDiscovery`. Do not start that worker after a successful initial list. Preserve the existing startup diagnostic for an uninitialized empty workload namespace: `startNamespaceWatchers` must not drop that fallback entry, although successful Namespace List results themselves exclude empty API object names.
+Change `StartRouteWatcher` to use `namespaceSnapshot` and `startNamespaceWatchers`; Windows passes only `[]string{nm.cfg.WorkloadNamespace}`. If the initial list failed, start one additional worker with `nm.retryNamespaceDiscovery`. Do not start that worker after a successful initial list. Preserve the existing startup diagnostic for an uninitialized empty workload namespace by passing `allowEmpty=true` only from initial startup. Recovery passes `false`, and successful Namespace List results omit an empty workload, so recovery can neither publish nor watch an empty namespace. Add an empty-workload-to-valid-recovery regression.
 
-Add this method to `dns.Config`:
+Add an atomic `dns.Config.UpdateNamespaces` transaction. Its public entry point delegates to an internal implementation with a platform-setup seam so tests can fail candidate and rollback setup without executing resolver commands:
 
 ```go
 func (c *Config) UpdateNamespaces(ctx context.Context, namespaces []string, search []string) error {
-	c.Lock.Lock()
-	c.Ns = slices.Clone(namespaces)
-	if c.Config != nil {
-		c.Config.Search = slices.Clone(search)
-	}
-	services := c.hostsServicesLocked()
-	_, err := c.reconcileHosts(services)
-	c.Lock.Unlock()
-	if err != nil {
-		return fmt.Errorf("reconcile hosts after namespace update: %w", err)
-	}
-	// An empty server list is used by hermetic tests and means there is no platform
-	// resolver to update. Production setup always supplies the detected server.
-	if c.Config == nil || len(c.Config.Servers) == 0 {
-		return nil
-	}
-	if err := c.SetupDNS(ctx); err != nil {
-		return fmt.Errorf("apply recovered search domains: %w", err)
-	}
-	return nil
+	return c.updateNamespaces(ctx, namespaces, search, func(ctx context.Context, config *Config) error {
+		return config.SetupDNS(ctx)
+	})
 }
 ```
+
+Hold the live config lock throughout. Reconcile hosts and run platform setup against candidate copies with cloned Ns/search/hosts and a candidate-local lock (required by macOS `SetupDNS`). Publish Ns/search/hosts/OSConfigurator to the live config only after every step succeeds. On hosts reconciliation failure, attempt to restore the previous desired hosts and join any rollback error with the original. On platform failure, restore previous hosts **before** reapplying previous platform DNS, and join all rollback errors without masking the candidate error. `Config.Services` and `ResolverServices` remain unchanged, and an empty server list still skips platform setup for hermetic tests. Runtime `namespaceListFailed` remains true until this complete transaction succeeds.
 
 Add `slices` to `pkg/dns/dns.go`. In `UseLibraryDNS`, reuse an existing configurator rather than replacing it:
 

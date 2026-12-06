@@ -106,9 +106,12 @@ on the client** (see below).
   the manager SA to hold cluster-wide `namespaces list` and could surface namespaces the
   client is not entitled to resolve. Keep it client-side. If the initial client List fails,
   the connection proceeds with the workload namespace and a single recovery worker retries
-  with the existing watcher backoff. Recovery publishes the synchronized namespace/search
-  state, reconciles hosts and platform DNS, and starts only missing per-namespace route
-  watchers (Windows retains its single watcher). It exits after successful enumeration;
+  with the existing watcher backoff. Recovery applies namespace/search, hosts, and platform
+  DNS as a transaction: the last complete state stays published on failure, previous hosts
+  are restored before previous platform DNS, and rollback errors are joined. Only a fully
+  successful update starts missing per-namespace route watchers (Windows retains its single
+  watcher) and clears the degraded flag; empty recovered namespaces are never admitted. It
+  exits after successful enumeration;
   there is no steady-state polling and namespace enumeration is not moved into the manager.
 
 ## Stays on the client (non-goals)
