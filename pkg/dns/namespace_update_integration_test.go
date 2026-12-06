@@ -28,9 +28,13 @@ func TestIntegrationUpdateNamespacesPlatformFailureRestoresPreviousState(t *test
 	if _, err := c.AddServiceNameToHosts(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Keep a cached entry that is not derived from the current Service set so the
-	// test verifies exact Hosts restoration, not merely equivalent reconciliation.
+	// Keep an entry that is not derived from the current Service set so the test
+	// verifies exact Hosts restoration, not merely equivalent reconciliation.
+	// Seed it in both cache and file: rollback must restore this complete snapshot.
 	c.Hosts = append(c.Hosts, Entry{IP: "192.0.2.1", Domain: "cached-only"})
+	if _, err := c.reconcileHostEntries(c.Hosts); err != nil {
+		t.Fatal(err)
+	}
 	oldNamespaces := slices.Clone(c.Ns)
 	oldSearch := slices.Clone(c.Config.Search)
 	oldHosts := cloneEntries(c.Hosts)
@@ -92,6 +96,76 @@ func TestIntegrationUpdateNamespacesPlatformFailureRestoresPreviousState(t *test
 	}
 	if len(setupSearches) != 2 || !slices.Equal(setupSearches[1], oldSearch) {
 		t.Fatalf("old platform DNS was not reapplied: %v", setupSearches)
+	}
+}
+
+func TestIntegrationUpdateNamespacesRollbackUsesExactExternalNameSnapshot(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		rollbackIP  string
+		rollbackErr error
+	}{
+		{name: "lookup changes", rollbackIP: "192.0.2.12"},
+		{name: "lookup fails", rollbackErr: errors.New("injected rollback lookup failure")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, path, ctx, _ := serviceHostsEnv(t)
+			c.Config = &miekgdns.ClientConfig{Servers: []string{"10.96.0.53"}, Search: []string{"default.svc.cluster.local"}}
+			c.Ns = []string{"default"}
+			c.ResolverServices = []corev1.Service{{
+				ObjectMeta: metav1.ObjectMeta{Name: "external", Namespace: "default"},
+				Spec:       corev1.ServiceSpec{ExternalName: "external.example.test"},
+			}}
+			lookups := 0
+			c.HowToGetExternalName = func(string) (string, error) {
+				lookups++
+				switch lookups {
+				case 1:
+					return "192.0.2.10", nil
+				case 2:
+					return "192.0.2.11", nil
+				default:
+					return test.rollbackIP, test.rollbackErr
+				}
+			}
+			if _, err := c.AddServiceNameToHosts(ctx); err != nil {
+				t.Fatal(err)
+			}
+			oldContent, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldHosts := cloneEntries(c.Hosts)
+			platformErr := errors.New("injected candidate platform failure")
+			setupCalls := 0
+			err = c.updateNamespaces(ctx,
+				[]string{"other", "default"},
+				[]string{"other.svc.cluster.local", "default.svc.cluster.local"},
+				func(context.Context, *Config) error {
+					setupCalls++
+					if setupCalls == 1 {
+						return platformErr
+					}
+					return nil
+				},
+			)
+			if !errors.Is(err, platformErr) {
+				t.Fatalf("candidate platform error was not preserved: %v", err)
+			}
+			if lookups != 2 {
+				t.Fatalf("rollback re-resolved ExternalName: lookups=%d, want 2", lookups)
+			}
+			content, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !reflect.DeepEqual(content, oldContent) {
+				t.Fatalf("rollback did not restore exact hosts bytes:\n got %s\nwant %s", content, oldContent)
+			}
+			if !slices.Equal(c.Hosts, oldHosts) {
+				t.Fatalf("rollback did not restore cached Hosts: got %v, want %v", c.Hosts, oldHosts)
+			}
+		})
 	}
 }
 

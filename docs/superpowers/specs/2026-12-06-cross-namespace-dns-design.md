@@ -159,7 +159,10 @@ Service-derived hosts must support update and deletion rather than remaining add
 
 The complete read-modify-write for reconciliation must hold the existing inter-process hosts lock,
 not merely lock the final write. The existing in-process DNS lock continues to serialize updates
-within one connection.
+within one connection. An ExternalName lookup failure aborts reconciliation and preserves the
+previous managed hosts file and cache; a later snapshot or reconnect retries the lookup. Namespace
+rollback restores an exact snapshot of previous desired managed entries rather than resolving
+Services again.
 
 Hosts write results remain distinct from discovery snapshot logs: receiving a record is not
 reported as successful name resolution until the hosts update succeeds.
@@ -218,6 +221,8 @@ existing library configurator as required by that platform; it must not leak an 
 | Service address changes | Replace only the selected KubeVPN-managed hosts address |
 | Service is deleted | Remove its managed record or select the next namespace by priority |
 | Hosts update fails | Retain discovery state, log the write error, and retry on a later update/reconnect |
+| ExternalName lookup fails | Log the real error and preserve the complete previous managed hosts state |
+| Namespace candidate apply fails | Restore exact previous desired hosts entries before previous platform DNS; join rollback errors |
 | Session is cancelled | Stop subscriptions, namespace retries, and pending writes owned by the session |
 
 No single namespace failure may tear down a healthy data tunnel or cancel sibling watchers.

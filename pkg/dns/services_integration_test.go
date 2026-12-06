@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -220,7 +222,7 @@ func TestIntegrationHostsFileRealIOAndMissingFile(t *testing.T) {
 		if _, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.96.0.10", Domain: "details"}); err == nil {
 			t.Fatal("missing HostsFile reconciliation succeeded; previous open error was not preserved")
 		}
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("missing HostsFile was recreated or returned an unexpected stat error: %v", err)
 		}
 	})
@@ -244,10 +246,96 @@ func TestIntegrationHostsFileRealIOAndMissingFile(t *testing.T) {
 		if _, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.96.0.10", Domain: "details"}); err == nil {
 			t.Fatal("replacement succeeded after the hosts file was deleted")
 		}
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("deleted HostsFile was recreated or returned an unexpected stat error: %v", err)
 		}
 	})
+}
+
+func TestIntegrationUpdateServicesExternalNameFailurePreservesManagedHosts(t *testing.T) {
+	c, path, ctx, logs := serviceHostsEnv(t)
+	lookupErr := errors.New("injected transient ExternalName lookup failure")
+	lookups := 0
+	c.HowToGetExternalName = func(string) (string, error) {
+		lookups++
+		switch lookups {
+		case 1:
+			return "192.0.2.10", nil
+		case 2:
+			return "", lookupErr
+		default:
+			return "192.0.2.11", nil
+		}
+	}
+	services := []corev1.Service{{
+		ObjectMeta: metav1.ObjectMeta{Name: "external", Namespace: "default"},
+		Spec:       corev1.ServiceSpec{ExternalName: "external.example.test"},
+	}}
+	c.UpdateServices(ctx, "default", services)
+	beforeContent, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeHosts := slices.Clone(c.Hosts)
+	if !slices.Contains(beforeHosts, Entry{IP: "192.0.2.10", Domain: "external"}) {
+		t.Fatalf("initial ExternalName hosts entry was not cached: %v", beforeHosts)
+	}
+
+	logs.Reset()
+	c.UpdateServices(ctx, "default", services)
+	afterContent, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterContent, beforeContent) {
+		t.Fatalf("transient lookup failure changed managed hosts:\nbefore %s\nafter  %s", beforeContent, afterContent)
+	}
+	if !slices.Equal(c.Hosts, beforeHosts) {
+		t.Fatalf("transient lookup failure changed cached Hosts: got %v, want %v", c.Hosts, beforeHosts)
+	}
+	if !strings.Contains(logs.String(), lookupErr.Error()) {
+		t.Fatalf("real ExternalName resolution error was not logged: %s", logs.String())
+	}
+
+	c.UpdateServices(ctx, "default", services)
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "192.0.2.11") || strings.Contains(string(content), "192.0.2.10") {
+		t.Fatalf("later snapshot did not retry ExternalName resolution: %s", content)
+	}
+}
+
+func TestIntegrationRemoveHostsDeleteBetweenReadAndWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts")
+	c := &Config{Lock: &sync.Mutex{}, TunName: "test-cleanup", HostsFile: path}
+	managed := "10.96.0.10 details " + fmt.Sprintf(config.HostsDeviceKeyword, c.TunName) + "\n"
+	if err := os.WriteFile(path, []byte("127.0.0.1 localhost\n"+managed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readCalled := false
+	c.readHosts = func() ([]byte, error) {
+		readCalled = true
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err = os.Remove(path); err != nil {
+			return nil, err
+		}
+		return content, nil
+	}
+	err := c.removeHosts()
+	if !readCalled {
+		t.Fatal("cleanup did not use its read phase; delete-between-read/write was not exercised")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cleanup deletion returned %v, want os.ErrNotExist", err)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("cleanup recreated a deleted hosts file or returned an unexpected error: %v", statErr)
+	}
 }
 
 func TestIntegrationUpdateServicesKeepsResolverServicesHostsOnly(t *testing.T) {

@@ -88,7 +88,7 @@ func (c *Config) updateNamespaces(ctx context.Context, namespaces []string, sear
 	candidate := c.namespaceUpdateCandidate(namespaces, search)
 	if _, err := candidate.reconcileHosts(services); err != nil {
 		applyErr := fmt.Errorf("reconcile hosts after namespace update: %w", err)
-		_, rollbackErr := c.reconcileHosts(services)
+		_, rollbackErr := c.reconcileHostEntries(previousHosts)
 		c.Hosts = cloneEntries(previousHosts)
 		if rollbackErr != nil {
 			rollbackErr = fmt.Errorf("restore hosts after namespace update failure: %w", rollbackErr)
@@ -105,7 +105,7 @@ func (c *Config) updateNamespaces(ctx context.Context, namespaces []string, sear
 	if err := setupDNS(ctx, candidate); err != nil {
 		applyErr := fmt.Errorf("apply recovered search domains: %w", err)
 		// Restore the previous desired hosts before reapplying old platform DNS.
-		_, hostsRollbackErr := c.reconcileHosts(services)
+		_, hostsRollbackErr := c.reconcileHostEntries(previousHosts)
 		c.Hosts = cloneEntries(previousHosts)
 		if hostsRollbackErr != nil {
 			hostsRollbackErr = fmt.Errorf("restore hosts after platform DNS failure: %w", hostsRollbackErr)
@@ -242,7 +242,7 @@ func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Ser
 
 // managedHostEntries builds the complete current-TUN hosts view without touching
 // live Service discovery state. Exact duplicate entries are emitted only once.
-func (c *Config) managedHostEntries(services []corev1.Service) []Entry {
+func (c *Config) managedHostEntries(services []corev1.Service) ([]Entry, error) {
 	serviceList := preferServiceNamespaces(services, c.Ns)
 	var desired []Entry
 	for _, service := range serviceList {
@@ -254,7 +254,10 @@ func (c *Config) managedHostEntries(services []corev1.Service) []Entry {
 			ip = net.ParseIP(service.Spec.ClusterIP)
 		}
 		if service.Spec.ExternalName != "" && c.HowToGetExternalName != nil {
-			name, _ := c.HowToGetExternalName(service.Spec.ExternalName)
+			name, err := c.HowToGetExternalName(service.Spec.ExternalName)
+			if err != nil {
+				return nil, fmt.Errorf("resolve external name %q for service %s/%s: %w", service.Spec.ExternalName, service.Namespace, service.Name, err)
+			}
 			ip = net.ParseIP(name)
 		}
 		if ip != nil {
@@ -273,14 +276,23 @@ func (c *Config) managedHostEntries(services []corev1.Service) []Entry {
 		seen[entry] = struct{}{}
 		unique = append(unique, entry)
 	}
-	return unique
+	return unique, nil
 }
 
 // reconcileHosts replaces only rows owned by the current TUN. All default file
 // I/O occurs in one inter-process lock; installing both test hooks bypasses that
 // lock just as the previous test harness did. Live Config.Services is untouched.
 func (c *Config) reconcileHosts(services []corev1.Service) (int, error) {
-	managed := c.managedHostEntries(services)
+	managed, err := c.managedHostEntries(services)
+	if err != nil {
+		return 0, err
+	}
+	return c.reconcileHostEntries(managed)
+}
+
+// reconcileHostEntries restores an exact desired managed-entry snapshot without
+// resolving Services again. It is shared by normal reconciliation and rollback.
+func (c *Config) reconcileHostEntries(managed []Entry) (int, error) {
 	reconcile := func() (int, error) {
 		content, err := c.readHostsFile()
 		if err != nil {
@@ -357,7 +369,11 @@ func (c *Config) replaceHostsFile(content string) error {
 	if c.writeHosts != nil {
 		return c.writeHosts(content)
 	}
-	file, err := os.OpenFile(c.hostsPath(), os.O_WRONLY|os.O_TRUNC, config.FileModeFile)
+	return replaceHostsFileAt(c.hostsPath(), content)
+}
+
+func replaceHostsFileAt(path, content string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, config.FileModeFile)
 	if err != nil {
 		return err
 	}
@@ -370,7 +386,7 @@ func (c *Config) replaceHostsFile(content string) error {
 
 func (c *Config) removeHosts() error {
 	keyword := fmt.Sprintf(config.HostsDeviceKeyword, c.TunName)
-	return filterHostsFileAt(c.hostsPath(), keyword)
+	return filterHostsFileAtRead(c.hostsPath(), keyword, c.readHostsFile)
 }
 
 // Entry represents a single IP-to-domain mapping for the system hosts file.
@@ -420,21 +436,6 @@ func preferServiceNamespaces(serviceList []corev1.Service, namespacePriority []s
 	return result
 }
 
-// lineHasDomain reports whether domain appears as a whole whitespace-delimited field
-// in the given hosts-file line, compared case-insensitively. It replaces a plain
-// strings.Contains check: hosts lines carry the "Added by KubeVPN" marker (and IP,
-// tun name, etc.), so a substring match would match short domains like "b" or "vpn"
-// against the marker text on every managed line, not just the line for that domain.
-// Only a whole-field match correctly identifies "this exact domain is already present".
-func lineHasDomain(line, domain string) bool {
-	for _, field := range strings.Fields(line) {
-		if strings.EqualFold(field, domain) {
-			return true
-		}
-	}
-	return false
-}
-
 // CleanupHosts removes all KubeVPN-managed entries from the system hosts file.
 func CleanupHosts() error {
 	return filterHostsFile(config.HostsKeyword)
@@ -446,8 +447,12 @@ func filterHostsFile(keyword string) error {
 }
 
 func filterHostsFileAt(path, keyword string) error {
+	return filterHostsFileAtRead(path, keyword, func() ([]byte, error) { return os.ReadFile(path) })
+}
+
+func filterHostsFileAtRead(path, keyword string, readHosts func() ([]byte, error)) error {
 	return withHostsFileLockAt(path, func() error {
-		content, err := os.ReadFile(path)
+		content, err := readHosts()
 		if err != nil {
 			return err
 		}
@@ -477,6 +482,6 @@ func filterHostsFileAt(path, keyword string) error {
 			sb.WriteString(s)
 		}
 		str := strings.TrimSuffix(sb.String(), "\n")
-		return os.WriteFile(path, []byte(str), config.FileModeFile)
+		return replaceHostsFileAt(path, str)
 	})
 }

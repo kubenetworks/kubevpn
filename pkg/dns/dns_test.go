@@ -12,6 +12,18 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 )
 
+// lineHasDomain reports whether domain appears as a whole whitespace-delimited field
+// in the given hosts-file line, compared case-insensitively. Hosts assertions use a
+// field match so short domains cannot match the KubeVPN marker by substring.
+func lineHasDomain(line, domain string) bool {
+	for _, field := range strings.Fields(line) {
+		if strings.EqualFold(field, domain) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestEntryList2String(t *testing.T) {
 	c := &Config{
 		TunName: "tun0",
