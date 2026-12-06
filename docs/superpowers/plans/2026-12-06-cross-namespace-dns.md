@@ -1258,6 +1258,26 @@ If any check fails, collect its actual log and preserve the failure state; do no
 
 ---
 
+### Task 6: Final Whole-Branch Review Corrections
+
+**Files:**
+- Modify: `pkg/dns/dns.go`, `pkg/dns/dns_unix.go`, `pkg/network/dns.go`, `pkg/network/routes.go`, `pkg/network/transport.go`
+- Test: `pkg/dns/services_integration_test.go`, `pkg/dns/namespace_update_integration_test.go`, `pkg/dns/dns_unix_test.go`, `pkg/network/namespace_recovery_integration_test.go`, `pkg/network/route_watcher_namespaces_integration_test.go`
+- Docs: `docs/19-dns-resolution.md`, `docs/46-server-side-cidr-dns-detection.md`, the approved spec, and this plan
+
+- [x] Abort hosts reconciliation on ExternalName lookup errors, log the real error, and retain the complete previous managed file/cache state for a later retry.
+- [x] Roll back namespace updates from an exact previous desired-entry snapshot, without resolving Services again; preserve hosts-before-platform ordering and joined errors.
+- [x] Cancel and join the initial empty-namespace diagnostic stream after successful recovery, remove its registry entry, and clear its Service bucket before starting session-owned recovered watchers. Windows retains one watcher.
+- [x] Drain Namespace List continuation pages until empty as one workload-first enumeration, with duplicate/empty filtering and actual error propagation.
+- [x] On Darwin, hold the live lock across one Services/Search/Ns snapshot and resolver generation/application, coordinated with candidate namespace publication.
+- [x] Cover sibling reconnect/snapshot, Forbidden, and cancellation isolation plus same-name higher-priority deletion through real gRPC, fake clientsets, and temporary hosts files.
+- [x] Reuse the non-creating short-write/close-checked writer for cleanup and cover deletion between cleanup read/write.
+- [x] Keep `lineHasDomain` in shared test code and use `errors.Is(err, os.ErrNotExist)` for missing-file assertions.
+
+Focused RED evidence included managed-row deletion after an injected ExternalName failure, three lookups during rollback, cleanup bypassing its read phase, recovery stopping after the first Namespace page, an active empty stream/registry after recovery, and a Darwin resolver snapshot mixing old Services with new Search/Ns. Each behavioral regression passed after its correction. The additional multi-phase isolation scenarios passed as behavior-preserving coverage. External real-cluster and CI acceptance remains outside this no-cluster task.
+
+---
+
 ## Final Review Checklist
 
 - [ ] `rg -n 'Services\((v1\.)?NamespaceAll\)' pkg/network` returns no all-namespace Service List.
