@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"slices"
 	"time"
 
@@ -404,8 +405,17 @@ func (nm *Runtime) AddRouteCIDR(cidrs ...string) error {
 
 var errRouteDiscoveryDisabled = errors.New("server route discovery disabled (no RBAC); using CIDR-only routing")
 
+// routeWatcherNamespaces returns independent discovery scopes for Linux and macOS.
+// Windows retains a single workload-namespace subscription.
+func (nm *Runtime) routeWatcherNamespaces() []string {
+	if runtime.GOOS == "windows" || nm.dns.dnsConfig == nil || len(nm.dns.dnsConfig.Ns) == 0 {
+		return []string{nm.cfg.WorkloadNamespace}
+	}
+	return slices.Clone(nm.dns.dnsConfig.Ns)
+}
+
 // StartRouteWatcher subscribes to the traffic manager's WatchNamespaceRoutes stream
-// for the workload namespace and applies pushed pod route prefixes (to the route
+// for each selected namespace and applies pushed pod route prefixes (to the route
 // table) and service records (to DNS), replacing the former client-side cluster-wide
 // pod/service informers. It runs in the background under ctx; on any failure it
 // degrades to CIDR-only routing (the cluster CIDRs are already routed).
@@ -413,23 +423,27 @@ func (nm *Runtime) StartRouteWatcher(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	nm.transport.startWatchWorker(ctx, nm.watchNamespaceRoutes)
+	for _, namespace := range nm.routeWatcherNamespaces() {
+		nm.transport.startWatchWorker(ctx, func(ctx context.Context) {
+			nm.watchNamespaceRoutes(ctx, namespace)
+		})
+	}
 }
 
-func (nm *Runtime) watchNamespaceRoutes(ctx context.Context) {
+func (nm *Runtime) watchNamespaceRoutes(ctx context.Context, namespace string) {
 	if ctx.Err() != nil {
 		return
 	}
-	plog.G(ctx).Infof("[RouteWatcher] Starting route watcher for namespace %q at %s", nm.cfg.WorkloadNamespace, managerTarget)
+	plog.G(ctx).Infof("[RouteWatcher] Starting route watcher for namespace %q at %s", namespace, managerTarget)
 	warnings := plog.NewThrottle(time.Minute)
 	var version int64
 	for ctx.Err() == nil {
-		err := nm.doWatchNamespaceRoutes(ctx, &version)
+		err := nm.doWatchNamespaceRoutes(ctx, &version, namespace)
 		if err != nil && ctx.Err() == nil {
 			if warnings.Allow("retry") {
-				plog.G(ctx).Warnf("[RouteWatcher] %s (namespace %q) disconnected: %v, retrying in %s", managerTarget, nm.cfg.WorkloadNamespace, err, ipWatcherRetryInterval)
+				plog.G(ctx).Warnf("[RouteWatcher] %s (namespace %q) disconnected: %v, retrying in %s", managerTarget, namespace, err, ipWatcherRetryInterval)
 			} else {
-				plog.G(ctx).Debugf("[RouteWatcher] %s (namespace %q) disconnected: %v, retrying in %s", managerTarget, nm.cfg.WorkloadNamespace, err, ipWatcherRetryInterval)
+				plog.G(ctx).Debugf("[RouteWatcher] %s (namespace %q) disconnected: %v, retrying in %s", managerTarget, namespace, err, ipWatcherRetryInterval)
 			}
 		}
 		select {
@@ -440,14 +454,14 @@ func (nm *Runtime) watchNamespaceRoutes(ctx context.Context) {
 	}
 }
 
-func (nm *Runtime) doWatchNamespaceRoutes(ctx context.Context, version *int64) error {
+func (nm *Runtime) doWatchNamespaceRoutes(ctx context.Context, version *int64, namespace string) error {
 	ctx, cancel, g, err := nm.transport.watchGeneration(ctx)
 	if err != nil {
 		return err
 	}
 	defer cancel()
 	target := g.endpoints.xds
-	plog.G(ctx).Debugf("[RouteWatcher] Attempting to dial xDS at %s (namespace %q, timeout %s)", target, nm.cfg.WorkloadNamespace, watcherDialTimeout)
+	plog.G(ctx).Debugf("[RouteWatcher] Attempting to dial xDS at %s (namespace %q, timeout %s)", target, namespace, watcherDialTimeout)
 	started := time.Now()
 	dialCtx, dialCancel := context.WithTimeout(ctx, watcherDialTimeout)
 	opts := append(nm.transport.watchXDSOptions(g), grpc.WithDefaultCallOptions(grpc.UseCompressor(gzip.Name)), grpc.WithBlock())
@@ -460,7 +474,7 @@ func (nm *Runtime) doWatchNamespaceRoutes(ctx context.Context, version *int64) e
 	plog.G(ctx).Debugf("[RouteWatcher] connected to xDS at %s in %s", target, time.Since(started))
 
 	client := rpc.NewTunConfigServiceClient(conn)
-	stream, err := client.WatchNamespaceRoutes(ctx, &rpc.NamespaceRoutesRequest{Namespace: nm.cfg.WorkloadNamespace})
+	stream, err := client.WatchNamespaceRoutes(ctx, &rpc.NamespaceRoutesRequest{Namespace: namespace})
 	if err != nil {
 		if status.Code(err) == codes.Unimplemented {
 			// Old traffic manager without server-side discovery: nothing to do, the
@@ -483,12 +497,12 @@ func (nm *Runtime) doWatchNamespaceRoutes(ctx context.Context, version *int64) e
 		if !resp.Enabled {
 			// Keep the existing routes/hosts and retry, so corrected permissions
 			// become effective without recreating the entire VPN connection.
-			return fmt.Errorf("namespace %q: %w", nm.cfg.WorkloadNamespace, errRouteDiscoveryDisabled)
+			return fmt.Errorf("namespace %q: %w", namespace, errRouteDiscoveryDisabled)
 		}
 		if resp.Snapshot {
-			plog.G(ctx).Infof("[RouteWatcher] Received snapshot for namespace %q: %d services, %d pod CIDRs", nm.cfg.WorkloadNamespace, len(resp.UpsertedServices), len(resp.AddedPodCIDRs))
+			plog.G(ctx).Infof("[RouteWatcher] Received snapshot for namespace %q: %d services, %d pod CIDRs", namespace, len(resp.UpsertedServices), len(resp.AddedPodCIDRs))
 		} else {
-			plog.G(ctx).Debugf("[RouteWatcher] Received delta for namespace %q: version=%d, %d service upserts, %d service removals", nm.cfg.WorkloadNamespace, resp.Version, len(resp.UpsertedServices), len(resp.RemovedServiceKeys))
+			plog.G(ctx).Debugf("[RouteWatcher] Received delta for namespace %q: version=%d, %d service upserts, %d service removals", namespace, resp.Version, len(resp.UpsertedServices), len(resp.RemovedServiceKeys))
 		}
 		if err := nm.transport.applyGeneration(ctx, g, func() error {
 			applyRouteFrame(resp, services,
@@ -504,7 +518,7 @@ func (nm *Runtime) doWatchNamespaceRoutes(ctx context.Context, version *int64) e
 				},
 				func(svcs []v1.Service) {
 					if nm.dns.dnsConfig != nil {
-						nm.dns.dnsConfig.UpdateServices(ctx, nm.cfg.WorkloadNamespace, svcs)
+						nm.dns.dnsConfig.UpdateServices(ctx, namespace, svcs)
 					}
 				},
 			)

@@ -107,7 +107,11 @@ type watcherCase struct {
 }
 
 var watcherCases = []watcherCase{
-	{"RouteWatcher", (*Runtime).doWatchNamespaceRoutes, (*Runtime).watchNamespaceRoutes},
+	{"RouteWatcher", func(nm *Runtime, ctx context.Context, version *int64) error {
+		return nm.doWatchNamespaceRoutes(ctx, version, nm.cfg.WorkloadNamespace)
+	}, func(nm *Runtime, ctx context.Context) {
+		nm.watchNamespaceRoutes(ctx, nm.cfg.WorkloadNamespace)
+	}},
 	{"IPWatcher", (*Runtime).doWatchTunIP, (*Runtime).watchTunIPFromXDS},
 }
 
@@ -384,7 +388,7 @@ func TestIntegration_RouteWatcherDiscoveryRecovery(t *testing.T) {
 			// Install reactors before DHCP starts its asynchronous ConfigMap work.
 			nm, routes := prepareWatcher(t, env)
 			ctx, cancel, logs := watcherContext(t, logrus.InfoLevel)
-			r := runWatcher(t, cancel, func(_ *int64) error { nm.watchNamespaceRoutes(ctx); return nil })
+			r := runWatcher(t, cancel, func(_ *int64) error { nm.watchNamespaceRoutes(ctx, nm.cfg.WorkloadNamespace); return nil })
 			awaitWatcher(t, 5*time.Second, "discovery retry warning", func() bool { return strings.Contains(logs.String(), "retrying in 10s") })
 			select {
 			case route := <-routes:
