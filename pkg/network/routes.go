@@ -405,13 +405,73 @@ func (nm *Runtime) AddRouteCIDR(cidrs ...string) error {
 
 var errRouteDiscoveryDisabled = errors.New("server route discovery disabled (no RBAC); using CIDR-only routing")
 
-// routeWatcherNamespaces returns independent discovery scopes for Linux and macOS.
-// Windows retains a single workload-namespace subscription.
-func (nm *Runtime) routeWatcherNamespaces() []string {
-	if runtime.GOOS == "windows" || nm.dns.dnsConfig == nil || len(nm.dns.dnsConfig.Ns) == 0 {
-		return []string{nm.cfg.WorkloadNamespace}
+func (nm *Runtime) namespaceSnapshot() ([]string, bool) {
+	nm.dns.mu.RLock()
+	defer nm.dns.mu.RUnlock()
+	return slices.Clone(nm.dns.namespaces), nm.dns.namespaceListFailed
+}
+
+// startNamespaceWatchers starts each namespace subscription at most once. The
+// registry is updated before worker launch so initial startup and discovery
+// recovery cannot create duplicate watchers for the same namespace.
+func (nm *Runtime) startNamespaceWatchers(ctx context.Context, namespaces []string) {
+	nm.dns.mu.Lock()
+	if nm.dns.watchingNamespaces == nil {
+		nm.dns.watchingNamespaces = make(map[string]struct{})
 	}
-	return slices.Clone(nm.dns.dnsConfig.Ns)
+	var missing []string
+	for _, namespace := range namespaces {
+		if _, exists := nm.dns.watchingNamespaces[namespace]; !exists {
+			nm.dns.watchingNamespaces[namespace] = struct{}{}
+			missing = append(missing, namespace)
+		}
+	}
+	nm.dns.mu.Unlock()
+	for _, namespace := range missing {
+		nm.transport.startWatchWorker(ctx, func(ctx context.Context) {
+			nm.watchNamespaceRoutes(ctx, namespace)
+		})
+	}
+}
+
+// retryNamespaceDiscovery recovers only an initially failed Namespace List. It
+// returns after the recovered namespaces and search domains are fully applied,
+// so successful enumeration never turns into permanent polling.
+func (nm *Runtime) retryNamespaceDiscovery(ctx context.Context) {
+	warnings := plog.NewThrottle(time.Minute)
+	for ctx.Err() == nil {
+		namespaces, err := nm.listResolvableNamespaces(ctx)
+		if err == nil {
+			config := nm.dns.dnsConfig
+			if config != nil && config.Config != nil {
+				search := ExtendSearchDomains(config.Config.Search, namespaces)
+				if err := config.UpdateNamespaces(ctx, namespaces, search); err != nil {
+					plog.G(ctx).Warnf("Failed to apply recovered DNS namespaces: %v; retrying in %s", err, ipWatcherRetryInterval)
+					select {
+					case <-time.After(ipWatcherRetryInterval):
+					case <-ctx.Done():
+					}
+					continue
+				}
+			}
+			nm.dns.mu.Lock()
+			nm.dns.namespaces = slices.Clone(namespaces)
+			nm.dns.namespaceListFailed = false
+			nm.dns.mu.Unlock()
+			if runtime.GOOS != "windows" {
+				nm.startNamespaceWatchers(ctx, namespaces)
+			}
+			return
+		}
+		if warnings.Allow("namespace-list") {
+			plog.G(ctx).Warnf("Namespace discovery is degraded: %v; retrying in %s", err, ipWatcherRetryInterval)
+		}
+		select {
+		case <-time.After(ipWatcherRetryInterval):
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // StartRouteWatcher subscribes to the traffic manager's WatchNamespaceRoutes stream
@@ -423,10 +483,13 @@ func (nm *Runtime) StartRouteWatcher(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	for _, namespace := range nm.routeWatcherNamespaces() {
-		nm.transport.startWatchWorker(ctx, func(ctx context.Context) {
-			nm.watchNamespaceRoutes(ctx, namespace)
-		})
+	namespaces, namespaceListFailed := nm.namespaceSnapshot()
+	if runtime.GOOS == "windows" || len(namespaces) == 0 {
+		namespaces = []string{nm.cfg.WorkloadNamespace}
+	}
+	nm.startNamespaceWatchers(ctx, namespaces)
+	if namespaceListFailed {
+		nm.transport.startWatchWorker(ctx, nm.retryNamespaceDiscovery)
 	}
 }
 

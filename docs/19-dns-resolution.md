@@ -152,7 +152,7 @@ When connecting to a Kubernetes cluster in one namespace (e.g., `kubevpn`) but p
 
 ### How it works:
 
-1. **Extended search domains**: The DNS configuration includes not just the workload namespace, but also all other namespaces in the cluster. For example:
+1. **Extended search domains**: The DNS configuration includes not just the workload namespace, but also all other namespaces in the cluster. Expansion adds **only Kubernetes Service suffixes** (`<namespace>.svc.cluster.local`, or the cluster's discovered `svc.*` equivalent); it does not generate `<namespace>.cluster.local`, bare-local, or cloud-derived domains. For example:
    - Original search domains: `["kubevpn.svc.cluster.local", "svc.cluster.local"]`
    - Extended search domains: `["kubevpn.svc.cluster.local", "svc.cluster.local", "default.svc.cluster.local", "test.svc.cluster.local"]`
 
@@ -163,9 +163,11 @@ When connecting to a Kubernetes cluster in one namespace (e.g., `kubevpn`) but p
    - Eventually resolves to the correct service in the proxied namespace
 
 3. **Platform support**: This works on all platforms (Linux/macOS/Windows) through the platform-specific DNS setup:
-   - **Linux**: systemd-resolved or tailscale library with extended search domains
+   - **Linux**: systemd-resolved or tailscale library with extended search domains. Recovery reuses the existing library configurator, while resolvectl replaces the complete per-link domain list.
    - **macOS**: `/etc/resolver` files plus extended search domains
-   - **Windows**: LUID API with extended search domains
+   - **Windows**: LUID API with extended search domains; route discovery retains its single workload-namespace watcher
+
+4. **Initial discovery recovery**: Namespace enumeration remains client-owned. If the initial Namespace List fails, connection setup continues with the workload namespace and starts one bounded-backoff recovery worker. A successful later List atomically publishes the recovered namespace priority, reconciles hosts before new snapshots arrive, reapplies the scoped search configuration, and starts only watchers that are not already running. DNS application failures are retried. The worker exits after successful recovery—there is no permanent namespace polling—and cancellation joins it with the other transport workers. Windows updates its DNS configuration after recovery but does not add cross-namespace watchers.
 
 ### Hosts file fallback:
 

@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +21,11 @@ import (
 type dnsState struct {
 	extraHost []dns.Entry
 	dnsConfig *dns.Config
+
+	mu                  sync.RWMutex
+	namespaces          []string
+	namespaceListFailed bool
+	watchingNamespaces  map[string]struct{}
 }
 
 // GetExtraHost returns the extra DNS host entries accumulated by AddExtraRoute.
@@ -61,7 +67,7 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 		return err
 	}
 
-	ns := nm.listResolvableNamespaces(ctx)
+	ns, namespaceListErr := nm.listResolvableNamespaces(ctx)
 
 	// Extend search domains to include all namespaces for cross-namespace short-name resolution
 	// This fixes the case where user connects to "kubevpn" namespace but proxies workloads
@@ -69,10 +75,15 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 	relovConf.Search = ExtendSearchDomains(relovConf.Search, ns)
 	plog.G(ctx).Debugf("Using DNS search domains: %v", relovConf.Search)
 
+	nm.dns.mu.Lock()
+	nm.dns.namespaces = slices.Clone(ns)
+	nm.dns.namespaceListFailed = namespaceListErr != nil
+	nm.dns.mu.Unlock()
+
 	plog.G(ctx).Debugf("Listing namespace %s services...", nm.cfg.WorkloadNamespace)
 	nm.dns.dnsConfig = &dns.Config{
 		Config:           relovConf,
-		Ns:               ns,
+		Ns:               slices.Clone(ns),
 		Services:         []v1.Service{},
 		ResolverServices: nm.listServicesForHosts(ctx, ns),
 		TunName:          nm.device.tunName,
@@ -108,20 +119,23 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 
 // listResolvableNamespaces returns the full list of namespaces to use for DNS resolution.
 // WorkloadNamespace is always first. All other namespaces are appended in list order,
-// skipping any duplicate. When the List call fails, only WorkloadNamespace is returned.
-func (nm *Runtime) listResolvableNamespaces(ctx context.Context) []string {
+// skipping empty names and duplicates. When the List call fails, only WorkloadNamespace
+// and the actual error are returned so the initial connection can proceed and recover later.
+func (nm *Runtime) listResolvableNamespaces(ctx context.Context) ([]string, error) {
 	ns := []string{nm.cfg.WorkloadNamespace}
 	list, err := nm.cfg.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{Limit: 500})
 	if err != nil {
-		plog.G(ctx).Debugf("Failed to list resolvable namespaces; using only %q: %v", nm.cfg.WorkloadNamespace, err)
-		return ns
+		plog.G(ctx).Debugf("list namespaces for DNS search expansion failed; using only %q: %v", nm.cfg.WorkloadNamespace, err)
+		return ns, err
 	}
+	seen := sets.New[string](ns...)
 	for _, item := range list.Items {
-		if !sets.New[string](ns...).Has(item.Name) {
+		if item.Name != "" && !seen.Has(item.Name) {
+			seen.Insert(item.Name)
 			ns = append(ns, item.Name)
 		}
 	}
-	return ns
+	return ns, nil
 }
 
 // listServicesForHosts lists services in the given namespaces for /etc/hosts population on macOS.
@@ -142,53 +156,29 @@ func (nm *Runtime) listServicesForHosts(ctx context.Context, namespaces []string
 	return services
 }
 
-// ExtendSearchDomains expands the search domain list to include suffixes for all known namespaces.
-// This enables short-name resolution for services in namespaces that are being proxied but
-// are different from the connect namespace.
+// ExtendSearchDomains adds only Kubernetes Service search suffixes for known namespaces.
+// Existing search entries and their order are preserved; the first namespaced Service
+// suffix determines the cluster's Service suffix, with the standard suffix as fallback.
 func ExtendSearchDomains(search []string, namespaces []string) []string {
-	if len(namespaces) <= 1 {
-		return search
-	}
-
-	// Build a set for deduplication
-	seen := make(map[string]bool)
-	for _, s := range search {
-		seen[s] = true
-	}
-
 	result := slices.Clone(search)
-
-	// Extract the base domain suffixes from the original search list
-	// e.g., "kubevpn.svc.cluster.local" → ["svc.cluster.local", "cluster.local"]
-	var baseSuffixes []string
-	for _, s := range search {
-		parts := strings.SplitN(s, ".", 2)
-		if len(parts) == 2 && parts[1] != "" {
-			if !slices.Contains(baseSuffixes, parts[1]) {
-				baseSuffixes = append(baseSuffixes, parts[1])
-			}
+	seen := sets.New[string](result...)
+	serviceSuffix := "svc.cluster.local"
+	for _, entry := range search {
+		parts := strings.SplitN(entry, ".", 2)
+		if len(parts) == 2 && strings.HasPrefix(parts[1], "svc.") {
+			serviceSuffix = parts[1]
+			break
 		}
 	}
-
-	// If we couldn't extract base suffixes, use default Kubernetes suffixes
-	if len(baseSuffixes) == 0 {
-		baseSuffixes = []string{"svc.cluster.local", "cluster.local"}
-	}
-
-	// Add search domains for all namespaces
-	for _, ns := range namespaces {
-		// Skip the workload namespace since it's already in the original search
-		if ns == namespaces[0] {
+	for _, namespace := range namespaces {
+		if namespace == "" {
 			continue
 		}
-		for _, suffix := range baseSuffixes {
-			nsSearch := ns + "." + suffix
-			if !seen[nsSearch] {
-				seen[nsSearch] = true
-				result = append(result, nsSearch)
-			}
+		candidate := namespace + "." + serviceSuffix
+		if !seen.Has(candidate) {
+			seen.Insert(candidate)
+			result = append(result, candidate)
 		}
 	}
-
 	return result
 }

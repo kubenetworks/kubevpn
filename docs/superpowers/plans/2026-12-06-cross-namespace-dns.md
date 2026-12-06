@@ -807,7 +807,7 @@ git commit -m "fix: reconcile service hosts across snapshots"
 - Consumes: Task 2's namespace-parameterized watchers and Task 3's reconciliation.
 - Produces: `listResolvableNamespaces(ctx) ([]string, error)`, `Config.UpdateNamespaces(ctx, namespaces, search)`, and initial namespace-error recovery.
 
-- [ ] **Step 1: Write failing suffix and namespace-recovery tests**
+- [x] **Step 1: Write failing suffix and namespace-recovery tests**
 
 Replace the existing `TestExtendSearchDomains` table with cases that assert exact results, including:
 
@@ -846,11 +846,12 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 	var calls atomic.Int32
 	clientset.Fake.PrependReactor("list", "namespaces", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
 		if calls.Add(1) == 1 {
-			return true, nil, apierrors.NewUnavailable("injected namespace outage")
+			return true, nil, apierrors.NewServiceUnavailable("injected namespace outage")
 		}
 		return false, nil, nil
 	})
 	ctx, nm, _ := newRouteWatcherRuntime(t, clientset, []string{"kubevpn"})
+	nm.cfg.Clientset = clientset
 	nm.dns.namespaces = []string{"kubevpn"}
 	nm.dns.namespaceListFailed = true
 	nm.dns.watchingNamespaces = map[string]struct{}{"kubevpn": {}}
@@ -895,7 +896,9 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 
 The test file imports `sync`, `sync/atomic`, `k8sruntime "k8s.io/apimachinery/pkg/runtime"`, `apierrors "k8s.io/apimachinery/pkg/api/errors"`, and `k8stesting "k8s.io/client-go/testing"` in addition to the Task 2 fixture's Service/Namespace/config imports. `newRouteWatcherRuntime` uses an empty DNS server list, so the test performs no host resolver mutation; `UpdateNamespaces` must skip platform SetupDNS for that explicit no-server fixture.
 
-- [ ] **Step 2: Run the tests and observe RED**
+Fixture corrections (approved during implementation): use `apierrors.NewServiceUnavailable` (the Kubernetes API has no `NewUnavailable`), and assign `nm.cfg.Clientset = clientset` in this new test because Task 2's fixture wires the fake only into its server. Do not modify Task 2's approved fixture solely for this test.
+
+- [x] **Step 2: Run the tests and observe RED**
 
 Run:
 
@@ -905,7 +908,7 @@ go test ./pkg/network -run '^(TestExtendSearchDomainsOnlyAddsServiceSuffix|TestE
 
 Expected: suffix tests fail because `<ns>.cluster.local`, `<ns>.local`, and cloud-derived entries are currently generated; the recovery test fails because no retry/publication path exists.
 
-- [ ] **Step 3: Implement exact Service-suffix expansion**
+- [x] **Step 3: Implement exact Service-suffix expansion**
 
 Replace `ExtendSearchDomains` with:
 
@@ -937,7 +940,7 @@ func ExtendSearchDomains(search []string, namespaces []string) []string {
 
 This deliberately examines every namespace, including index zero. Existing search entries remain unchanged and deduplication handles an already-present workload suffix.
 
-- [ ] **Step 4: Add namespace publication and initial-error retry**
+- [x] **Step 4: Add namespace publication and initial-error retry**
 
 Change the namespace list signature to:
 
@@ -995,9 +998,6 @@ func (nm *Runtime) startNamespaceWatchers(ctx context.Context, namespaces []stri
 	}
 	var missing []string
 	for _, namespace := range namespaces {
-		if namespace == "" {
-			continue
-		}
 		if _, exists := nm.dns.watchingNamespaces[namespace]; !exists {
 			nm.dns.watchingNamespaces[namespace] = struct{}{}
 			missing = append(missing, namespace)
@@ -1049,7 +1049,7 @@ func (nm *Runtime) retryNamespaceDiscovery(ctx context.Context) {
 }
 ```
 
-Change `StartRouteWatcher` to use `namespaceSnapshot` and `startNamespaceWatchers`; Windows passes only `[]string{nm.cfg.WorkloadNamespace}`. If the initial list failed, start one additional worker with `nm.retryNamespaceDiscovery`. Do not start that worker after a successful initial list.
+Change `StartRouteWatcher` to use `namespaceSnapshot` and `startNamespaceWatchers`; Windows passes only `[]string{nm.cfg.WorkloadNamespace}`. If the initial list failed, start one additional worker with `nm.retryNamespaceDiscovery`. Do not start that worker after a successful initial list. Preserve the existing startup diagnostic for an uninitialized empty workload namespace: `startNamespaceWatchers` must not drop that fallback entry, although successful Namespace List results themselves exclude empty API object names.
 
 Add this method to `dns.Config`:
 
@@ -1088,7 +1088,7 @@ if c.OSConfigurator != nil {
 
 The resolvectl path remains a complete per-link domain replacement. macOS `SetupDNS` adds newly required resolver files under the existing lock. No global resolver file is changed.
 
-- [ ] **Step 5: Verify recovery and all affected packages**
+- [x] **Step 5: Verify recovery and all affected packages**
 
 Run:
 
@@ -1102,7 +1102,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c ./pkg/network -o /tmp/kubevpn
 
 Expected: all pass; a first Namespace List error recovers without reconnecting the transport, and no duplicate watcher starts.
 
-- [ ] **Step 6: Update design documentation and commit**
+- [x] **Step 6: Update design documentation and commit**
 
 Update `docs/19-dns-resolution.md` with initial Namespace List recovery and Service-only suffixes. Update `docs/46-server-side-cidr-dns-detection.md` without moving namespace enumeration into the manager: enumeration remains client-owned and now retries only after initial failure.
 

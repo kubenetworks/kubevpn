@@ -118,6 +118,9 @@ func setupDNSbyCmdSystemdResolve(ctx context.Context, tunName string, config *mi
 var errNotSupportSplitDNS = errors.New("not support split DNS")
 
 func (c *Config) UseLibraryDNS(ctx context.Context, tunName string, clientConfig *miekgdns.ClientConfig) error {
+	if c.OSConfigurator != nil {
+		return c.OSConfigurator.SetDNS(buildLibraryOSConfig(clientConfig))
+	}
 	configurator, err := dns.NewOSConfigurator(plog.G(ctx).Debugf, nil, nil, tunName)
 	if err != nil {
 		return err

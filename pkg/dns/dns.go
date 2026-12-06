@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -64,6 +65,32 @@ func (c *Config) AddServiceNameToHosts(ctx context.Context, hosts ...Entry) (int
 		return 0, err
 	}
 	return n, nil
+}
+
+// UpdateNamespaces publishes a recovered namespace priority list and its scoped
+// search domains, then reconciles hosts before starting newly discovered watchers.
+// An empty server list is reserved for hermetic tests and skips platform DNS setup.
+func (c *Config) UpdateNamespaces(ctx context.Context, namespaces []string, search []string) error {
+	c.Lock.Lock()
+	c.Ns = slices.Clone(namespaces)
+	if c.Config != nil {
+		c.Config.Search = slices.Clone(search)
+	}
+	services := c.hostsServicesLocked()
+	_, err := c.reconcileHosts(services)
+	c.Lock.Unlock()
+	if err != nil {
+		return fmt.Errorf("reconcile hosts after namespace update: %w", err)
+	}
+	// Production setup always supplies the detected server. Tests with no server
+	// have no platform resolver to update.
+	if c.Config == nil || len(c.Config.Servers) == 0 {
+		return nil
+	}
+	if err := c.SetupDNS(ctx); err != nil {
+		return fmt.Errorf("apply recovered search domains: %w", err)
+	}
+	return nil
 }
 
 // UpdateServices replaces one namespace's known live service set (push-driven by

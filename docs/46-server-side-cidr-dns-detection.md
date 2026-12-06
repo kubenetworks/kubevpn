@@ -104,7 +104,12 @@ on the client** (see below).
   per-client view: it depends on the client's connect scope / namespace model
   (`07-namespace-model.md`) and the client's own RBAC. Moving it to the manager would force
   the manager SA to hold cluster-wide `namespaces list` and could surface namespaces the
-  client is not entitled to resolve. Keep it client-side.
+  client is not entitled to resolve. Keep it client-side. If the initial client List fails,
+  the connection proceeds with the workload namespace and a single recovery worker retries
+  with the existing watcher backoff. Recovery publishes the synchronized namespace/search
+  state, reconciles hosts and platform DNS, and starts only missing per-namespace route
+  watchers (Windows retains its single watcher). It exits after successful enumeration;
+  there is no steady-state polling and namespace enumeration is not moved into the manager.
 
 ## Stays on the client (non-goals)
 
@@ -149,7 +154,8 @@ Implemented (unit-tested, additive, degrade-safe) — **pending CI minikube e2e*
   warm-up degrades safely meanwhile).
 - **C2**: `TunConfigServer.WarmClusterDNSCache` (`pkg/xds/tun_config_dns.go`) publishes the
   manager pod's `/etc/resolv.conf` to `CLUSTER_DNS_RESOLV`; `util.GetDNSServiceIPFromPod`
-  reads that key first and falls back to `exec`. Namespace enumeration stays on the client.
+  reads that key first and falls back to `exec`. Namespace enumeration stays on the client,
+  with initial-failure-only retry and Service-only search suffix expansion.
   Timing: **both** the CIDR and DNS warm-ups run **synchronously in `xds.Main` before the
   server serves** (bounded 10s / 5s), so both caches are present before the first client
   connects (no fallback race). Both are cheap now — no probe pod / no exec, just a few API
