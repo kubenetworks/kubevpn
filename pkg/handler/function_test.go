@@ -346,9 +346,11 @@ func (u *ut) healthCheckServiceDetails(t *testing.T) {
 }
 
 func (u *ut) shortDomainDetails(t *testing.T) {
-	var app = "details"
-	endpoint := fmt.Sprintf("http://%s:%v/health", app, 9080)
-	u.healthChecker(t, endpoint, nil, "")
+	ip, err := u.getServiceIP("details")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.healthChecker(t, shortDomainEndpoint(t, ip), nil, "")
 }
 
 func (u *ut) fullDomainDetails(t *testing.T) {

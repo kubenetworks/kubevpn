@@ -9,9 +9,10 @@ The DNS package (`pkg/dns`) configures the local machine's DNS to resolve Kubern
 > services and pushes them to the client, which feeds them to `dns.Config.UpdateServices`
 > (see [44-server-side-route-discovery.md](44-server-side-route-discovery.md)). Each
 > snapshot/delta reconciles the current TUN's Service-host records, including ClusterIP
-> updates and deletions. If server discovery is unavailable, newly pushed short-name hosts
-> entries are absent (name resolution still works via the cluster DNS forward server +
-> search domains).
+> updates and deletions. The managed hosts row is the guaranteed bare-short-name mapping;
+> resolver configuration serves qualified names and fallback resolution, but search-domain
+> success alone is not evidence that the bare-name hosts contract is satisfied. If server
+> discovery is unavailable, newly pushed short-name hosts entries are absent.
 
 ## 2. Architecture
 
@@ -169,9 +170,9 @@ When connecting to a Kubernetes cluster in one namespace (e.g., `kubevpn`) but p
 
 4. **Initial discovery recovery**: Namespace enumeration remains client-owned. If the initial Namespace List fails, connection setup continues with the workload namespace and starts one bounded-backoff recovery worker. A successful later List applies the recovered namespace priority, hosts, scoped search configuration, and platform DNS as one transaction: candidate state is published only after every step succeeds. On failure, the last fully applied Ns/search/hosts state remains published; rollback reconciles previous hosts before restoring previous platform DNS, and rollback errors are joined with the original error. Runtime remains degraded and retries until the complete update succeeds, then starts only watchers that are not already running. Empty workload values are retained only for the legacy uninitialized startup diagnostic; successful recovery filters them from published namespaces and watchers. The worker exits after successful recovery—there is no permanent namespace polling—and cancellation joins it with the other transport workers. Windows updates its DNS configuration after recovery but does not add cross-namespace watchers.
 
-### Hosts file fallback:
+### Hosts file bare-name guarantee:
 
-In addition to search domain expansion, KubeVPN receives service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream and reconciles them in `/etc/hosts`. macOS also seeds initial records through client-side per-namespace Service Lists. If multiple namespaces contain the same Service name, hosts generation writes only the highest-priority namespace in `Ns`; the workload namespace is first, matching search-domain precedence. Subsequent snapshots replace that managed row when its address or owning namespace changes.
+KubeVPN receives Service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream and reconciles them in `/etc/hosts`; this managed row is the authoritative guarantee for a bare Service short name. Resolver/search configuration handles qualified names and provides fallback resolution, not a substitute for that hosts record. macOS also seeds initial records through client-side per-namespace Service Lists. If multiple namespaces contain the same Service name, hosts generation writes only the highest-priority namespace in `Ns`; the workload namespace is first, matching search-domain precedence. Every subsequent snapshot or delta reconciles the managed set, replacing the row when its address or owning namespace changes and removing it when the Service disappears.
 
 ## 7. Related Files
 

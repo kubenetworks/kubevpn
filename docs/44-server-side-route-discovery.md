@@ -29,8 +29,11 @@ rpc WatchNamespaceRoutes(NamespaceRoutesRequest) returns (stream NamespaceRoutes
 ```
 
 - **Per-namespace, not cluster-wide.** The manager runs one pod + one service informer
-  **scoped to the workload namespace** the client subscribes with, created lazily on first
-  subscribe and garbage-collected when the last subscriber leaves (`pkg/xds/route_discovery.go`).
+  **scoped to each subscribed namespace**, created lazily on first subscribe and
+  garbage-collected when the last subscriber leaves (`pkg/xds/route_discovery.go`). Linux
+  and macOS clients open multiple independent namespace subscriptions to these shared
+  server hubs; there is no per-client cluster-wide informer or all-namespace Service List.
+  Windows retains its previous single workload-namespace subscription.
 - **Low memory.** Each informer uses a `TransformFunc` that keeps only the fields needed
   (`Name`/`Namespace` for the cache key, pod `HostNetwork` + IPs, service
   `ClusterIP(s)`/`ExternalName`) and drops the rest. Only `Name`+`Namespace` are required
@@ -48,9 +51,13 @@ rpc WatchNamespaceRoutes(NamespaceRoutesRequest) returns (stream NamespaceRoutes
 
 ### Client
 
-`network.Runtime.StartRouteWatcher` (`pkg/network/routes.go`) subscribes for the workload
-namespace and applies frames. `pkg/network/transport.go` supplies generation-bound xDS
-dialers and fences updates after retirement; `pkg/network/dns.go` owns DNS state:
+`network.Runtime.StartRouteWatcher` (`pkg/network/routes.go`) starts an independent
+subscription for every selected namespace on Linux/macOS (and only the workload namespace
+on Windows), then applies each stream's frames with its own per-stream Service map and RPC
+namespace. Multiple clients and namespaces share the manager's per-namespace hubs rather
+than creating client-side cluster-wide informers. `pkg/network/transport.go` supplies
+generation-bound xDS dialers and fences updates after retirement; `pkg/network/dns.go` owns
+DNS state:
 
 
 - `AddedPodCIDRs` → `AddRouteCIDR` (whole prefixes, via the same TUN route path as the
