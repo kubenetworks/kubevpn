@@ -145,9 +145,12 @@ seed. Windows retains its existing single namespace watcher.
 
 If an empty diagnostic snapshot distributes hosts-only seeds by real namespace, recovery clones and
 prunes that map inside the namespace candidate: buckets absent from the recovered enumeration are
-removed, while selected namespaces awaiting their first live snapshot retain their seeds. Only a
-fully successful candidate publishes the pruned map. Namespace publication does not mutate live
-`serviceSets`, `Config.Services`, or `ResolverServices`, and hosts-only seeds never feed resolver
+removed, while selected namespaces awaiting their first live snapshot retain their seeds. Before
+any snapshot, the candidate instead initializes this view from ResolverServices so pruning still
+applies. Only a fully successful candidate publishes the initialized non-nil pruned map (possibly
+empty); a failed candidate leaves the prior live map, including nil, unchanged. Later first-live-map
+initialization cannot overwrite or reseed the published map. Namespace publication does not mutate
+live `serviceSets`, `Config.Services`, or `ResolverServices`, and hosts-only seeds never feed resolver
 file generation.
 
 ### 4.4 Hosts selection and reconciliation

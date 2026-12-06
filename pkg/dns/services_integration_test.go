@@ -339,8 +339,8 @@ func TestIntegrationRemoveHostsDeleteBetweenReadAndWrite(t *testing.T) {
 }
 
 func TestIntegrationRemoveHostsUsesPairedHooksWithoutTouchingHostsPath(t *testing.T) {
-	c, path, _, _ := serviceHostsEnv(t)
-	if _, err := c.AddServiceNameToHosts(context.Background(), Entry{IP: "10.96.0.10", Domain: "details"}); err != nil {
+	c, path, ctx, _ := serviceHostsEnv(t)
+	if _, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.96.0.10", Domain: "details"}); err != nil {
 		t.Fatal(err)
 	}
 	unrelatedPath := filepath.Join(t.TempDir(), "hosts")

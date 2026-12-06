@@ -110,10 +110,12 @@ on the client** (see below).
   with the existing watcher backoff. Recovery applies namespace/search, hosts, and platform
   DNS as a transaction: the last complete state stays published on failure, an exact snapshot
   of previous desired managed hosts entries is restored without Service re-resolution before
-  previous platform DNS, and rollback errors are joined. On Darwin, the candidate also clones and
-  prunes hosts-only seed buckets absent from recovery while retaining selected namespaces awaiting
-  live snapshots; only complete success publishes that map, without changing live Service state or
-  ResolverServices. Only a fully successful update starts
+  previous platform DNS, and rollback errors are joined. On Darwin, the candidate also clones
+  hosts-only seeds or initializes them from ResolverServices before the first snapshot, prunes
+  buckets absent from recovery, and retains selected namespaces awaiting live snapshots. Only
+  complete success publishes the initialized non-nil pruned map; later live-map initialization
+  cannot reseed it, and live Service state and ResolverServices remain unchanged. Only a fully
+  successful update starts
   missing per-namespace route watchers (Windows retains its single watcher) and clears the
   degraded flag; empty recovered namespaces are never admitted. A legacy initial empty-namespace
   diagnostic stream is independently canceled and joined, removed from the registry, and its

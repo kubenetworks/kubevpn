@@ -1289,6 +1289,16 @@ The stale-seed regression was RED with `ghost` still present after recovery; pai
 
 ---
 
+### Task 8: Closure Seed Initialization and Hermetic Coverage
+
+- [x] Initialize candidate hosts-only state from ResolverServices when no snapshot has initialized the maps, prune before candidate hosts reconciliation, and publish a non-nil pruned map only on success.
+- [x] Preserve a published pruned map during later first-live-map initialization so late snapshots and empty-bucket cleanup cannot reseed deleted namespaces; retain selected seeds and rollback atomicity.
+- [x] Capture/no-op every relevant Darwin resolver application in no-cluster recovery tests, assert captured empty-snapshot application, and use the logger-bearing fixture context in paired cleanup coverage.
+
+Distinct pre-snapshot and late-snapshot regressions were RED respectively because no initialized pruned map was published and the late snapshot recreated `ghost`. Both became GREEN with final internal-map, cache, ResolverServices, and actual hosts-byte assertions. All relevant Darwin recovery tests install resolver hooks before public update calls; no real resolver I/O, scutil, netstat, race detector, or external cluster is used.
+
+---
+
 ## Final Review Checklist
 
 - [ ] `rg -n 'Services\((v1\.)?NamespaceAll\)' pkg/network` returns no all-namespace Service List.

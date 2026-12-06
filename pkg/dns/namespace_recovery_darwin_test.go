@@ -36,30 +36,68 @@ func cloneServiceSetsForTest(sets map[string]map[string]corev1.Service) map[stri
 	return cloned
 }
 
-func TestIntegrationDarwinNamespaceRecoveryPrunesDeletedHostsOnlySeeds(t *testing.T) {
-	clientset := fake.NewSimpleClientset(
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn", UID: "uid-manager"}},
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "uid-default"}},
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ghost", UID: "uid-ghost"}},
-		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "kubevpn"}, Data: map[string]string{config.KeyTunIPPool: "", config.KeyEnvoy: ""}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "legacy-svc", Namespace: "ghost"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.200"}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "selected-svc", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
-	)
+func darwinRecoverySeeds() []corev1.Service {
+	return []corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Name: "legacy-svc", Namespace: "ghost"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.200"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "selected-svc", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
+	}
+}
+
+func newDarwinSeedRecoveryConfig(t *testing.T) (*Config, string, context.Context, []corev1.Service) {
+	t.Helper()
 	c, path, ctx, _ := serviceHostsEnv(t)
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	initialServices, err := clientset.CoreV1().Services(corev1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	c.Config = &miekgdns.ClientConfig{}
+	c.Ns = []string{""}
+	c.ResolverServices = darwinRecoverySeeds()
+	original := slices.Clone(c.ResolverServices)
+	c.applyResolverSnapshot = func(context.Context, []string, []string, []corev1.Service) {}
+	if _, err := c.AddServiceNameToHosts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return c, path, ctx, original
+}
+
+func assertDarwinCandidateSeedsPruned(t *testing.T, c *Config) {
+	t.Helper()
+	if c.hostsOnlyServiceSets == nil {
+		t.Fatal("successful recovery did not publish initialized hosts-only state")
+	}
+	if _, exists := c.hostsOnlyServiceSets["ghost"]; exists {
+		t.Fatalf("deleted namespace survived successful recovery: %v", c.hostsOnlyServiceSets)
+	}
+	if _, ok := c.hostsOnlyServiceSets["default"]["selected-svc"]; !ok {
+		t.Fatalf("selected namespace awaiting its live snapshot lost its seed: %v", c.hostsOnlyServiceSets)
+	}
+}
+
+func assertDarwinFinalPrunedState(t *testing.T, c *Config, path string, original []corev1.Service) {
+	t.Helper()
+	assertDarwinCandidateSeedsPruned(t, c)
+	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Config = &miekgdns.ClientConfig{Servers: []string{"10.96.0.53"}}
-	c.Ns = []string{""}
-	c.ResolverServices = slices.Clone(initialServices.Items)
-	if _, err = c.AddServiceNameToHosts(ctx); err != nil {
-		t.Fatal(err)
+	if strings.Contains(string(content), "legacy-svc") || strings.Contains(string(content), "10.96.0.200") {
+		t.Fatalf("deleted namespace left a managed hosts row: %s", content)
 	}
-	originalResolverServices := slices.Clone(c.ResolverServices)
+	if !strings.Contains(string(content), "selected-svc") || !strings.Contains(string(content), "10.96.0.100") {
+		t.Fatalf("selected namespace seed did not remain in hosts: %s", content)
+	}
+	if len(c.serviceSets[""]) != 0 || len(c.Services) != 0 {
+		t.Fatalf("empty live bucket was not cleared: serviceSets=%v Services=%v", c.serviceSets, c.Services)
+	}
+	if !reflect.DeepEqual(c.ResolverServices, original) {
+		t.Fatalf("recovery mutated ResolverServices: got %v, want %v", c.ResolverServices, original)
+	}
+	for _, entry := range c.Hosts {
+		if entry.Domain == "legacy-svc" {
+			t.Fatalf("deleted namespace remains in cached Hosts: %v", c.Hosts)
+		}
+	}
+}
 
+func receiveEmptyNamespaceSnapshot(t *testing.T, ctx context.Context, clientset *fake.Clientset) []corev1.Service {
+	t.Helper()
 	server, err := xds.NewTunConfigServer(ctx, clientset, "kubevpn")
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +135,42 @@ func TestIntegrationDarwinNamespaceRecoveryPrunesDeletedHostsOnlySeeds(t *testin
 		}
 		liveServices = append(liveServices, service)
 	}
+	return liveServices
+}
+
+func TestIntegrationDarwinNamespaceRecoveryPrunesDeletedHostsOnlySeeds(t *testing.T) {
+	clientset := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn", UID: "uid-manager"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "uid-default"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ghost", UID: "uid-ghost"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "kubevpn"}, Data: map[string]string{config.KeyTunIPPool: "", config.KeyEnvoy: ""}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "legacy-svc", Namespace: "ghost"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.200"}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "selected-svc", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
+	)
+	c, path, ctx, _ := serviceHostsEnv(t)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	initialServices, err := clientset.CoreV1().Services(corev1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Config = &miekgdns.ClientConfig{Servers: []string{"10.96.0.53"}}
+	var resolverApplications [][]corev1.Service
+	c.applyResolverSnapshot = func(_ context.Context, _, _ []string, services []corev1.Service) {
+		resolverApplications = append(resolverApplications, slices.Clone(services))
+	}
+	c.Ns = []string{""}
+	c.ResolverServices = slices.Clone(initialServices.Items)
+	if _, err = c.AddServiceNameToHosts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	originalResolverServices := slices.Clone(c.ResolverServices)
+
+	liveServices := receiveEmptyNamespaceSnapshot(t, ctx, clientset)
 	c.UpdateServices(ctx, "", liveServices)
+	if len(resolverApplications) != 1 || len(resolverApplications[0]) != len(liveServices) {
+		t.Fatalf("empty snapshot resolver application was not captured hermetically: %v", resolverApplications)
+	}
 	if _, ok := c.serviceSets[""]["legacy-svc"]; !ok {
 		t.Fatalf("actual empty-stream snapshot did not initialize live state: %v", c.serviceSets)
 	}
@@ -199,4 +272,86 @@ func TestIntegrationDarwinNamespaceRecoveryPrunesDeletedHostsOnlySeeds(t *testin
 			t.Fatalf("deleted namespace remains in cached Hosts: %v", c.Hosts)
 		}
 	}
+}
+
+func TestIntegrationDarwinRecoveryBeforeSnapshotPrunesSeeds(t *testing.T) {
+	c, path, ctx, original := newDarwinSeedRecoveryConfig(t)
+	if c.serviceSets != nil || c.hostsOnlyServiceSets != nil {
+		t.Fatal("pre-snapshot fixture unexpectedly initialized internal Service maps")
+	}
+	originalContent, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered := []string{"default", "kubevpn"}
+	search := []string{"default.svc.cluster.local", "kubevpn.svc.cluster.local"}
+
+	c.Config.Servers = []string{"10.96.0.53"}
+	platformErr := errors.New("injected pre-snapshot platform failure")
+	setupCalls := 0
+	err = c.updateNamespaces(ctx, recovered, search, func(context.Context, *Config) error {
+		setupCalls++
+		if setupCalls == 1 {
+			return platformErr
+		}
+		return nil
+	})
+	if !errors.Is(err, platformErr) {
+		t.Fatalf("pre-snapshot candidate error was not preserved: %v", err)
+	}
+	if c.serviceSets != nil || c.hostsOnlyServiceSets != nil {
+		t.Fatalf("failed pre-snapshot candidate published internal state: serviceSets=%v hostsOnly=%v", c.serviceSets, c.hostsOnlyServiceSets)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(content, originalContent) {
+		t.Fatalf("pre-snapshot rollback did not restore hosts bytes:\n got %s\nwant %s", content, originalContent)
+	}
+
+	c.Config.Servers = nil
+	if err = c.UpdateNamespaces(ctx, recovered, search); err != nil {
+		t.Fatal(err)
+	}
+	assertDarwinCandidateSeedsPruned(t, c)
+	if c.serviceSets != nil || len(c.Services) != 0 {
+		t.Fatalf("pre-snapshot namespace publication mutated live Service state: serviceSets=%v Services=%v", c.serviceSets, c.Services)
+	}
+	c.UpdateServices(ctx, "", nil)
+	assertDarwinFinalPrunedState(t, c, path, original)
+}
+
+func TestIntegrationDarwinLateSnapshotCannotReseedPrunedNamespaces(t *testing.T) {
+	seeds := darwinRecoverySeeds()
+	clientset := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn", UID: "uid-manager"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "uid-default"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ghost", UID: "uid-ghost"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "kubevpn"}, Data: map[string]string{config.KeyTunIPPool: "", config.KeyEnvoy: ""}},
+		&seeds[0], &seeds[1],
+	)
+	c, path, ctx, original := newDarwinSeedRecoveryConfig(t)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := clientset.CoreV1().Namespaces().Delete(ctx, "ghost", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.UpdateNamespaces(ctx,
+		[]string{"default", "kubevpn"},
+		[]string{"default.svc.cluster.local", "kubevpn.svc.cluster.local"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// The actual empty-stream snapshot arrives after candidate publication but
+	// before the existing retirement cleanup clears the live empty bucket.
+	liveServices := receiveEmptyNamespaceSnapshot(t, ctx, clientset)
+	c.UpdateServices(ctx, "", liveServices)
+	assertDarwinCandidateSeedsPruned(t, c)
+	if _, ok := c.serviceSets[""]["legacy-svc"]; !ok {
+		t.Fatalf("late empty snapshot did not initialize live state: %v", c.serviceSets)
+	}
+	c.UpdateServices(ctx, "", nil)
+	assertDarwinFinalPrunedState(t, c, path, original)
 }

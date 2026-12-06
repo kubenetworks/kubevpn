@@ -132,6 +132,9 @@ func (c *Config) namespaceUpdateCandidate(namespaces []string, search []string) 
 	candidate.Ns = slices.Clone(namespaces)
 	candidate.Hosts = cloneEntries(c.Hosts)
 	candidate.hostsOnlyServiceSets = cloneServiceSets(c.hostsOnlyServiceSets)
+	if c.serviceSets == nil && candidate.hostsOnlyServiceSets == nil {
+		candidate.hostsOnlyServiceSets = seedHostsOnlyServiceSets(c.ResolverServices, "")
+	}
 	if candidate.hostsOnlyServiceSets != nil {
 		selected := make(map[string]struct{}, len(namespaces))
 		for _, namespace := range namespaces {
@@ -224,19 +227,38 @@ func flattenServiceSets(sets map[string]map[string]corev1.Service) []corev1.Serv
 }
 
 func (c *Config) hostsServicesLocked() []corev1.Service {
-	if c.serviceSets == nil {
+	if c.serviceSets == nil && c.hostsOnlyServiceSets == nil {
 		return append(cloneServices(c.ResolverServices), cloneServices(c.Services)...)
 	}
 	hostsServices := flattenServiceSets(c.hostsOnlyServiceSets)
 	return append(hostsServices, c.Services...)
 }
 
+func seedHostsOnlyServiceSets(services []corev1.Service, fallbackNamespace string) map[string]map[string]corev1.Service {
+	sets := make(map[string]map[string]corev1.Service)
+	for _, service := range cloneServices(services) {
+		namespace := service.Namespace
+		if namespace == "" {
+			namespace = fallbackNamespace
+		}
+		if sets[namespace] == nil {
+			sets[namespace] = make(map[string]corev1.Service)
+		}
+		sets[namespace][service.Name] = service
+	}
+	return sets
+}
+
 func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Service) []corev1.Service {
 	if c.serviceSets == nil {
 		c.serviceSets = make(map[string]map[string]corev1.Service)
-		c.hostsOnlyServiceSets = make(map[string]map[string]corev1.Service)
+		if c.hostsOnlyServiceSets == nil {
+			c.hostsOnlyServiceSets = seedHostsOnlyServiceSets(c.ResolverServices, namespace)
+		}
 		// Services are resolver-facing live state. ResolverServices are hosts-only
 		// seeds and must never be flattened into Config.Services/applyResolvers.
+		// A non-nil hosts-only map published by recovery is already pruned and must
+		// not be replaced or reseeded when the first live snapshot arrives late.
 		for _, service := range cloneServices(c.Services) {
 			ns := service.Namespace
 			if ns == "" {
@@ -246,16 +268,6 @@ func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Ser
 				c.serviceSets[ns] = make(map[string]corev1.Service)
 			}
 			c.serviceSets[ns][service.Name] = service
-		}
-		for _, service := range cloneServices(c.ResolverServices) {
-			ns := service.Namespace
-			if ns == "" {
-				ns = namespace
-			}
-			if c.hostsOnlyServiceSets[ns] == nil {
-				c.hostsOnlyServiceSets[ns] = make(map[string]corev1.Service)
-			}
-			c.hostsOnlyServiceSets[ns][service.Name] = service
 		}
 	}
 	set := make(map[string]corev1.Service, len(services))
