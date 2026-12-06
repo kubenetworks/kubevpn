@@ -361,7 +361,10 @@ func (u *sshUt) shortDomainDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.healthChecker(t, shortDomainEndpoint(t, ip), nil, "")
+	u.healthChecker(t, shortDomainEndpoint(t, ip, func() {
+		dumpClientDataPlaneLogs(t)
+		u.kubectl(t)
+	}), nil, "")
 }
 
 func (u *sshUt) fullDomainDetails(t *testing.T) {

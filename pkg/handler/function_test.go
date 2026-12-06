@@ -350,7 +350,7 @@ func (u *ut) shortDomainDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.healthChecker(t, shortDomainEndpoint(t, ip), nil, "")
+	u.healthChecker(t, shortDomainEndpoint(t, ip, func() { u.kubectl(t) }), nil, "")
 }
 
 func (u *ut) fullDomainDetails(t *testing.T) {

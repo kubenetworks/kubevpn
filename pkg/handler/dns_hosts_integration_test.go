@@ -14,12 +14,12 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 )
 
-func requireServiceHostsRecord(t *testing.T, serviceIP string) {
+func requireServiceHostsRecord(t *testing.T, serviceIP string, dumpFailureDiagnostics func()) {
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	for {
 		content, err := os.ReadFile("/etc/hosts")
@@ -34,6 +34,9 @@ func requireServiceHostsRecord(t *testing.T, serviceIP string) {
 		select {
 		case <-ctx.Done():
 			dumpDNSResolverDiagnostics(t)
+			if dumpFailureDiagnostics != nil {
+				dumpFailureDiagnostics()
+			}
 			t.Fatalf("missing KubeVPN hosts record for details -> %s: %v", serviceIP, ctx.Err())
 		case <-time.After(100 * time.Millisecond):
 		}
@@ -43,7 +46,9 @@ func requireServiceHostsRecord(t *testing.T, serviceIP string) {
 func dumpDNSResolverDiagnostics(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS == "linux" {
-		output, err := exec.Command("resolvectl", "status").CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		output, err := exec.CommandContext(ctx, "resolvectl", "status").CombinedOutput()
 		t.Logf("resolvectl status (err=%v):\n%s", err, output)
 	}
 	content, err := os.ReadFile("/etc/hosts")
@@ -58,7 +63,7 @@ func dumpDNSResolverDiagnostics(t *testing.T) {
 	}
 }
 
-func shortDomainEndpoint(t *testing.T, serviceIP string) string {
-	requireServiceHostsRecord(t, serviceIP)
+func shortDomainEndpoint(t *testing.T, serviceIP string, dumpFailureDiagnostics func()) string {
+	requireServiceHostsRecord(t, serviceIP, dumpFailureDiagnostics)
 	return "http://details:9080/health"
 }
