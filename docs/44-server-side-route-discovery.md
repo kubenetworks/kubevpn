@@ -84,9 +84,11 @@ read/filter/truncate/write sequence holds the existing path-aware inter-process 
 creates a missing hosts file, and skips both the write and success log for an unchanged snapshot.
 
 Discovery supplies Service facts; it does not define short-name policy. Additional discovered
-namespaces do not add DNS search suffixes or global bare-name hosts aliases. Only the
-WorkloadNamespace receives bare-name rows, while other namespaces receive namespace-qualified
-rows. See [19-dns-resolution.md](19-dns-resolution.md) section 6 for the resolution contract.
+namespaces do not add other-namespace Service search prefixes or global bare-name hosts aliases.
+Only the WorkloadNamespace receives bare-name rows, while other namespaces receive
+namespace-qualified rows. Standard Kubernetes cluster-wide suffix behavior remains, including
+the legal `svc` namespace collision edge; use an FQDN to avoid ambiguity. See
+[19-dns-resolution.md](19-dns-resolution.md) section 6 for the resolution contract.
 
 ### Connection deadlines and diagnostics
 

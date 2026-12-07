@@ -2,18 +2,18 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make bare Service names resolve only in the connection's WorkloadNamespace, while cross-namespace Services require a namespace-qualified name such as `details.default` or `details.default.svc.cluster.local`.
+**Goal:** Scope KubeVPN-added bare Service aliases and namespace-specific search prefixes to the connection's WorkloadNamespace. Cross-namespace Services use namespace-qualified names such as `details.default` or `details.default.svc.cluster.local`; standard Kubernetes cluster-wide suffix behavior remains, and an FQDN is recommended when callers need unambiguous resolution.
 
-**Architecture:** Separate discovery state from short-name policy. `dns.Config.Ns` remains the discovered namespace set used for explicit resolution, while a new `dns.Config.WorkloadNamespace` is the sole owner of bare-name hosts entries. Initial setup and namespace-list recovery both replace inherited namespace-specific Service search suffixes with the WorkloadNamespace suffix; discovered Services outside that namespace produce only `service.namespace` hosts entries.
+**Architecture:** Separate discovery state from short-name policy. `dns.Config.Ns` remains the discovered namespace set used for explicit resolution, while `dns.Config.WorkloadNamespace` is the sole owner of bare-name hosts entries. Initial setup and namespace-list recovery replace only namespace entries belonging to a corroborated Kubernetes Service suffix with the WorkloadNamespace suffix. The cluster-wide Service suffix and cluster domain are retained or synthesized for sparse input, unrelated custom `X.svc.*` entries are preserved, and discovered Services outside the WorkloadNamespace produce only `service.namespace` hosts entries.
 
 **Tech Stack:** Go 1.26+, `pkg/network` runtime DNS setup and gRPC route watchers, `pkg/dns` hosts reconciliation, fake Kubernetes clientset and real gRPC integration tests, platform DNS configuration for Linux/macOS/Windows.
 
 ## Global Constraints
 
-- Bare `details` means only `details.<WorkloadNamespace>`; deleting that Service must not make bare `details` fall through to another namespace.
-- `details.default`, `details.default.svc`, and `details.default.svc.cluster.local` remain valid explicit cross-namespace forms when cluster DNS/discovery is available.
+- KubeVPN creates bare `details` hosts aliases only for `details.<WorkloadNamespace>` and adds no other-namespace Service search prefixes. Deleting the workload Service removes its bare hosts row; standard Kubernetes suffix behavior, including a possible same-named Service in the `svc` namespace, is intentionally unchanged.
+- `details.default`, `details.default.svc`, and `details.default.svc.cluster.local` remain valid explicit cross-namespace forms when cluster DNS/discovery is available. Use the FQDN when all search-related ambiguity must be avoided.
 - Keep existing discovery streams as sources for qualified names. Do not add an on-demand subscription protocol, new RBAC objects, CLI flags, protobuf fields, or generated-file changes in this plan.
-- Windows retains its existing single WorkloadNamespace watcher; its search domains follow the same WorkloadNamespace-only rule.
+- Windows retains its existing single WorkloadNamespace watcher; KubeVPN adds no other-namespace Service search prefixes there either.
 - `cmd/` is frozen. Do not edit `pkg/daemon/rpc/*.pb.go` or `pkg/syncthing/auto/gui.files.go`.
 - Follow project conventions: wrap errors with `%w`, use `errors.Is`/`errors.As`, and use `plog.G(ctx)` with the `plog` import alias.
 - Tests that do not need a cluster must not use the ambient kubeconfig. Real-cluster tests remain behind `//go:build integration`.
@@ -33,7 +33,7 @@
 
 **Interfaces:**
 - Consumes: existing `Runtime.cfg.WorkloadNamespace`, `ExtendSearchDomains(search []string, namespaces []string) []string`, and `dns.Config.UpdateNamespaces`.
-- Produces: `func scopeSearchDomains(search []string, workloadNamespace string) []string`. It removes every inherited `<other-namespace>.svc.*` entry, inserts at most one `<workload>.svc.*` entry at the first inherited namespace-suffix position, and preserves standard/custom non-namespace search entries. `dns.Config.Ns` remains the discovery set.
+- Produces: `func scopeSearchDomains(search []string, workloadNamespace string) []string`. It infers a Kubernetes Service suffix only from case-insensitive corroboration between standalone `svc.<cluster-domain>` and `<cluster-domain>` entries, replaces only namespace entries matching that validated suffix, and preserves unrelated custom `X.svc.*` entries. It retains or synthesizes the WorkloadNamespace suffix, cluster-wide Service suffix, and cluster domain without adding other namespace-specific suffixes. `dns.Config.Ns` remains the discovery set.
 
 - [ ] **Step 1: Create a non-destructive implementation branch from the PR head**
 
@@ -69,6 +69,14 @@ func TestScopeSearchDomainsUsesOnlyWorkloadNamespace(t *testing.T) {
 	}
 }
 ```
+
+Add focused regressions for the final review cases as well:
+
+- `TestScopeSearchDomainsPreservesCustomServiceLikeDomains` covers the exact input `tenant.svc.corp.internal`, `kubevpn.svc.cluster.local`, `svc.cluster.local`, `cluster.local` and a nonstandard-order variant. The custom tenant entry must survive and the workload entry must use `svc.cluster.local`.
+- `TestScopeSearchDomainsSynthesizesSparseKubernetesEntries` covers both nil and empty input and requires `default.svc.cluster.local`, `svc.cluster.local`, and `cluster.local`.
+- `TestScopeSearchDomainsSetupClassifiesMixedCase` requires case-insensitive classification while generated entries retain the corroborated suffix's spelling.
+- `TestScopeSearchDomainsSparseLinuxConfiguration` passes nil/empty scoped input through `dns.Config.UseLibraryDNS` and checks both `SearchDomains` and `MatchDomains`.
+- `TestIntegrationNamespaceRecoveryReplacesEmptyWorkload` sets both `nm.cfg.WorkloadNamespace` and `nm.dns.dnsConfig.WorkloadNamespace` to the legacy empty value. Its mixed-case search predicate requires default/kubevpn Service suffixes to be absent and the cluster-wide pair to remain, while retaining the single-empty-watcher and Service-state checks. A headless Service remains discovered but produces no hosts rows.
 
 In `TestIntegrationNamespaceListRecovery`, replace the `recovered` predicate with:
 
@@ -110,31 +118,56 @@ Expected: compilation fails with `undefined: scopeSearchDomains`, proving the ne
 Add to `pkg/network/dns.go`:
 
 ```go
-func isNamespacedServiceSearchDomain(entry string) bool {
-	parts := strings.SplitN(entry, ".", 2)
-	return len(parts) == 2 && parts[0] != "" && strings.HasPrefix(parts[1], "svc.")
-}
-
-func serviceSearchSuffix(search []string) string {
+// inferKubernetesSearchDomains accepts a Service suffix only when both its
+// standalone svc.<cluster-domain> entry and <cluster-domain> entry are present.
+// This avoids treating an unrelated custom X.svc.* domain as Kubernetes state.
+func inferKubernetesSearchDomains(search []string) (serviceSuffix, clusterDomain string) {
 	for _, entry := range search {
-		if isNamespacedServiceSearchDomain(entry) {
-			return strings.SplitN(entry, ".", 2)[1]
+		parts := strings.SplitN(entry, ".", 2)
+		if len(parts) != 2 || !strings.EqualFold(parts[0], "svc") || parts[1] == "" {
+			continue
+		}
+		for _, candidate := range search {
+			if strings.EqualFold(candidate, parts[1]) {
+				return entry, candidate
+			}
 		}
 	}
-	return "svc.cluster.local"
+	return "svc.cluster.local", "cluster.local"
 }
 
-// scopeSearchDomains keeps standard/custom search entries but replaces every
-// inherited namespace-specific Service suffix with the workload suffix. With an
-// empty workload namespace, namespace-specific suffixes are removed entirely.
+func isNamespacedServiceSearchDomain(entry, serviceSuffix string) bool {
+	if len(entry) <= len(serviceSuffix)+1 {
+		return false
+	}
+	suffixOffset := len(entry) - len(serviceSuffix)
+	if entry[suffixOffset-1] != '.' || !strings.EqualFold(entry[suffixOffset:], serviceSuffix) {
+		return false
+	}
+	namespace := entry[:suffixOffset-1]
+	return namespace != "" && !strings.Contains(namespace, ".")
+}
+
+func hasSearchDomain(search []string, candidate string) bool {
+	for _, entry := range search {
+		if strings.EqualFold(entry, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+// scopeSearchDomains replaces only namespace entries belonging to the validated
+// Kubernetes Service suffix. Cluster-wide entries are synthesized when sparse
+// resolver input omits them; unrelated custom X.svc.* entries remain untouched.
 func scopeSearchDomains(search []string, workloadNamespace string) []string {
-	suffix := serviceSearchSuffix(search)
-	result := make([]string, 0, len(search)+1)
+	serviceSuffix, clusterDomain := inferKubernetesSearchDomains(search)
+	result := make([]string, 0, len(search)+3)
 	inserted := false
 	for _, entry := range search {
-		if isNamespacedServiceSearchDomain(entry) {
+		if isNamespacedServiceSearchDomain(entry, serviceSuffix) {
 			if !inserted && workloadNamespace != "" {
-				result = append(result, workloadNamespace+"."+suffix)
+				result = append(result, workloadNamespace+"."+serviceSuffix)
 				inserted = true
 			}
 			continue
@@ -142,16 +175,27 @@ func scopeSearchDomains(search []string, workloadNamespace string) []string {
 		result = append(result, entry)
 	}
 	if workloadNamespace != "" {
-		return ExtendSearchDomains(result, []string{workloadNamespace})
+		candidate := workloadNamespace + "." + serviceSuffix
+		if !hasSearchDomain(result, candidate) {
+			result = append(result, candidate)
+		}
+	}
+	if !hasSearchDomain(result, serviceSuffix) {
+		result = append(result, serviceSuffix)
+	}
+	if !hasSearchDomain(result, clusterDomain) {
+		result = append(result, clusterDomain)
 	}
 	return result
 }
 ```
 
-Change `ExtendSearchDomains` to reuse the suffix helper instead of duplicating its current detection loop:
+Change `ExtendSearchDomains` to use the same validated suffix and case-insensitive duplicate detection:
 
 ```go
-serviceSuffix := serviceSearchSuffix(search)
+serviceSuffix, _ := inferKubernetesSearchDomains(search)
+// For each namespace, append namespace+"."+serviceSuffix only when
+// hasSearchDomain(result, candidate) is false.
 ```
 
 In `setupDNS`, keep the discovery list for watchers, resolver generation, and qualified hosts, but replace inherited search suffixes:
@@ -194,10 +238,12 @@ The full `namespaces` argument must remain in `UpdateNamespaces`: it is discover
 Run:
 
 ```bash
-go test ./pkg/network -run '^(TestScopeSearchDomainsUsesOnlyWorkloadNamespace|TestIntegrationNamespaceListRecovery|TestExtendSearchDomainsOnlyAddsServiceSuffix|TestExtendSearchDomainsIncludesWorkloadWhenManagerDiffers)$' -count=1 -v
+go test ./pkg/network -run '^(TestScopeSearchDomains|TestExtendSearchDomains|TestIntegrationNamespaceListRecovery|TestIntegrationNamespaceRecoveryReplacesEmptyWorkload)' -count=1 -v
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o /tmp/kubevpn-network-linux.test ./pkg/network
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o /tmp/kubevpn-network-windows.test.exe ./pkg/network
 ```
 
-Expected: PASS. The generic `ExtendSearchDomains` helper still accepts an explicit list; production search scoping additionally filters inherited namespace suffixes.
+Expected: PASS on the host, with Linux/Windows test binaries cross-compiled when those platforms are unavailable. Cross-compilation is not evidence that platform-specific tests executed. The generic `ExtendSearchDomains` helper still accepts an explicit list; production search scoping removes only namespace entries matching the validated Kubernetes suffix.
 
 - [ ] **Step 6: Commit the search-policy change and plan**
 
@@ -588,25 +634,28 @@ Replace the cross-namespace section of `docs/19-dns-resolution.md` with:
 ```markdown
 ## 6. Workload-Namespace and Explicit Cross-Namespace Resolution
 
-Bare Service names follow Kubernetes namespace semantics: they belong only to the
-connection's WorkloadNamespace. For example, with WorkloadNamespace `kubevpn`,
-`details` means only `details.kubevpn.svc.cluster.local`; it never falls through to
-`default/details`, including after `kubevpn/details` is deleted.
+KubeVPN scopes its own short-name additions to the connection's WorkloadNamespace.
+It creates bare hosts rows only for Services in that namespace and adds no
+other-namespace Service search prefixes. Initial setup and recovery retain the
+WorkloadNamespace Service suffix plus the cluster-wide `svc.<cluster-domain>` and
+`<cluster-domain>` entries. A Kubernetes suffix is accepted only when those two
+cluster-wide entries corroborate each other case-insensitively; unrelated custom
+`X.svc.*` domains are preserved. Sparse resolver input receives the standard
+WorkloadNamespace, Service, and cluster-domain entries so explicit qualified names
+continue to route to cluster DNS.
 
-Only the WorkloadNamespace Service suffix is retained in DNS search domains. Inherited
-namespace-specific Service suffixes are removed, and discovery of additional namespaces
-does not expand this list during initial setup or recovery.
+Standard Kubernetes search semantics remain intact, including the legal `svc`
+namespace collision edge: a bare name can expand through `svc.<cluster-domain>` and
+resolve a same-named Service in the `svc` namespace. This is standard suffix behavior,
+not a cross-namespace alias added by KubeVPN. Use a fully qualified Service name when
+resolution must be unambiguous.
 
 For Linux/macOS hosts reconciliation, a Service in WorkloadNamespace produces both
 `details` and `details.kubevpn` rows. A discovered Service in another namespace
-produces only a qualified row such as `details.default`. Namespace-qualified names
-therefore remain available without creating ambiguous global bare-name aliases.
-
-Use `details.default`, `details.default.svc`, or
-`details.default.svc.cluster.local` to access another namespace explicitly. The
-fully qualified form is preferred when resolution must be independent of local
-search-domain behavior. Windows retains its single WorkloadNamespace watcher and
-uses the same WorkloadNamespace-only search policy.
+produces only a qualified row such as `details.default`. Use `details.default`,
+`details.default.svc`, or `details.default.svc.cluster.local` for explicit access.
+Windows retains its single WorkloadNamespace watcher and likewise adds no
+other-namespace Service search prefixes.
 ```
 
 Update the hosts-management bullets in the same document to say that exact-entry deduplication covers bare and qualified rows, `WorkloadNamespace` is immutable for the connection, and `Ns` is discovery state rather than short-name priority.
@@ -619,8 +668,9 @@ Add this notice immediately after the title of `docs/superpowers/specs/2026-12-0
 
 ```markdown
 > **Superseded on 2026-12-07:** The all-namespace bare-name/search design below was
-> reviewed and rejected. The implemented contract is workload-only bare names and
-> explicit namespace-qualified cross-namespace names; see
+> reviewed and rejected. KubeVPN-added bare hosts aliases belong to the workload
+> namespace and cross-namespace access uses explicit qualified names; standard
+> Kubernetes cluster-wide suffix behavior remains. See
 > `docs/19-dns-resolution.md` and
 > `docs/superpowers/plans/2026-12-07-workload-namespace-dns.md`.
 > The remainder is retained only as historical analysis, not implementation guidance.
@@ -630,27 +680,20 @@ This is required because the old goals and recovery assertions otherwise instruc
 
 - [ ] **Step 5: Run the complete verification loop**
 
-Run the no-cluster checks first:
+Run the no-cluster verification contract:
 
 ```bash
+go test ./pkg/network -run '^(TestScopeSearchDomains|TestExtendSearchDomains|TestIntegrationNamespaceListRecovery|TestIntegrationNamespaceRecoveryReplacesEmptyWorkload)' -count=1 -v
+go test ./pkg/dns ./pkg/network -count=1
 go build ./...
 go vet ./pkg/...
-go test ./pkg/dns ./pkg/network ./pkg/handler -count=1
 make ut-compile
 make ut-no-cluster
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o /tmp/kubevpn-network-linux.test ./pkg/network
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o /tmp/kubevpn-network-windows.test.exe ./pkg/network
 ```
 
-Expected: all commands PASS. No integration-tagged test may require the ambient local `orbstack` context during these checks.
-
-Then run the real-cluster suite against the documented ACK context:
-
-```bash
-export KUBECONFIG=/data/.kube/config
-kubectl config use-context kubernetes-admin-cf2096c3e67fb41a0b0cfc3de9a72f027
-make ut
-```
-
-Expected: PASS, including default-namespace bare `details`, central namespace-qualified `details.default`, `details.default.svc`, and `details.default.svc.cluster.local`. If the known raw-socket `TestPing` fails, report that separately rather than hiding unrelated failures.
+Expected: host-runnable commands PASS. Report exactly which platform-specific tests were only cross-compiled, and do not use an ambient kubeconfig. Real-cluster acceptance is a separate later activity requiring an explicitly supplied cluster; it is not claimed by this no-cluster verification.
 
 - [ ] **Step 6: Commit acceptance and documentation alignment**
 

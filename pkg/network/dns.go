@@ -173,31 +173,56 @@ func (nm *Runtime) listServicesForHosts(ctx context.Context, namespaces []string
 	return services
 }
 
-func isNamespacedServiceSearchDomain(entry string) bool {
-	parts := strings.SplitN(entry, ".", 2)
-	return len(parts) == 2 && parts[0] != "" && strings.HasPrefix(parts[1], "svc.")
-}
-
-func serviceSearchSuffix(search []string) string {
+// inferKubernetesSearchDomains accepts a Service suffix only when both its
+// standalone svc.<cluster-domain> entry and <cluster-domain> entry are present.
+// This avoids treating an unrelated custom X.svc.* domain as Kubernetes state.
+func inferKubernetesSearchDomains(search []string) (serviceSuffix, clusterDomain string) {
 	for _, entry := range search {
-		if isNamespacedServiceSearchDomain(entry) {
-			return strings.SplitN(entry, ".", 2)[1]
+		parts := strings.SplitN(entry, ".", 2)
+		if len(parts) != 2 || !strings.EqualFold(parts[0], "svc") || parts[1] == "" {
+			continue
+		}
+		for _, candidate := range search {
+			if strings.EqualFold(candidate, parts[1]) {
+				return entry, candidate
+			}
 		}
 	}
-	return "svc.cluster.local"
+	return "svc.cluster.local", "cluster.local"
 }
 
-// scopeSearchDomains keeps standard/custom search entries but replaces every
-// inherited namespace-specific Service suffix with the workload suffix. With an
-// empty workload namespace, namespace-specific suffixes are removed entirely.
+func isNamespacedServiceSearchDomain(entry, serviceSuffix string) bool {
+	if len(entry) <= len(serviceSuffix)+1 {
+		return false
+	}
+	suffixOffset := len(entry) - len(serviceSuffix)
+	if entry[suffixOffset-1] != '.' || !strings.EqualFold(entry[suffixOffset:], serviceSuffix) {
+		return false
+	}
+	namespace := entry[:suffixOffset-1]
+	return namespace != "" && !strings.Contains(namespace, ".")
+}
+
+func hasSearchDomain(search []string, candidate string) bool {
+	for _, entry := range search {
+		if strings.EqualFold(entry, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+// scopeSearchDomains replaces only namespace entries belonging to the validated
+// Kubernetes Service suffix. Cluster-wide entries are synthesized when sparse
+// resolver input omits them; unrelated custom X.svc.* entries remain untouched.
 func scopeSearchDomains(search []string, workloadNamespace string) []string {
-	suffix := serviceSearchSuffix(search)
-	result := make([]string, 0, len(search)+1)
+	serviceSuffix, clusterDomain := inferKubernetesSearchDomains(search)
+	result := make([]string, 0, len(search)+3)
 	inserted := false
 	for _, entry := range search {
-		if isNamespacedServiceSearchDomain(entry) {
+		if isNamespacedServiceSearchDomain(entry, serviceSuffix) {
 			if !inserted && workloadNamespace != "" {
-				result = append(result, workloadNamespace+"."+suffix)
+				result = append(result, workloadNamespace+"."+serviceSuffix)
 				inserted = true
 			}
 			continue
@@ -205,25 +230,32 @@ func scopeSearchDomains(search []string, workloadNamespace string) []string {
 		result = append(result, entry)
 	}
 	if workloadNamespace != "" {
-		return ExtendSearchDomains(result, []string{workloadNamespace})
+		candidate := workloadNamespace + "." + serviceSuffix
+		if !hasSearchDomain(result, candidate) {
+			result = append(result, candidate)
+		}
+	}
+	if !hasSearchDomain(result, serviceSuffix) {
+		result = append(result, serviceSuffix)
+	}
+	if !hasSearchDomain(result, clusterDomain) {
+		result = append(result, clusterDomain)
 	}
 	return result
 }
 
 // ExtendSearchDomains adds only Kubernetes Service search suffixes for known namespaces.
-// Existing search entries and their order are preserved; the first namespaced Service
-// suffix determines the cluster's Service suffix, with the standard suffix as fallback.
+// Existing search entries and their order are preserved; a corroborated Kubernetes
+// suffix determines the Service suffix, with the standard suffix as fallback.
 func ExtendSearchDomains(search []string, namespaces []string) []string {
 	result := slices.Clone(search)
-	seen := sets.New[string](result...)
-	serviceSuffix := serviceSearchSuffix(search)
+	serviceSuffix, _ := inferKubernetesSearchDomains(search)
 	for _, namespace := range namespaces {
 		if namespace == "" {
 			continue
 		}
 		candidate := namespace + "." + serviceSuffix
-		if !seen.Has(candidate) {
-			seen.Insert(candidate)
+		if !hasSearchDomain(result, candidate) {
 			result = append(result, candidate)
 		}
 	}

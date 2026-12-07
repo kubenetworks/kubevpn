@@ -13,9 +13,9 @@ The DNS package (`pkg/dns`) configures the local machine's DNS to resolve Kubern
 > bare-short-name mapping; resolver configuration serves qualified names and fallback
 > resolution, but search-domain success alone is not evidence that the Linux/macOS
 > bare-name hosts contract is satisfied. Windows retains only its workload-namespace
-> watcher and uses the same WorkloadNamespace-only search policy; cross-namespace access
-> uses explicit namespace-qualified names. If server discovery is unavailable, newly
-> pushed Service hosts entries are absent.
+> watcher and likewise adds no other-namespace Service search prefixes; cross-namespace
+> access uses explicit namespace-qualified names. If server discovery is unavailable,
+> newly pushed Service hosts entries are absent.
 
 ## 2. Architecture
 
@@ -154,25 +154,37 @@ For service short-name resolution (e.g., `curl my-svc:8080`), KubeVPN adds entri
 
 ## 6. Workload-Namespace and Explicit Cross-Namespace Resolution
 
-Bare Service names follow Kubernetes namespace semantics: they belong only to the
-connection's WorkloadNamespace. For example, with WorkloadNamespace `kubevpn`,
-`details` means only `details.kubevpn.svc.cluster.local`; it never falls through to
-`default/details`, including after `kubevpn/details` is deleted.
+KubeVPN scopes its own short-name additions to the connection's WorkloadNamespace.
+For example, with WorkloadNamespace `kubevpn`, KubeVPN creates a bare `details` hosts
+row only for `kubevpn/details`; it does not turn `default/details` into another bare
+hosts alias or add `default.svc.cluster.local` as another namespace search prefix.
 
-Only the WorkloadNamespace Service suffix is retained in DNS search domains. Inherited
-namespace-specific Service suffixes are removed, and discovery of additional namespaces
-does not expand this list during initial setup or recovery.
+Initial setup and recovery retain the WorkloadNamespace Service suffix plus the
+cluster-wide `svc.<cluster-domain>` and `<cluster-domain>` entries. A Kubernetes
+Service suffix is inferred only from the corroborated pair `svc.<cluster-domain>`
+and `<cluster-domain>` (case-insensitively); only namespace entries matching that
+validated suffix are replaced. Unrelated custom `X.svc.*` entries are preserved.
+When resolver input has no search entries, the standard `svc.cluster.local` and
+`cluster.local` entries are synthesized together with the WorkloadNamespace suffix,
+so explicit qualified names still route to cluster DNS. Discovered namespaces never
+add other namespace-specific search prefixes.
+
+Standard Kubernetes search semantics remain intact, including the legal `svc`
+namespace collision edge: a bare name can still expand through the cluster-wide
+`svc.<cluster-domain>` suffix and resolve a same-named Service in the `svc` namespace.
+This is normal Kubernetes suffix behavior, not a cross-namespace alias added by
+KubeVPN. Use a fully qualified Service name when resolution must be unambiguous.
 
 For Linux/macOS hosts reconciliation, a Service in WorkloadNamespace produces both
 `details` and `details.kubevpn` rows. A discovered Service in another namespace
 produces only a qualified row such as `details.default`. Namespace-qualified names
-therefore remain available without creating ambiguous global bare-name aliases.
+therefore remain available without KubeVPN creating other-namespace bare-name aliases.
 
 Use `details.default`, `details.default.svc`, or
 `details.default.svc.cluster.local` to access another namespace explicitly. The
 fully qualified form is preferred when resolution must be independent of local
 search-domain behavior. Windows retains its single WorkloadNamespace watcher and
-uses the same WorkloadNamespace-only search policy.
+uses the same policy of adding no other-namespace Service search prefixes.
 
 ## 7. Related Files
 
