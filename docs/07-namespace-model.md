@@ -35,7 +35,7 @@ KubeVPN operates across two namespaces that may or may not be the same. Confusin
 - The user's Deployments, StatefulSets, Services, Pods
 - Sidecar containers injected by kubevpn (vpn/envoy/ssh)
 
-**How determined:** User specifies `-n <namespace>` or kubeconfig default namespace.
+**How determined:** User specifies `-n <namespace>` or kubeconfig default namespace. The daemon copies `ConnectRequest.Namespace` directly into `ConnectOptions.WorkloadNamespace` when the connection is created. Later cross-namespace Service discovery, Service access, or proxy operations do not rewrite that connection identity; they use the target resource's own namespace instead.
 
 **In code:** `ConnectOptions.WorkloadNamespace`, and the `namespace` parameter in `CreateRemoteInboundPod()`
 
@@ -186,6 +186,11 @@ kubeconfig that could select a different manager namespace.
 `ProxyController.CreateRemoteSyncRoutes` dials the same resolved manager as ordinary
 proxying. See [26-sync-mode.md](26-sync-mode.md) §4.3.
 
+Each `SyncSession` also has its own `WorkloadNamespace`. Status rendering must use
+`SyncOptions.WorkloadNamespace` propagated through the read-only `SyncStatus`
+snapshot, not the connection's namespace. The connection namespace is only a
+compatibility fallback for snapshots created before this field existed.
+
 ## Common Pitfalls
 
 1. **Don't use `c.ManagerNamespace` for workload operations.** It's the manager namespace. Use the `namespace` parameter passed to `CreateRemoteInboundPod()` or `c.WorkloadNamespace`.
@@ -197,3 +202,5 @@ proxying. See [26-sync-mode.md](26-sync-mode.md) §4.3.
 4. **The shared ConfigMap informer uses `c.ManagerNamespace` (manager).** This is correct because the ConfigMap lives in the manager namespace. All consumers that need the ConfigMap go through this informer.
 
 5. **Sync routes must use the outer connection's manager.** Do not create a nested proxy connection inside a sync clone; `CreateRemoteSyncRoutes` already uses the authoritative manager namespace resolved by Connect.
+
+6. **Central DNS tests keep manager and fixture namespaces separate.** Both central flows explicitly select `kubevpn` during manager installation. The ordinary suite then reconnects with bare `kubevpn connect` and manager auto-detection; the SSH suite explicitly reconnects with `--namespace kubevpn`. Throughout, the existing bookinfo fixture and `getServiceIP("details")` lookup remain in `default`. The bare `details` assertion therefore waits for the KubeVPN-managed hosts row containing the actual `default/details` ClusterIP before requesting its health endpoint; it never looks up a Service in the manager namespace, adds a workload namespace flag to the ordinary reconnect, or creates/deletes the fixture Service.

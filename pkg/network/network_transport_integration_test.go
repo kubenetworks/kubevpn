@@ -566,7 +566,7 @@ func TestTransportIntegration_XDSOnlyFailureKeepsData(t *testing.T) {
 	watchCtx, watchCancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer watchCancel()
 	var version int64
-	if e := nm.doWatchNamespaceRoutes(watchCtx, &version); e == nil {
+	if e := nm.doWatchNamespaceRoutes(watchCtx, &version, nm.cfg.WorkloadNamespace); e == nil {
 		t.Fatal("expected xDS failure")
 	}
 	c, e := nm.transport.dialTransport(ctx, endpointTCP, plainTransportDialer{})

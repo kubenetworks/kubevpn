@@ -31,7 +31,7 @@ shared traffic manager.
 | `ProxyAttachment` | connection-scoped attachment identity | Cluster | Connection | `ObserveOnly`; Kubernetes/OwnerID retain actual state |
 | `ManagedSOCKS` | ConnectionID | Daemon | Connection | `Recreate`; listener conflict does not destroy a healthy VPN |
 | `Route` | ConnectionID + normalized route identity | Daemon | Connection | follows data-plane recovery |
-| `SyncSession` | `StableID(ConnectionID, canonical source)` | Daemon | Connection | `ObserveOnly`; deletion ownership survives restart |
+| `SyncSession` | `StableID(ConnectionID, WorkloadNamespace, canonical source)` | Daemon | Connection | `ObserveOnly`; deletion ownership survives restart |
 | `SyncClone` | SyncSession ID; ObjectRef retains UID + namespace/name | Cluster | SyncSession | `ObserveOnly`; no automatic worker recreation |
 | `SyncRoute` | SyncSession ID | Cluster | SyncSession | `ObserveOnly`; route references remain retryable |
 | `TrafficManager` | manager namespace + fixed manager name | Cluster | **none** | shared `Recreate` dependency; explicit uninstall only |
@@ -41,7 +41,7 @@ shared traffic manager.
 Logs and alias YAML are External: their owners remain lumberjack and the user respectively. Docker
 containers without `--rm` are likewise not adopted by daemon startup. Sync cardinality is
 Connection 1:N SyncSession, and each SyncSession owns exactly one source, one current clone, and one
-route/worker set. A same-name source with a different UID is a conflict, not the same session.
+route/worker set. A same-name source with a different UID is a conflict, not the same session, within one workload namespace. The same canonical source in different namespaces owns independent sessions and may naturally have different UIDs. The canonical `Source` string remains namespace-free. For compatibility, a Schema v2 `StableID(ConnectionID, canonical source)` record is reused only when its payload namespace and source match: pending retries keep that key/runtime/clone, active duplicates return `AlreadyExists`, and another namespace creates its own namespace-scoped key. A legacy empty `SourceUID` is unknown rather than a UID change.
 
 ## 3. Owner versus Requires
 
@@ -141,6 +141,8 @@ writes a 0600 same-directory temporary file, syncs and closes it, then atomicall
 Owner/Requires edges, duplicate IDs, cycles, and revision conflicts fail before publication. Readers
 receive cloned snapshots. `CurrentConnectionID` is updated with runtime selection under the Server
 selection gate and survives user restart; deterministic replacement selection ignores Removed graphs.
+Sync source ownership during legacy migration is scoped by workload namespace as well as canonical source,
+so two namespaces may retain the same canonical source without a false duplicate-identity error.
 
 Legacy JSON is migration input only. Migration preserves RequestRaw, OwnerID, SOCKS, routes, every
 identified SyncSession, and historical per-source sync mappings. Ambiguous IDs, missing RequestRaw,
@@ -157,7 +159,8 @@ connect path with their persisted OwnerID and RequestRaw, restores CurrentConnec
 active dynamic Routes through `RestoreAndReconcile`. Route recovery resolves the current TUN device
 from the owning Connection and fresh root health rather than trusting a stored name that may have
 changed, and persists the refreshed device before deletion. Startup then rebuilds
-sync runtime deletion ownership from DomainRefs and ObjectRefs. The initial sync snapshot only
+sync runtime deletion ownership from DomainRefs and ObjectRefs, preserving each payload's
+`(WorkloadNamespace, Source)` identity rather than merging equal canonical sources. The initial sync snapshot only
 enumerates candidates; after acquiring each session's admission lock, recovery re-reads the current
 session, payload, and clone, skips missing/Removed records, and publishes fresh options only when
 runtime is still absent. Recovered sync clients serialize the

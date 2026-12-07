@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/hpcloud/tail"
@@ -394,8 +395,11 @@ func newTailConfig(offset int64, follow bool) tail.Config {
 		Follow:    follow,
 		ReOpen:    follow,
 		MustExist: true,
-		Logger:    log.New(io.Discard, "", log.LstdFlags),
-		Location:  &tail.SeekInfo{Offset: offset, Whence: io.SeekStart},
+		// The pinned fsnotify Windows implementation can deadlock during
+		// cancellation; polling uses the same tail lifecycle without inotify.
+		Poll:     runtime.GOOS == "windows",
+		Logger:   log.New(io.Discard, "", log.LstdFlags),
+		Location: &tail.SeekInfo{Offset: offset, Whence: io.SeekStart},
 	}
 }
 

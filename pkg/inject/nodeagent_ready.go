@@ -51,7 +51,7 @@ func waitNodeAgentReady(ctx context.Context, opts InjectOptions) error {
 		}
 		checked := false
 		for _, attachment := range attachments {
-			if attachment.WorkloadUID != opts.NodeID {
+			if attachment.WorkloadUID != opts.NodeID || attachment.Namespace != opts.Controller.Namespace {
 				continue
 			}
 			agentIP := agentByNode[attachment.NodeName]

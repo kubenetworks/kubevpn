@@ -7,9 +7,15 @@ The DNS package (`pkg/dns`) configures the local machine's DNS to resolve Kubern
 > **Service records source:** the `/etc/hosts` short-name entries (and macOS resolver files)
 > are no longer driven by a client-side service informer. The traffic manager discovers
 > services and pushes them to the client, which feeds them to `dns.Config.UpdateServices`
-> (see [44-server-side-route-discovery.md](44-server-side-route-discovery.md)). Hosts remain
-> add-only. If server discovery is unavailable, short-name hosts entries are simply absent
-> (name resolution still works via the cluster DNS forward server + search domains).
+> (see [44-server-side-route-discovery.md](44-server-side-route-discovery.md)). Each
+> snapshot/delta reconciles the current TUN's Service-host records, including ClusterIP
+> updates and deletions. On Linux/macOS, the managed hosts row is the guaranteed
+> bare-short-name mapping; resolver configuration serves qualified names and fallback
+> resolution, but search-domain success alone is not evidence that the Linux/macOS
+> bare-name hosts contract is satisfied. Windows retains only its workload-namespace
+> watcher and likewise adds no other-namespace Service search prefixes; cross-namespace
+> access uses explicit namespace-qualified names. If server discovery is unavailable,
+> newly pushed Service hosts entries are absent.
 
 ## 2. Architecture
 
@@ -43,9 +49,13 @@ For each query (e.g., `my-svc`):
    upstream queries**.
 2. **Single-flight**: concurrent identical misses are collapsed (`golang.org/x/sync/singleflight`)
    into a single upstream resolution shared by all waiters, avoiding a thundering herd.
-3. **Search domain expansion + fan-out**: expand the name with all search domains (bare +
-   `my-svc.default.svc.cluster.local.` + `my-svc.svc.cluster.local.` + `my-svc.cluster.local.`) and
-   send `name × upstream server` queries **concurrently**. The **first** answer wins (atomic
+3. **Search domain expansion + fan-out**: Short names expand with every configured search suffix and fan out concurrently.
+   A name already ending in a configured suffix (for example,
+   `my-svc.default.svc.cluster.local`) is treated as qualified and produces only one candidate name.
+   That candidate is still fanned out concurrently to every configured upstream server;
+   trailing dots alone do not suppress expansion, so single-label names such as
+   `kubevpn-traffic-manager.` retain their existing search behavior. Names not matching
+   any configured suffix retain the existing fallback expansion. The **first** answer wins (atomic
    `CompareAndSwap`) and the remaining in-flight branches are **cancelled** (ctx cancel) so a slow /
    NXDOMAIN branch never delays the response or lingers to the 5s timeout.
 4. **Cache update**: cache the winning response — positive entries expire at the answer's **minimum
@@ -93,7 +103,8 @@ by systemd-resolved when the TUN device is destroyed; nothing was written to
 Uses the `/etc/resolver/` directory for split DNS:
 
 - Creates resolver files (e.g., `/etc/resolver/svc.cluster.local`) pointing to the cluster DNS
-- Watches K8s services via informer and creates per-service resolver files for short-name resolution
+- Applies pushed per-namespace Service snapshots to per-service resolver files for short-name resolution
+- Captures Services, Search, and Ns in one locked live snapshot and holds that lock through resolver generation/application. Namespace recovery holds the live lock across candidate setup and publication, preventing an older live update from overwriting newly published resolver state.
 - Filters out common TLDs (`com`, `io`, `net`, `org`, `cn`, `ru`) to avoid hijacking real domains
 
 ### 4.3 Windows (`dns_windows.go`)
@@ -131,38 +142,49 @@ For service short-name resolution (e.g., `curl my-svc:8080`), KubeVPN adds entri
 
 ### Entry Management
 
-- **Generation**: `generateAppendHosts()` maps each K8s Service ClusterIP to its short name, deduplicating against existing hosts entries in O(n) via a single reused membership set (not a per-entry set rebuild)
-- **Watching**: Service informer watches for adds/updates/deletes, debouncing at `DNSRouteDebounceInterval` then refreshing at `DNSRouteRefreshInterval`
-- **Cleanup**: `CleanupHosts()` removes all lines containing the KubeVPN marker keyword
+- **Reconciliation**: `reconcileHosts()` builds the complete managed set from ExtraDomain entries plus selected Service ClusterIPs, replacing only the current TUN's rows on every snapshot/delta. Updates and deletions therefore remove stale addresses. Exact-entry deduplication covers both bare and qualified rows. An ExternalName resolution error aborts that reconciliation with the real error, preserving the complete previous managed file/cache state; a later snapshot or reconnect resolves and retries it.
+- **Preservation**: unrelated user-managed hosts rows and KubeVPN rows owned by other TUN devices are retained. ExtraDomain entries remain managed until explicitly changed.
+- **Namespace policy**: `WorkloadNamespace` is immutable for the connection and is the sole source of bare Service aliases. `Ns` is discovery state, not short-name priority; Services discovered outside `WorkloadNamespace` produce only namespace-qualified rows.
+- **Discovery**: per-namespace traffic-manager gRPC watchers feed full Service sets to `UpdateServices`; no client-side Service informer remains. Repeating an unchanged snapshot performs no write and emits no successful-write log.
+- **Cleanup**: `CleanupHosts()` removes all lines containing the KubeVPN marker keyword. Filtering uses the same non-creating, short-write/close-checked full-file writer as reconciliation, including when the file disappears between read and replacement.
 
 ### Hosts File Locking
 
-`withHostsFileLock()` uses `flock(LOCK_EX)` on Unix (`dns_lock_unix.go`) or a global named Mutex on Windows (`dns_lock_windows.go`, via `windows.CreateMutex`/`WaitForSingleObject`) to prevent concurrent writes from multiple KubeVPN instances. If the lock cannot be acquired, `fn` runs unlocked as a best-effort fallback (single-instance usage stays correct) on both platforms.
+`withHostsFileLockAt()` uses `flock(LOCK_EX)` on Unix (`dns_lock_unix.go`) or a global named Mutex on Windows (`dns_lock_windows.go`, via `windows.CreateMutex`/`WaitForSingleObject`) to prevent concurrent writes from multiple KubeVPN instances. Reconciliation holds that lock across the entire read/filter/truncate/write sequence, not just the final write, and opens an existing file without `O_CREATE` so a missing or concurrently deleted hosts file is never recreated. If the lock cannot be acquired, `fn` runs unlocked as a best-effort fallback (single-instance usage stays correct) on both platforms.
 
-## 6. Cross-Namespace Short Name Resolution
+## 6. Workload-Namespace and Explicit Cross-Namespace Resolution
 
-When connecting to a Kubernetes cluster in one namespace (e.g., `kubevpn`) but proxying workloads in other namespaces (e.g., `default`), KubeVPN automatically enables short-name resolution across all namespaces.
+KubeVPN scopes its own short-name additions to the connection's WorkloadNamespace.
+For example, with WorkloadNamespace `kubevpn`, KubeVPN creates a bare `details` hosts
+row only for `kubevpn/details`; it does not turn `default/details` into another bare
+hosts alias or add `default.svc.cluster.local` as another namespace search prefix.
 
-### How it works:
+Initial setup and recovery retain the WorkloadNamespace Service suffix plus the
+cluster-wide `svc.<cluster-domain>` and `<cluster-domain>` entries. A Kubernetes
+Service suffix is inferred only from the corroborated pair `svc.<cluster-domain>`
+and `<cluster-domain>` (case-insensitively); only namespace entries matching that
+validated suffix are replaced. Unrelated custom `X.svc.*` entries are preserved.
+When resolver input has no search entries, the standard `svc.cluster.local` and
+`cluster.local` entries are synthesized together with the WorkloadNamespace suffix,
+so explicit qualified names still route to cluster DNS. Discovered namespaces never
+add other namespace-specific search prefixes.
 
-1. **Extended search domains**: The DNS configuration includes not just the workload namespace, but also all other namespaces in the cluster. For example:
-   - Original search domains: `["kubevpn.svc.cluster.local", "svc.cluster.local"]`
-   - Extended search domains: `["kubevpn.svc.cluster.local", "svc.cluster.local", "default.svc.cluster.local", "test.svc.cluster.local"]`
+Standard Kubernetes search semantics remain intact, including the legal `svc`
+namespace collision edge: a bare name can still expand through the cluster-wide
+`svc.<cluster-domain>` suffix and resolve a same-named Service in the `svc` namespace.
+This is normal Kubernetes suffix behavior, not a cross-namespace alias added by
+KubeVPN. Use a fully qualified Service name when resolution must be unambiguous.
 
-2. **Short-name resolution flow**:
-   - User runs `curl reviews` (short name)
-   - System resolver tries `reviews.kubevpn.svc.cluster.local` (connect namespace)
-   - If not found, tries `reviews.default.svc.cluster.local` (proxied namespace)
-   - Eventually resolves to the correct service in the proxied namespace
+For Linux/macOS hosts reconciliation, a Service in WorkloadNamespace produces both
+`details` and `details.kubevpn` rows. A discovered Service in another namespace
+produces only a qualified row such as `details.default`. Namespace-qualified names
+therefore remain available without KubeVPN creating other-namespace bare-name aliases.
 
-3. **Platform support**: This works on all platforms (Linux/macOS/Windows) through the platform-specific DNS setup:
-   - **Linux**: systemd-resolved or tailscale library with extended search domains
-   - **macOS**: `/etc/resolver` files plus extended search domains
-   - **Windows**: LUID API with extended search domains
-
-### Hosts file fallback:
-
-In addition to search domain expansion, KubeVPN also receives service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream. These records are added to `/etc/hosts`, providing an additional layer of name resolution.
+Use `details.default`, `details.default.svc`, or
+`details.default.svc.cluster.local` to access another namespace explicitly. The
+fully qualified form is preferred when resolution must be independent of local
+search-domain behavior. Windows retains its single WorkloadNamespace watcher and
+uses the same policy of adding no other-namespace Service search prefixes.
 
 ## 7. Related Files
 

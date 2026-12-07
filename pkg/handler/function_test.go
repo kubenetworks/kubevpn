@@ -58,6 +58,7 @@ func TestFunctions(t *testing.T) {
 	u := &ut{}
 	// 1) test connect
 	t.Run("01-connect/init", u.init)
+	t.Run("01-connect/multiUserProxyRoutes", u.multiUserProxyRoutes)
 	t.Run("01-connect/kubevpnConnect", u.kubevpnConnect)
 	t.Run("01-connect/commonTest", u.commonTest)
 	t.Run("01-connect/checkConnectStatus", u.checkConnectStatus)
@@ -153,6 +154,7 @@ func TestFunctions(t *testing.T) {
 	t.Run("11-central-sync-mesh/kubevpnSyncWithServiceMeshStatus", u.checkSyncWithServiceMeshStatus)
 	t.Run("11-central-sync-mesh/commonTest", u.commonTest)
 	t.Run("11-central-sync-mesh/kubevpnUnSync", u.kubevpnUnSync)
+	t.Run("11-central-sync/statusNamespaces", u.checkCrossNamespaceSyncStatus)
 	t.Run("11-central-sync/kubevpnQuit", u.kubevpnQuit)
 
 	// 12) test mode run
@@ -344,19 +346,28 @@ func (u *ut) healthCheckServiceDetails(t *testing.T) {
 }
 
 func (u *ut) shortDomainDetails(t *testing.T) {
-	var app = "details"
-	endpoint := fmt.Sprintf("http://%s:%v/health", app, 9080)
-	u.healthChecker(t, endpoint, nil, "")
+	if workloadNamespace := activeWorkloadNamespace(t); workloadNamespace != u.namespace {
+		t.Skipf("bare details belongs to workload namespace %q, not Service namespace %q", workloadNamespace, u.namespace)
+	}
+	ip, err := u.getServiceIP("details")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.healthChecker(t, shortDomainEndpoint(t, ip, func() { u.kubectl(t) }), nil, "")
 }
 
 func (u *ut) fullDomainDetails(t *testing.T) {
-	var app = "details"
+	app := "details"
+	ip, err := u.getServiceIP(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireServiceHostsRecord(t, ip, "details."+u.namespace, func() { u.kubectl(t) })
 	domains := []string{
 		fmt.Sprintf("%s.%s.svc.cluster.local", app, u.namespace),
 		fmt.Sprintf("%s.%s.svc", app, u.namespace),
 		fmt.Sprintf("%s.%s", app, u.namespace),
 	}
-
 	for _, domain := range domains {
 		endpoint := fmt.Sprintf("http://%s:%v/health", domain, 9080)
 		u.healthChecker(t, endpoint, nil, "")

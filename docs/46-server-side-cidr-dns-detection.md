@@ -104,7 +104,31 @@ on the client** (see below).
   per-client view: it depends on the client's connect scope / namespace model
   (`07-namespace-model.md`) and the client's own RBAC. Moving it to the manager would force
   the manager SA to hold cluster-wide `namespaces list` and could surface namespaces the
-  client is not entitled to resolve. Keep it client-side.
+  client is not entitled to resolve. Keep it client-side. One enumeration drains Namespace List continuation pages until empty while
+  retaining workload-first order and duplicate/empty filtering. If the initial client List fails,
+  the connection proceeds with the workload namespace and a single recovery worker retries
+  with the existing watcher backoff. Recovery applies namespace/search, hosts, and platform
+  DNS as a transaction: the last complete state stays published on failure, an exact snapshot
+  of previous desired managed hosts entries is restored without Service re-resolution before
+  previous platform DNS, and rollback errors are joined. On Darwin, the candidate also clones
+  hosts-only seeds or initializes them from ResolverServices before the first snapshot, prunes
+  buckets absent from recovery, and retains selected namespaces awaiting live snapshots. Only
+  complete success publishes the initialized non-nil pruned map; later live-map initialization
+  cannot reseed it, and live Service state and ResolverServices remain unchanged. Only a fully
+  successful update starts
+  missing per-namespace route watchers (Windows retains its single watcher) and clears the
+  degraded flag; empty recovered namespaces are never admitted. A legacy initial empty-namespace
+  diagnostic stream is independently canceled and joined, removed from the registry, and its
+  Service bucket cleared before recovered session-owned watchers start. Recovery exits after
+  successful enumeration; there is no steady-state polling and namespace enumeration is not
+  moved into the manager.
+
+Recovered namespace discovery still does not add other-namespace Service search prefixes
+or create bare-name hosts aliases in other namespaces. Discovered Services outside the
+WorkloadNamespace receive only namespace-qualified hosts rows. Standard Kubernetes
+cluster-wide suffix behavior remains, including the legal `svc` namespace collision edge;
+use an FQDN to avoid ambiguity. The authoritative resolution policy is
+[19-dns-resolution.md](19-dns-resolution.md) section 6.
 
 ## Stays on the client (non-goals)
 
@@ -149,7 +173,8 @@ Implemented (unit-tested, additive, degrade-safe) — **pending CI minikube e2e*
   warm-up degrades safely meanwhile).
 - **C2**: `TunConfigServer.WarmClusterDNSCache` (`pkg/xds/tun_config_dns.go`) publishes the
   manager pod's `/etc/resolv.conf` to `CLUSTER_DNS_RESOLV`; `util.GetDNSServiceIPFromPod`
-  reads that key first and falls back to `exec`. Namespace enumeration stays on the client.
+  reads that key first and falls back to `exec`. Namespace enumeration stays on the client,
+  with initial-failure-only retry and no KubeVPN-added other-namespace Service search prefixes.
   Timing: **both** the CIDR and DNS warm-ups run **synchronously in `xds.Main` before the
   server serves** (bounded 10s / 5s), so both caches are present before the first client
   connects (no fallback race). Both are cheap now — no probe pod / no exec, just a few API

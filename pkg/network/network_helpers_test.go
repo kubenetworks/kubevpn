@@ -1,17 +1,24 @@
 package network
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/containernetworking/cni/pkg/types"
+	"github.com/sirupsen/logrus"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/tun"
 )
 
@@ -174,7 +181,10 @@ func TestListResolvableNamespaces_WorkloadFirst(t *testing.T) {
 	)
 	nm := newNMWithFakeClient(clientset, "my-app")
 
-	ns := nm.listResolvableNamespaces(context.Background())
+	ns, err := nm.listResolvableNamespaces(context.Background())
+	if err != nil {
+		t.Fatalf("list resolvable namespaces: %v", err)
+	}
 
 	if len(ns) == 0 {
 		t.Fatal("expected non-empty namespace list")
@@ -192,7 +202,10 @@ func TestListResolvableNamespaces_NoDuplicates(t *testing.T) {
 	)
 	nm := newNMWithFakeClient(clientset, "my-app")
 
-	ns := nm.listResolvableNamespaces(context.Background())
+	ns, err := nm.listResolvableNamespaces(context.Background())
+	if err != nil {
+		t.Fatalf("list resolvable namespaces: %v", err)
+	}
 
 	seen := make(map[string]int)
 	for i, n := range ns {
@@ -211,7 +224,10 @@ func TestListResolvableNamespaces_ContainsAllClusterNS(t *testing.T) {
 	)
 	nm := newNMWithFakeClient(clientset, "ns-a")
 
-	ns := nm.listResolvableNamespaces(context.Background())
+	ns, err := nm.listResolvableNamespaces(context.Background())
+	if err != nil {
+		t.Fatalf("list resolvable namespaces: %v", err)
+	}
 
 	want := map[string]bool{"ns-a": true, "ns-b": true, "ns-c": true}
 	for name := range want {
@@ -235,12 +251,43 @@ func TestListResolvableNamespaces_FallbackOnListError(t *testing.T) {
 	clientset := fake.NewSimpleClientset() // no namespaces registered
 	nm := newNMWithFakeClient(clientset, "isolated-ns")
 
-	ns := nm.listResolvableNamespaces(context.Background())
+	ns, err := nm.listResolvableNamespaces(context.Background())
+	if err != nil {
+		t.Fatalf("list resolvable namespaces: %v", err)
+	}
 
 	if len(ns) == 0 {
 		t.Fatal("expected at least WorkloadNamespace in result")
 	}
 	if ns[0] != "isolated-ns" {
 		t.Errorf("WorkloadNamespace must be first, got %q", ns[0])
+	}
+}
+
+func TestListResolvableNamespaces_LogsListError(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+	listErr := errors.New("injected namespace list failure")
+	clientset.PrependReactor("list", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, listErr
+	})
+	nm := newNMWithFakeClient(clientset, "kubevpn")
+
+	var output bytes.Buffer
+	logger := logrus.New()
+	logger.SetOutput(&output)
+	logger.SetLevel(logrus.DebugLevel)
+	logger.SetFormatter(&logrus.TextFormatter{DisableTimestamp: true})
+	ctx := plog.WithLogger(context.Background(), logger)
+
+	got, err := nm.listResolvableNamespaces(ctx)
+	if !errors.Is(err, listErr) {
+		t.Fatalf("namespace list error = %v, want %v", err, listErr)
+	}
+	if len(got) != 1 || got[0] != "kubevpn" {
+		t.Fatalf("fallback namespaces = %v, want [kubevpn]", got)
+	}
+	if !strings.Contains(output.String(), "list namespaces for DNS search expansion failed") ||
+		!strings.Contains(output.String(), "injected namespace list failure") {
+		t.Fatalf("missing namespace-list diagnostic: %s", output.String())
 	}
 }

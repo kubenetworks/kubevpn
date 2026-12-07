@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/cli-runtime/pkg/resource"
 	"k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/yaml"
 
@@ -58,7 +59,7 @@ func newNodeAgentReadyFixture(t *testing.T, listenerName string) (InjectOptions,
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1"},
 	}
 	clientset := fake.NewSimpleClientset(cm, agentPod)
-	return InjectOptions{Clientset: clientset, ManagerNamespace: "kubevpn", NodeID: "deployments.apps.reviews"}, server
+	return InjectOptions{Clientset: clientset, ManagerNamespace: "kubevpn", NodeID: "deployments.apps.reviews", Controller: &resource.Info{Namespace: "default"}}, server
 }
 
 func TestWaitNodeAgentReady_RequiresDirectListener(t *testing.T) {
@@ -66,6 +67,36 @@ func TestWaitNodeAgentReady_RequiresDirectListener(t *testing.T) {
 	defer server.Close()
 	if err := waitNodeAgentReady(context.Background(), opts); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWaitNodeAgentReady_ScopesWorkloadNamespace(t *testing.T) {
+	opts, server := newNodeAgentReadyFixture(t, "")
+	defer server.Close()
+	ctx := context.Background()
+	cm, err := opts.Clientset.CoreV1().ConfigMaps("kubevpn").Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attachments []controlplane.NodeAttachment
+	if err = yaml.Unmarshal([]byte(cm.Data[config.KeyNodeAttachments]), &attachments); err != nil {
+		t.Fatal(err)
+	}
+	otherNamespace := attachments[0]
+	otherNamespace.Namespace = "sync-status"
+	attachments = append(attachments, otherNamespace)
+	data, err := yaml.Marshal(attachments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[config.KeyNodeAttachments] = string(data)
+	if _, err = opts.Clientset.CoreV1().ConfigMaps("kubevpn").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err = waitNodeAgentReady(ctx, opts); err != nil {
+		t.Fatalf("another namespace's missing listener blocked this workload: %v", err)
 	}
 }
 

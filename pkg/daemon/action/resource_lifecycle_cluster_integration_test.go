@@ -183,8 +183,8 @@ func TestResourceLifecycleClusterAcceptance(t *testing.T) {
 	}
 	env.sync(ctx, "work-a")
 	env.sync(ctx, "work-b")
-	sessionA := lifecycle.StableID(connectionA, fullStorySource)
-	sessionB := lifecycle.StableID(connectionB, fullStorySource)
+	sessionA := lifecycle.StableID(connectionA, env.namespaces["work-a"], fullStorySource)
+	sessionB := lifecycle.StableID(connectionB, env.namespaces["work-b"], fullStorySource)
 	for _, id := range []string{sessionA, sessionB} {
 		for _, kind := range []lifecycle.Kind{lifecycle.KindSyncSession, lifecycle.KindSyncClone, lifecycle.KindSyncRoute} {
 			env.assertPhase(kind, id, lifecycle.PhaseActive)
@@ -722,7 +722,7 @@ func (e *clusterLifecycleEnv) sync(ctx context.Context, workload string) {
 			e.t.Fatalf("production Sync %s: %v", workload, err)
 		}
 	}
-	sessionID := lifecycle.StableID(e.ids[workload], fullStorySource)
+	sessionID := lifecycle.StableID(e.ids[workload], e.namespaces[workload], fullStorySource)
 	runtime := e.svr.getSyncRuntime(sessionID)
 	if runtime == nil {
 		e.t.Fatalf("sync runtime %s is missing", sessionID)

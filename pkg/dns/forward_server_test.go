@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -54,17 +55,38 @@ func TestFixEmptySearch(t *testing.T) {
 }
 
 func TestFixFQDN(t *testing.T) {
-	// Already an FQDN with trailing dot — should be treated the same
 	result := fix("myservice.default.svc.cluster.local.", []string{"default.svc.cluster.local"})
+	expected := []string{"myservice.default.svc.cluster.local."}
+	if !reflect.DeepEqual(result, expected) {
+		t.Fatalf("fix FQDN = %v, want only %v", result, expected)
+	}
+}
+
+func TestFixShortNameWithRootDotStillExpands(t *testing.T) {
+	result := fix("kubevpn-traffic-manager.", []string{"default.svc.cluster.local", "svc.cluster.local"})
 	expected := []string{
-		"myservice.default.svc.cluster.local.",
-		"myservice.default.svc.cluster.local.default.svc.cluster.local.",
+		"kubevpn-traffic-manager.",
+		"kubevpn-traffic-manager.default.svc.cluster.local.",
+		"kubevpn-traffic-manager.svc.cluster.local.",
 	}
-	if len(result) != len(expected) {
-		t.Fatalf("fix FQDN returned %d results, want %d", len(result), len(expected))
+	if !reflect.DeepEqual(result, expected) {
+		t.Fatalf("short name expansion = %v, want %v", result, expected)
 	}
-	if result[0] != expected[0] {
-		t.Errorf("result[0] = %q, want %q", result[0], expected[0])
+}
+
+func TestFixUnmatchedDomainKeepsFallback(t *testing.T) {
+	result := fix("example.com.", []string{"default.svc.cluster.local"})
+	expected := []string{"example.com.", "example.com.default.svc.cluster.local."}
+	if !reflect.DeepEqual(result, expected) {
+		t.Fatalf("unmatched expansion = %v, want %v", result, expected)
+	}
+}
+
+func TestFixSuffixMatchIsCaseInsensitive(t *testing.T) {
+	result := fix("MyService.Default.SVC.Cluster.Local.", []string{"default.svc.cluster.local"})
+	expected := []string{"MyService.Default.SVC.Cluster.Local."}
+	if !reflect.DeepEqual(result, expected) {
+		t.Fatalf("case-insensitive suffix match = %v, want %v", result, expected)
 	}
 }
 

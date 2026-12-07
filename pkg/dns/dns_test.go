@@ -1,6 +1,8 @@
 package dns
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -9,6 +11,18 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 )
+
+// lineHasDomain reports whether domain appears as a whole whitespace-delimited field
+// in the given hosts-file line, compared case-insensitively. Hosts assertions use a
+// field match so short domains cannot match the KubeVPN marker by substring.
+func lineHasDomain(line, domain string) bool {
+	for _, field := range strings.Fields(line) {
+		if strings.EqualFold(field, domain) {
+			return true
+		}
+	}
+	return false
+}
 
 func TestEntryList2String(t *testing.T) {
 	c := &Config{
@@ -108,73 +122,88 @@ func TestEntryList2StringMultipleLines(t *testing.T) {
 	}
 }
 
-func TestGenerateAppendHosts_SkipsKubernetes(t *testing.T) {
-	c := &Config{Lock: &sync.Mutex{}}
-	services := []corev1.Service{
-		{Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.1"}},
+func reconcileTestHosts(t *testing.T, c *Config, initial string, services []corev1.Service) (string, int) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	c.HostsFile = path
+	if c.Lock == nil {
+		c.Lock = &sync.Mutex{}
+	}
+	if c.TunName == "" {
+		c.TunName = "test-tun"
+	}
+	n, err := c.reconcileHosts(services)
+	if err != nil {
+		t.Fatalf("reconcileHosts failed: %v", err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(content), n
+}
+
+func TestReconcileHostsSkipsKubernetes(t *testing.T) {
+	c := &Config{}
+	services := []corev1.Service{{Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.1"}}}
 	services[0].Name = "kubernetes"
-	result := c.generateAppendHosts(services, nil)
-	for _, e := range result {
-		if e.Domain == "kubernetes" {
-			t.Error("kubernetes service should be skipped")
-		}
+	content, n := reconcileTestHosts(t, c, "127.0.0.1 localhost\n", services)
+	if n != 0 {
+		t.Errorf("kubernetes-only reconciliation wrote %d managed entries", n)
+	}
+	if strings.Contains(content, "kubernetes") {
+		t.Errorf("kubernetes service should be skipped: %s", content)
 	}
 }
 
-func TestGenerateAppendHosts_AddsService(t *testing.T) {
-	c := &Config{Lock: &sync.Mutex{}}
-	services := []corev1.Service{
-		{Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"}},
-	}
+func TestReconcileHostsAddsService(t *testing.T) {
+	c := &Config{}
+	services := []corev1.Service{{Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"}}}
 	services[0].Name = "my-svc"
-	result := c.generateAppendHosts(services, nil)
-	found := false
-	for _, e := range result {
-		if e.Domain == "my-svc" && e.IP == "10.96.0.10" {
-			found = true
-		}
+	content, n := reconcileTestHosts(t, c, "127.0.0.1 localhost\n", services)
+	if n != 1 {
+		t.Errorf("reconcileHosts returned %d, expected 1", n)
 	}
-	if !found {
-		t.Errorf("expected my-svc entry, got %v", result)
+	if !strings.Contains(content, "10.96.0.10") || !strings.Contains(content, "my-svc") {
+		t.Errorf("expected my-svc managed entry, got %s", content)
 	}
 }
 
-func TestGenerateAppendHosts_MergesExistingHosts(t *testing.T) {
-	c := &Config{
-		Lock:  &sync.Mutex{},
-		Hosts: []Entry{{IP: "10.0.0.1", Domain: "existing"}},
+func TestReconcileHostsPreservesExtraDomains(t *testing.T) {
+	c := &Config{extra: []Entry{{IP: "10.0.0.1", Domain: "existing"}}}
+	content, n := reconcileTestHosts(t, c, "127.0.0.1 localhost\n", nil)
+	if n != 1 {
+		t.Errorf("ExtraDomain-only reconciliation returned %d, expected 1", n)
 	}
-	result := c.generateAppendHosts(nil, nil)
-	found := false
-	for _, e := range result {
-		if e.Domain == "existing" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("existing hosts should be preserved")
+	if !strings.Contains(content, "10.0.0.1") || !strings.Contains(content, "existing") {
+		t.Errorf("ExtraDomain entry was not preserved: %s", content)
 	}
 }
 
-func TestGenerateAppendHosts_EmptyInput(t *testing.T) {
-	c := &Config{Lock: &sync.Mutex{}}
-	result := c.generateAppendHosts(nil, nil)
-	if len(result) != 0 {
-		t.Errorf("expected empty result, got %v", result)
+func TestReconcileHostsEmptyInputIsNoOp(t *testing.T) {
+	const initial = "127.0.0.1 localhost\n192.0.2.10 user-owned\n"
+	c := &Config{}
+	content, n := reconcileTestHosts(t, c, initial, nil)
+	if n != 0 {
+		t.Errorf("empty reconciliation returned %d, expected zero", n)
+	}
+	if content != initial {
+		t.Errorf("empty reconciliation changed unrelated hosts: %q", content)
 	}
 }
 
-func TestGenerateAppendHosts_SkipsNilIP(t *testing.T) {
-	c := &Config{Lock: &sync.Mutex{}}
-	services := []corev1.Service{
-		{Spec: corev1.ServiceSpec{ClusterIP: ""}},
-	}
+func TestReconcileHostsSkipsNilIP(t *testing.T) {
+	c := &Config{}
+	services := []corev1.Service{{Spec: corev1.ServiceSpec{ClusterIP: ""}}}
 	services[0].Name = "headless"
-	result := c.generateAppendHosts(services, nil)
-	for _, e := range result {
-		if e.Domain == "headless" {
-			t.Error("service with empty ClusterIP should be skipped")
-		}
+	content, n := reconcileTestHosts(t, c, "127.0.0.1 localhost\n", services)
+	if n != 0 {
+		t.Errorf("nil-IP reconciliation returned %d, expected zero", n)
+	}
+	if lineHasDomain(content, "headless") {
+		t.Errorf("service with empty ClusterIP should be skipped: %s", content)
 	}
 }

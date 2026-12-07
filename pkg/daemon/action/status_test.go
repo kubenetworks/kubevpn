@@ -263,6 +263,37 @@ func TestBuildProxyAndSyncStatus_SyncRouteIsNotCurrentDevice(t *testing.T) {
 	}
 }
 
+func TestBuildProxyAndSyncStatus_UsesPerSessionNamespace(t *testing.T) {
+	conn := statusSnapshotConnection{
+		ConnectOptions: &handler.ConnectOptions{WorkloadNamespace: "connection-ns"},
+		syncs: []handler.SyncStatus{
+			{WorkloadNamespace: "team-a", Workloads: []string{"deployments.apps/a"}},
+			{WorkloadNamespace: "team-b", Workloads: []string{"deployments.apps/b"}},
+		},
+	}
+	_, syncs, err := buildProxyAndSyncStatus(context.Background(), conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syncs) != 2 || syncs[0].Namespace != "team-a" || syncs[1].Namespace != "team-b" {
+		t.Fatalf("sync namespaces = %+v, want team-a and team-b", syncs)
+	}
+}
+
+func TestBuildProxyAndSyncStatus_LegacyEmptyNamespaceFallsBack(t *testing.T) {
+	conn := statusSnapshotConnection{
+		ConnectOptions: &handler.ConnectOptions{WorkloadNamespace: "connection-ns"},
+		syncs:          []handler.SyncStatus{{Workloads: []string{"deployments.apps/a"}}},
+	}
+	_, syncs, err := buildProxyAndSyncStatus(context.Background(), conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syncs) != 1 || syncs[0].Namespace != "connection-ns" {
+		t.Fatalf("legacy namespace = %+v, want connection-ns", syncs)
+	}
+}
+
 func TestBuildProxyAndSyncStatus_EmitsEverySyncSession(t *testing.T) {
 	conn := statusSnapshotConnection{
 		ConnectOptions: &handler.ConnectOptions{

@@ -103,19 +103,23 @@ func ProcessFileReferences(dir string) (map[string]struct{}, error) {
 	return references, errors.Join(errs...)
 }
 
+func processReferenceNotRunning(err error) bool {
+	return errors.Is(err, process.ErrorProcessNotRunning) || errors.Is(err, os.ErrNotExist) || processReferencePlatformNotRunning(err)
+}
+
 func processReferenceLive(record processReferenceRecord) (bool, error) {
 	if record.PID <= 0 || record.StartTime <= 0 {
 		return false, errors.New("missing process PID or start time")
 	}
 	handle, err := process.NewProcess(int32(record.PID))
-	if errors.Is(err, process.ErrorProcessNotRunning) {
+	if processReferenceNotRunning(err) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
 	running, err := handle.IsRunning()
-	if errors.Is(err, process.ErrorProcessNotRunning) {
+	if processReferenceNotRunning(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -125,7 +129,7 @@ func processReferenceLive(record processReferenceRecord) (bool, error) {
 		return false, nil
 	}
 	start, err := handle.CreateTime()
-	if errors.Is(err, process.ErrorProcessNotRunning) {
+	if processReferenceNotRunning(err) {
 		return false, nil
 	}
 	if err != nil {

@@ -103,7 +103,42 @@ func TestProcessSessionReferenceSurvivesCleanupUntilCloseFinishes(t *testing.T) 
 
 func TestProcessReferenceHelperProcess(t *testing.T) {
 	if os.Getenv("KUBEVPN_PROCESS_REFERENCE_HELPER") == "1" {
+		// The parent holds StdinPipe open until it records this process's identity.
+		_, _ = os.Stdin.Read(make([]byte, 1))
 		os.Exit(0)
+	}
+}
+
+func TestProcessReferenceLiveExitedChild(t *testing.T) {
+	record := runExitedProcessReferenceHelper(t)
+
+	live, err := processReferenceLive(record)
+	if err != nil {
+		t.Fatalf("exited child identity returned an error: %v", err)
+	}
+	if live {
+		t.Fatalf("exited child identity is live: %+v", record)
+	}
+}
+
+func TestProcessReferenceNotRunningError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "gopsutil sentinel", err: process.ErrorProcessNotRunning, want: true},
+		{name: "missing process", err: os.ErrNotExist, want: true},
+		{name: "missing proc stat", err: &os.PathError{Op: "open", Path: "/proc/123/stat", Err: os.ErrNotExist}, want: true},
+		{name: "permission denied", err: &os.PathError{Op: "open", Path: "/proc/123/stat", Err: os.ErrPermission}, want: false},
+		{name: "malformed identity", err: errors.New("insufficient process identity data"), want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := processReferenceNotRunning(test.err); got != test.want {
+				t.Fatalf("processReferenceNotRunning(%v)=%t, want %t", test.err, got, test.want)
+			}
+		})
 	}
 }
 
@@ -113,20 +148,11 @@ func TestFinalReviewProcessReferencesValidateIdentityAndLiveness(t *testing.T) {
 	activePath := filepath.Join(t.TempDir(), "active-config")
 	writeFinalReviewProcessReference(t, dir, activeID, os.Getpid(), finalReviewProcessStart(t, os.Getpid()), activePath)
 
-	command := exec.Command(os.Args[0], "-test.run=^TestProcessReferenceHelperProcess$")
-	command.Env = append(os.Environ(), "KUBEVPN_PROCESS_REFERENCE_HELPER=1")
-	if err := command.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pid := command.Process.Pid
-	start := finalReviewProcessStart(t, pid)
-	if err := command.Wait(); err != nil {
-		t.Fatal(err)
-	}
+	staleIdentity := runExitedProcessReferenceHelper(t)
 	staleID := uuid.NewString()
 	stalePath := filepath.Join(t.TempDir(), "stale-config")
 	staleRecord := filepath.Join(dir, staleID+".json")
-	writeFinalReviewProcessReference(t, dir, staleID, pid, start, stalePath)
+	writeFinalReviewProcessReference(t, dir, staleID, staleIdentity.PID, staleIdentity.StartTime, stalePath)
 
 	references, err := ProcessFileReferences(dir)
 	if err != nil {
@@ -144,6 +170,36 @@ func TestFinalReviewProcessReferencesValidateIdentityAndLiveness(t *testing.T) {
 	if _, err = os.Lstat(staleRecord); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale reference record was not reaped: %v", err)
 	}
+}
+
+func runExitedProcessReferenceHelper(t *testing.T) processReferenceRecord {
+	t.Helper()
+	command := exec.Command(os.Args[0], "-test.run=^TestProcessReferenceHelperProcess$")
+	command.Env = append(os.Environ(), "KUBEVPN_PROCESS_REFERENCE_HELPER=1")
+	stdin, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = command.Start(); err != nil {
+		_ = stdin.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		if command.ProcessState == nil {
+			_ = command.Process.Kill()
+			_ = command.Wait()
+		}
+	})
+
+	record := processReferenceRecord{PID: command.Process.Pid, StartTime: finalReviewProcessStart(t, command.Process.Pid)}
+	if err = stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = command.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	return record
 }
 
 func finalReviewProcessStart(t *testing.T, pid int) int64 {

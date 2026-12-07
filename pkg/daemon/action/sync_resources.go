@@ -126,7 +126,28 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 		return fmt.Errorf("resolve uid for %s: %w", workload, lifecycle.ErrResourceConflict)
 	}
 	connectionID := control.GetConnectionID()
-	sessionID := lifecycle.StableID(connectionID, canonical)
+	sessionID := lifecycle.StableID(connectionID, req.Namespace, canonical)
+	legacySessionID := lifecycle.StableID(connectionID, canonical)
+	// New identities include the workload namespace. Reuse an old v2 identity only
+	// when its payload proves that both namespace and canonical source match.
+	admissionSnapshot := resources.Snapshot()
+	freshKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: sessionID}
+	if fresh := admissionSnapshot.Resources[freshKey]; fresh == nil || fresh.Phase == lifecycle.PhaseRemoved {
+		legacyKey := lifecycle.ResourceKey{Kind: lifecycle.KindSyncSession, ID: legacySessionID}
+		if legacy := admissionSnapshot.Resources[legacyKey]; legacy != nil && legacy.Phase != lifecycle.PhaseRemoved {
+			var previous lifecyclestore.SyncPayload
+			if err = json.Unmarshal(legacy.DomainRef.Payload, &previous); err != nil {
+				return fmt.Errorf("decode existing sync %s: %w", canonical, err)
+			}
+			previousNamespace := previous.WorkloadNamespace
+			if previousNamespace == "" {
+				previousNamespace = control.GetWorkloadNamespace()
+			}
+			if previousNamespace == req.Namespace && (previous.Source == "" || previous.Source == canonical) {
+				sessionID = legacySessionID
+			}
+		}
+	}
 	displayRequests := []string{workload}
 	unlock := svr.lockSyncAdmission(sessionID)
 	defer unlock()
@@ -144,7 +165,7 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 		if err = json.Unmarshal(existing.DomainRef.Payload, &previous); err != nil {
 			return fmt.Errorf("decode existing sync %s: %w", canonical, err)
 		}
-		if previous.SourceUID != uid {
+		if previous.SourceUID != "" && previous.SourceUID != uid {
 			return fmt.Errorf("sync source %s changed UID: %w", canonical, lifecycle.ErrResourceConflict)
 		}
 		displayRequests = previous.Workloads
@@ -156,7 +177,14 @@ func (svr *Server) syncWorkload(parent *SessionLifecycle, resources *lifecycle.M
 		}
 	} else {
 		for _, options := range control.GetSyncSessions() {
-			if options != nil && slices.Contains(options.Workloads, canonical) {
+			if options == nil || !slices.Contains(options.Workloads, canonical) {
+				continue
+			}
+			namespace := options.WorkloadNamespace
+			if namespace == "" {
+				namespace = control.GetWorkloadNamespace()
+			}
+			if namespace == req.Namespace {
 				return fmt.Errorf("sync source %s: %w", canonical, lifecycle.ErrAlreadyExists)
 			}
 		}

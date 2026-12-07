@@ -17,7 +17,7 @@ import (
 )
 
 type launchSpec struct {
-	workloadUID  string
+	identity     string
 	listenerPort int32
 	adminPort    int32
 	baseID       int32
@@ -30,9 +30,9 @@ func EnvoyAdminPort(listenerPort int32) int32 {
 	return listenerPort + 5000
 }
 
-func envoyLaunchSpec(workloadUID string, listenerPort int32) launchSpec {
+func envoyLaunchSpec(identity string, listenerPort int32) launchSpec {
 	return launchSpec{
-		workloadUID:  workloadUID,
+		identity:     identity,
 		listenerPort: listenerPort,
 		adminPort:    EnvoyAdminPort(listenerPort),
 		baseID:       listenerPort - controlplane.AgentListenerPortMin + 1,
@@ -61,35 +61,37 @@ func (s *Supervisor) Sync(ctx context.Context, managerAddr string, attachments [
 
 	desired := make(map[string]launchSpec)
 	for _, attachment := range attachments {
-		desired[attachment.WorkloadUID] = envoyLaunchSpec(attachment.WorkloadUID, attachment.AgentListenerPort)
+		identity := util.GenEnvoyUID(attachment.Namespace, attachment.WorkloadUID)
+		desired[identity] = envoyLaunchSpec(identity, attachment.AgentListenerPort)
 	}
-	for uid, process := range s.processes {
-		if _, ok := desired[uid]; !ok {
+	for identity, process := range s.processes {
+		if _, ok := desired[identity]; !ok {
 			s.stop(process)
-			delete(s.processes, uid)
+			delete(s.processes, identity)
 		}
 	}
 	namespaces := make(map[string]string, len(attachments))
 	nodeIDs := make(map[string]string, len(attachments))
 	for _, attachment := range attachments {
-		namespaces[attachment.WorkloadUID] = attachment.Namespace
-		nodeIDs[attachment.WorkloadUID] = attachment.NodeID
+		identity := util.GenEnvoyUID(attachment.Namespace, attachment.WorkloadUID)
+		namespaces[identity] = attachment.Namespace
+		nodeIDs[identity] = attachment.NodeID
 	}
-	for uid, spec := range desired {
-		if process, ok := s.processes[uid]; ok {
+	for identity, spec := range desired {
+		if process, ok := s.processes[identity]; ok {
 			select {
 			case err := <-process.done:
-				plog.G(ctx).Warnf("[node-agent] envoy for %s exited: %v", uid, err)
+				plog.G(ctx).Warnf("[node-agent] envoy for %s exited: %v", identity, err)
 			default:
 				continue
 			}
 		}
-		process, err := s.start(ctx, managerAddr, namespaces[uid], nodeIDs[uid], spec)
+		process, err := s.start(ctx, managerAddr, namespaces[identity], nodeIDs[identity], spec)
 		if err != nil {
-			plog.G(ctx).Errorf("[node-agent] start envoy for %s failed: %v", uid, err)
+			plog.G(ctx).Errorf("[node-agent] start envoy for %s failed: %v", identity, err)
 			continue
 		}
-		s.processes[uid] = process
+		s.processes[identity] = process
 	}
 	return nil
 }
@@ -99,7 +101,7 @@ func (s *Supervisor) start(ctx context.Context, managerAddr, namespace, derivedN
 	if err != nil {
 		return nil, fmt.Errorf("render envoy bootstrap: %w", err)
 	}
-	configPath := filepath.Join("/tmp", fmt.Sprintf("kubevpn-nodeagent-%s.yaml", strings.NewReplacer("/", "_", ".", "_").Replace(spec.workloadUID)))
+	configPath := filepath.Join("/tmp", fmt.Sprintf("kubevpn-nodeagent-%s.yaml", strings.NewReplacer("/", "_", ".", "_").Replace(spec.identity)))
 	if err := os.WriteFile(configPath, bootstrap, 0o600); err != nil {
 		return nil, fmt.Errorf("write envoy bootstrap: %w", err)
 	}
@@ -111,7 +113,7 @@ func (s *Supervisor) start(ctx context.Context, managerAddr, namespace, derivedN
 		"--log-level", "info",
 	)
 	plog.G(ctx).Infof("[node-agent] starting envoy nodeID=%s admin=%d", nodeID, spec.adminPort)
-	logPath := filepath.Join("/tmp", fmt.Sprintf("kubevpn-nodeagent-%s.log", strings.NewReplacer("/", "_", ".", "_").Replace(spec.workloadUID)))
+	logPath := filepath.Join("/tmp", fmt.Sprintf("kubevpn-nodeagent-%s.log", strings.NewReplacer("/", "_", ".", "_").Replace(spec.identity)))
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open envoy log: %w", err)

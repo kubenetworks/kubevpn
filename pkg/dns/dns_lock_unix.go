@@ -14,7 +14,11 @@ import (
 // created or locked, fn is executed without locking as a fallback so that
 // single-instance usage is not broken.
 func withHostsFileLock(fn func() error) error {
-	lockFile, err := os.OpenFile(getHostFile()+".lock", os.O_CREATE|os.O_RDONLY, config.FileModeFile)
+	return withHostsFileLockAt(getHostFile(), fn)
+}
+
+func withHostsFileLockAt(path string, fn func() error) error {
+	lockFile, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDONLY, config.FileModeFile)
 	if err != nil {
 		return fn()
 	}

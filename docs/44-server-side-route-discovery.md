@@ -29,8 +29,11 @@ rpc WatchNamespaceRoutes(NamespaceRoutesRequest) returns (stream NamespaceRoutes
 ```
 
 - **Per-namespace, not cluster-wide.** The manager runs one pod + one service informer
-  **scoped to the workload namespace** the client subscribes with, created lazily on first
-  subscribe and garbage-collected when the last subscriber leaves (`pkg/xds/route_discovery.go`).
+  **scoped to each subscribed namespace**, created lazily on first subscribe and
+  garbage-collected when the last subscriber leaves (`pkg/xds/route_discovery.go`). Linux
+  and macOS clients open multiple independent namespace subscriptions to these shared
+  server hubs; there is no per-client cluster-wide informer or all-namespace Service List.
+  Windows retains its previous single workload-namespace subscription.
 - **Low memory.** Each informer uses a `TransformFunc` that keeps only the fields needed
   (`Name`/`Namespace` for the cache key, pod `HostNetwork` + IPs, service
   `ClusterIP(s)`/`ExternalName`) and drops the rest. Only `Name`+`Namespace` are required
@@ -48,9 +51,13 @@ rpc WatchNamespaceRoutes(NamespaceRoutesRequest) returns (stream NamespaceRoutes
 
 ### Client
 
-`network.Runtime.StartRouteWatcher` (`pkg/network/routes.go`) subscribes for the workload
-namespace and applies frames. `pkg/network/transport.go` supplies generation-bound xDS
-dialers and fences updates after retirement; `pkg/network/dns.go` owns DNS state:
+`network.Runtime.StartRouteWatcher` (`pkg/network/routes.go`) starts an independent
+subscription for every selected namespace on Linux/macOS (and only the workload namespace
+on Windows), then applies each stream's frames with its own per-stream Service map and RPC
+namespace. Multiple clients and namespaces share the manager's per-namespace hubs rather
+than creating client-side cluster-wide informers. `pkg/network/transport.go` supplies
+generation-bound xDS dialers and fences updates after retirement; `pkg/network/dns.go` owns
+DNS state:
 
 
 - `AddedPodCIDRs` → `AddRouteCIDR` (whole prefixes, via the same TUN route path as the
@@ -68,8 +75,20 @@ dialers and fences updates after retirement; `pkg/network/dns.go` owns DNS state
   to the subscribed namespace.
 
 The client no longer runs any pod/service informer. DNS (`pkg/dns`) dropped its
-`SvcInformer` dependency: hosts are written push-driven by `UpdateServices` (add-only,
-matching prior behavior) and macOS resolver files are refreshed via `applyResolvers`.
+`SvcInformer` dependency: `UpdateServices` reconciles the current TUN's managed hosts rows
+from each namespace's current Service set, and macOS resolver files are refreshed via
+`applyResolvers` exclusively from live Service state. Service updates and deletions therefore
+replace stale addresses instead of leaving add-only rows. ExtraDomain entries, unrelated
+user-managed rows, and rows owned by other TUN devices are preserved. The full hosts-file
+read/filter/truncate/write sequence holds the existing path-aware inter-process lock, never
+creates a missing hosts file, and skips both the write and success log for an unchanged snapshot.
+
+Discovery supplies Service facts; it does not define short-name policy. Additional discovered
+namespaces do not add other-namespace Service search prefixes or global bare-name hosts aliases.
+Only the WorkloadNamespace receives bare-name rows, while other namespaces receive
+namespace-qualified rows. Standard Kubernetes cluster-wide suffix behavior remains, including
+the legal `svc` namespace collision edge; use an FQDN to avoid ambiguity. See
+[19-dns-resolution.md](19-dns-resolution.md) section 6 for the resolution contract.
 
 ### Connection deadlines and diagnostics
 
@@ -131,9 +150,10 @@ permissions or restored API access take effect without reconnecting the whole VP
 are not retained, even when an older client parks on a disabled response instead of retrying.
 A healthy subscription still uses snapshot/delta updates rather than periodic reconnection.
 
-Without discovery, per-pod catch-all routes and new short-name hosts entries are absent. There
-is **no client-side fallback informer**. The existing old-manager `Unimplemented` compatibility
-handling is unchanged by this initialization repair.
+Without discovery, per-pod catch-all routes and new WorkloadNamespace bare-name or
+namespace-qualified Service hosts entries are absent. There is **no client-side fallback
+informer**. The existing old-manager `Unimplemented` compatibility handling is unchanged by
+this initialization repair.
 
 ## 3. RBAC
 

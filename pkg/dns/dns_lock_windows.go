@@ -11,6 +11,10 @@ import (
 // or acquired, fn runs without the lock as a fallback (single-instance usage stays correct),
 // matching the Unix behavior.
 func withHostsFileLock(fn func() error) error {
+	return withHostsFileLockAt(getHostFile(), fn)
+}
+
+func withHostsFileLockAt(path string, fn func() error) error {
 	name, err := windows.UTF16PtrFromString(`Global\kubevpn-hosts-lock`)
 	if err != nil {
 		return fn()
