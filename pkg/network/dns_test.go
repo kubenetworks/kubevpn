@@ -217,6 +217,25 @@ func TestExtendSearchDomainsIncludesWorkloadWhenManagerDiffers(t *testing.T) {
 	}
 }
 
+func TestScopeSearchDomainsUsesOnlyWorkloadNamespace(t *testing.T) {
+	search := []string{
+		"kubevpn.svc.cluster.local", "svc.cluster.local", "cluster.local", "example.internal",
+	}
+	got := scopeSearchDomains(search, "default")
+	want := []string{
+		"default.svc.cluster.local", "svc.cluster.local", "cluster.local", "example.internal",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("scoped search domains:\n got %v\nwant %v", got, want)
+	}
+
+	got = scopeSearchDomains(search, "")
+	want = []string{"svc.cluster.local", "cluster.local", "example.internal"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("empty workload must remove inherited namespace suffixes:\n got %v\nwant %v", got, want)
+	}
+}
+
 // startTestDNSServer starts a minimal UDP DNS server on a random local port.
 // It responds to all A queries with 127.0.0.1.
 func startTestDNSServer(t *testing.T) (addr string, cleanup func()) {

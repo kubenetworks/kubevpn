@@ -495,7 +495,7 @@ func (nm *Runtime) retryNamespaceDiscoveryWithWatcherContext(ctx, watcherCtx con
 		if err == nil {
 			config := nm.dns.dnsConfig
 			if config != nil && config.Config != nil {
-				search := ExtendSearchDomains(config.Config.Search, namespaces)
+				search := scopeSearchDomains(config.Config.Search, nm.cfg.WorkloadNamespace)
 				if err := config.UpdateNamespaces(ctx, namespaces, search); err != nil {
 					plog.G(ctx).Warnf("Failed to apply recovered DNS namespaces: %v; retrying in %s", err, ipWatcherRetryInterval)
 					select {

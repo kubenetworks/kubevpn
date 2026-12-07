@@ -74,25 +74,24 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 		return err
 	}
 
-	ns, namespaceListErr := nm.listResolvableNamespaces(ctx)
+	namespaces, namespaceListErr := nm.listResolvableNamespaces(ctx)
 
-	// Extend search domains to include all namespaces for cross-namespace short-name resolution
-	// This fixes the case where user connects to "kubevpn" namespace but proxies workloads
-	// in "default" namespace: short name "reviews" resolves as "reviews.default.svc.cluster.local"
-	relovConf.Search = ExtendSearchDomains(relovConf.Search, ns)
+	// Discovery and bare-name search are separate policies. Other namespaces are
+	// reachable only through namespace-qualified names.
+	relovConf.Search = scopeSearchDomains(relovConf.Search, nm.cfg.WorkloadNamespace)
 	plog.G(ctx).Debugf("Using DNS search domains: %v", relovConf.Search)
 
 	nm.dns.mu.Lock()
-	nm.dns.namespaces = slices.Clone(ns)
+	nm.dns.namespaces = slices.Clone(namespaces)
 	nm.dns.namespaceListFailed = namespaceListErr != nil
 	nm.dns.mu.Unlock()
 
 	plog.G(ctx).Debugf("Listing namespace %s services...", nm.cfg.WorkloadNamespace)
 	nm.dns.dnsConfig = &dns.Config{
 		Config:           relovConf,
-		Ns:               slices.Clone(ns),
+		Ns:               slices.Clone(namespaces),
 		Services:         []v1.Service{},
-		ResolverServices: nm.listServicesForHosts(ctx, ns),
+		ResolverServices: nm.listServicesForHosts(ctx, namespaces),
 		TunName:          nm.device.tunName,
 		Hosts:            nm.dns.extraHost,
 		Lock:             nm.cfg.Lock,
@@ -173,20 +172,50 @@ func (nm *Runtime) listServicesForHosts(ctx context.Context, namespaces []string
 	return services
 }
 
+func isNamespacedServiceSearchDomain(entry string) bool {
+	parts := strings.SplitN(entry, ".", 2)
+	return len(parts) == 2 && parts[0] != "" && strings.HasPrefix(parts[1], "svc.")
+}
+
+func serviceSearchSuffix(search []string) string {
+	for _, entry := range search {
+		if isNamespacedServiceSearchDomain(entry) {
+			return strings.SplitN(entry, ".", 2)[1]
+		}
+	}
+	return "svc.cluster.local"
+}
+
+// scopeSearchDomains keeps standard/custom search entries but replaces every
+// inherited namespace-specific Service suffix with the workload suffix. With an
+// empty workload namespace, namespace-specific suffixes are removed entirely.
+func scopeSearchDomains(search []string, workloadNamespace string) []string {
+	suffix := serviceSearchSuffix(search)
+	result := make([]string, 0, len(search)+1)
+	inserted := false
+	for _, entry := range search {
+		if isNamespacedServiceSearchDomain(entry) {
+			if !inserted && workloadNamespace != "" {
+				result = append(result, workloadNamespace+"."+suffix)
+				inserted = true
+			}
+			continue
+		}
+		result = append(result, entry)
+	}
+	if workloadNamespace != "" {
+		return ExtendSearchDomains(result, []string{workloadNamespace})
+	}
+	return result
+}
+
 // ExtendSearchDomains adds only Kubernetes Service search suffixes for known namespaces.
 // Existing search entries and their order are preserved; the first namespaced Service
 // suffix determines the cluster's Service suffix, with the standard suffix as fallback.
 func ExtendSearchDomains(search []string, namespaces []string) []string {
 	result := slices.Clone(search)
 	seen := sets.New[string](result...)
-	serviceSuffix := "svc.cluster.local"
-	for _, entry := range search {
-		parts := strings.SplitN(entry, ".", 2)
-		if len(parts) == 2 && strings.HasPrefix(parts[1], "svc.") {
-			serviceSuffix = parts[1]
-			break
-		}
-	}
+	serviceSuffix := serviceSearchSuffix(search)
 	for _, namespace := range namespaces {
 		if namespace == "" {
 			continue

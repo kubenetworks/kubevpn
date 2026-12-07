@@ -161,7 +161,10 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 		services := append([]corev1.Service(nil), nm.dns.dnsConfig.Services...)
 		search := slices.Clone(nm.dns.dnsConfig.Config.Search)
 		nm.dns.dnsConfig.Lock.Unlock()
-		recovered := !failed && slices.Equal(namespaces, []string{"kubevpn", "default"}) && slices.Contains(search, "default.svc.cluster.local")
+		recovered := !failed &&
+			slices.Equal(namespaces, []string{"kubevpn", "default"}) &&
+			slices.Contains(search, "kubevpn.svc.cluster.local") &&
+			!slices.Contains(search, "default.svc.cluster.local")
 		if runtime.GOOS != "windows" {
 			found := false
 			for _, service := range services {
