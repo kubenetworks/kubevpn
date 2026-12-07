@@ -161,7 +161,10 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 		services := append([]corev1.Service(nil), nm.dns.dnsConfig.Services...)
 		search := slices.Clone(nm.dns.dnsConfig.Config.Search)
 		nm.dns.dnsConfig.Lock.Unlock()
-		recovered := !failed && slices.Equal(namespaces, []string{"kubevpn", "default"}) && slices.Contains(search, "default.svc.cluster.local")
+		recovered := !failed &&
+			slices.Equal(namespaces, []string{"kubevpn", "default"}) &&
+			slices.Contains(search, "kubevpn.svc.cluster.local") &&
+			!slices.Contains(search, "default.svc.cluster.local")
 		if runtime.GOOS != "windows" {
 			found := false
 			for _, service := range services {
@@ -414,11 +417,14 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "uid-default"}},
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: config.ConfigMapPodTrafficManager, Namespace: "kubevpn"}, Data: map[string]string{config.KeyTunIPPool: "", config.KeyEnvoy: ""}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "seed", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "headless", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone}},
 	)
 	monitor := newNamespaceStreamMonitor()
-	ctx, nm, _ := newRouteWatcherRuntimeWithStats(t, clientset, []string{""}, monitor)
+	ctx, nm, hostsPath := newRouteWatcherRuntimeWithStats(t, clientset, []string{""}, monitor)
 	nm.cfg.Clientset = clientset
 	nm.cfg.WorkloadNamespace = ""
+	nm.dns.dnsConfig.WorkloadNamespace = ""
+	nm.dns.dnsConfig.Config.Search = []string{"KUBEVPN.SVC.CLUSTER.LOCAL", "SVC.CLUSTER.LOCAL", "CLUSTER.LOCAL"}
 	nm.dns.namespaces = []string{""}
 	nm.dns.namespaceListFailed = true
 	nm.dns.watchingNamespaces = make(map[string]struct{})
@@ -480,10 +486,19 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 		_, emptyStillRegistered := nm.dns.watchingNamespaces[""]
 		watchers := len(nm.dns.watchingNamespaces)
 		nm.dns.mu.RUnlock()
-		recovered := !failed && slices.Equal(namespaces, want)
+		containsSearch := func(domain string) bool {
+			for _, entry := range search {
+				if strings.EqualFold(entry, domain) {
+					return true
+				}
+			}
+			return false
+		}
+		recovered := !failed && slices.Equal(namespaces, want) &&
+			!containsSearch("default.svc.cluster.local") && !containsSearch("kubevpn.svc.cluster.local") &&
+			containsSearch("svc.cluster.local") && containsSearch("cluster.local")
 		if runtime.GOOS == "windows" {
-			recovered = recovered && slices.Contains(search, "default.svc.cluster.local") && slices.Contains(search, "kubevpn.svc.cluster.local") &&
-				emptyStillRegistered && watchers == 1 && monitor.activeStreams("") == 1 && monitor.streamActive(initialEmptyStream) &&
+			recovered = recovered && emptyStillRegistered && watchers == 1 && monitor.activeStreams("") == 1 && monitor.streamActive(initialEmptyStream) &&
 				monitor.activeStreams("default") == 0 && monitor.activeStreams("kubevpn") == 0
 		} else {
 			recovered = recovered && !emptyStillRegistered && watchers == len(want) &&
@@ -522,6 +537,14 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 				t.Fatalf("empty Service bucket was not cleared through reconciliation: seed rows=%d", countService("default", "seed"))
 			case <-time.After(10 * time.Millisecond):
 			}
+		}
+	}
+	if count := countService("default", "headless"); count != 1 {
+		t.Fatalf("headless Service state was not preserved during recovery: rows=%d", count)
+	}
+	for _, domain := range []string{"headless", "headless.default"} {
+		if ip := routeWatcherHostIP(t, hostsPath, domain); ip != "" {
+			t.Fatalf("headless Service unexpectedly produced hosts row %s -> %s", domain, ip)
 		}
 	}
 	if _, err := clientset.CoreV1().Services("default").Create(ctx, &corev1.Service{

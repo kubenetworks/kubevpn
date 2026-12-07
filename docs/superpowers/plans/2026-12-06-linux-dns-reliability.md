@@ -1,5 +1,12 @@
 # Linux DNS Reliability Implementation Plan
 
+> **Superseded on 2026-12-07:** The all-namespace bare-name/search design below was
+> reviewed and rejected. The implemented contract is workload-only bare names and
+> explicit namespace-qualified cross-namespace names; see
+> `docs/19-dns-resolution.md` and
+> `docs/superpowers/plans/2026-12-07-workload-namespace-dns.md`.
+> The remainder is retained only as historical analysis, not implementation guidance.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make Linux cross-namespace Kubernetes short-name resolution reliable and diagnosable without hijacking host DNS.

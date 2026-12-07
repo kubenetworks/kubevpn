@@ -346,6 +346,9 @@ func (u *ut) healthCheckServiceDetails(t *testing.T) {
 }
 
 func (u *ut) shortDomainDetails(t *testing.T) {
+	if workloadNamespace := activeWorkloadNamespace(t); workloadNamespace != u.namespace {
+		t.Skipf("bare details belongs to workload namespace %q, not Service namespace %q", workloadNamespace, u.namespace)
+	}
 	ip, err := u.getServiceIP("details")
 	if err != nil {
 		t.Fatal(err)
@@ -354,13 +357,17 @@ func (u *ut) shortDomainDetails(t *testing.T) {
 }
 
 func (u *ut) fullDomainDetails(t *testing.T) {
-	var app = "details"
+	app := "details"
+	ip, err := u.getServiceIP(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireServiceHostsRecord(t, ip, "details."+u.namespace, func() { u.kubectl(t) })
 	domains := []string{
 		fmt.Sprintf("%s.%s.svc.cluster.local", app, u.namespace),
 		fmt.Sprintf("%s.%s.svc", app, u.namespace),
 		fmt.Sprintf("%s.%s", app, u.namespace),
 	}
-
 	for _, domain := range domains {
 		endpoint := fmt.Sprintf("http://%s:%v/health", domain, 9080)
 		u.healthChecker(t, endpoint, nil, "")

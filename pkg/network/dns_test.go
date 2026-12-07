@@ -217,6 +217,80 @@ func TestExtendSearchDomainsIncludesWorkloadWhenManagerDiffers(t *testing.T) {
 	}
 }
 
+func TestScopeSearchDomainsUsesOnlyWorkloadNamespace(t *testing.T) {
+	search := []string{
+		"kubevpn.svc.cluster.local", "svc.cluster.local", "cluster.local", "example.internal",
+	}
+	got := scopeSearchDomains(search, "default")
+	want := []string{
+		"default.svc.cluster.local", "svc.cluster.local", "cluster.local", "example.internal",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("scoped search domains:\n got %v\nwant %v", got, want)
+	}
+
+	got = scopeSearchDomains(search, "")
+	want = []string{"svc.cluster.local", "cluster.local", "example.internal"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("empty workload must remove inherited namespace suffixes:\n got %v\nwant %v", got, want)
+	}
+}
+
+func TestScopeSearchDomainsPreservesCustomServiceLikeDomains(t *testing.T) {
+	tests := []struct {
+		name   string
+		search []string
+		want   []string
+	}{
+		{
+			name: "custom suffix precedes validated Kubernetes entries",
+			search: []string{
+				"tenant.svc.corp.internal", "kubevpn.svc.cluster.local", "svc.cluster.local", "cluster.local",
+			},
+			want: []string{
+				"tenant.svc.corp.internal", "default.svc.cluster.local", "svc.cluster.local", "cluster.local",
+			},
+		},
+		{
+			name: "nonstandard Kubernetes entry order",
+			search: []string{
+				"cluster.local", "tenant.svc.corp.internal", "kubevpn.svc.cluster.local", "svc.cluster.local",
+			},
+			want: []string{
+				"cluster.local", "tenant.svc.corp.internal", "default.svc.cluster.local", "svc.cluster.local",
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := scopeSearchDomains(test.search, "default"); !slices.Equal(got, test.want) {
+				t.Fatalf("scoped search domains:\n got %v\nwant %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestScopeSearchDomainsSynthesizesSparseKubernetesEntries(t *testing.T) {
+	want := []string{"default.svc.cluster.local", "svc.cluster.local", "cluster.local"}
+	for _, search := range [][]string{nil, {}} {
+		if got := scopeSearchDomains(search, "default"); !slices.Equal(got, want) {
+			t.Fatalf("sparse search %v produced:\n got %v\nwant %v", search, got, want)
+		}
+	}
+}
+
+func TestScopeSearchDomainsSetupClassifiesMixedCase(t *testing.T) {
+	search := []string{
+		"cluster.local", "SVC.Cluster.Local", "KUBEVPN.SVC.CLUSTER.LOCAL", "tenant.svc.corp.internal",
+	}
+	want := []string{
+		"cluster.local", "SVC.Cluster.Local", "default.SVC.Cluster.Local", "tenant.svc.corp.internal",
+	}
+	if got := scopeSearchDomains(search, "default"); !slices.Equal(got, want) {
+		t.Fatalf("mixed-case scoped search domains:\n got %v\nwant %v", got, want)
+	}
+}
+
 // startTestDNSServer starts a minimal UDP DNS server on a random local port.
 // It responds to all A queries with 127.0.0.1.
 func startTestDNSServer(t *testing.T) (addr string, cleanup func()) {

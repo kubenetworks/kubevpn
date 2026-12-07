@@ -25,12 +25,15 @@ import (
 
 // Config holds DNS configuration for setting up cluster DNS resolution on the local machine.
 type Config struct {
-	Config           *miekgdns.ClientConfig
-	Ns               []string
-	Services         []corev1.Service
-	ResolverServices []corev1.Service // additional services used ONLY for /etc/hosts entries, not for /etc/resolver generation
-	TunName          string
-	HostsFile        string
+	Config *miekgdns.ClientConfig
+	Ns     []string
+	// WorkloadNamespace owns bare Service names. Ns is the discovery set used for
+	// namespace-qualified resolution; it never overrides this explicit identity.
+	WorkloadNamespace string
+	Services          []corev1.Service
+	ResolverServices  []corev1.Service // additional services used ONLY for /etc/hosts entries, not for /etc/resolver generation
+	TunName           string
+	HostsFile         string
 
 	Hosts []Entry
 	Lock  *sync.Mutex
@@ -72,9 +75,9 @@ func (c *Config) AddServiceNameToHosts(ctx context.Context, hosts ...Entry) (int
 	return n, nil
 }
 
-// UpdateNamespaces atomically applies a recovered namespace priority list and
-// its scoped search domains. The live config retains its last fully applied
-// Ns/search/hosts state unless hosts and platform DNS both succeed.
+// UpdateNamespaces atomically applies a recovered discovery namespace set and
+// workload-scoped search domains. WorkloadNamespace, which owns bare hosts names,
+// is immutable for the life of the connection.
 func (c *Config) UpdateNamespaces(ctx context.Context, namespaces []string, search []string) error {
 	return c.updateNamespaces(ctx, namespaces, search, func(ctx context.Context, config *Config) error {
 		return config.SetupDNS(ctx)
@@ -287,12 +290,22 @@ func (c *Config) replaceServiceSetLocked(namespace string, services []corev1.Ser
 	return c.hostsServicesLocked()
 }
 
+func serviceHostDomains(service corev1.Service, workloadNamespace string) []string {
+	var domains []string
+	if service.Namespace == workloadNamespace {
+		domains = append(domains, service.Name)
+	}
+	if service.Namespace != "" {
+		domains = append(domains, service.Name+"."+service.Namespace)
+	}
+	return domains
+}
+
 // managedHostEntries builds the complete current-TUN hosts view without touching
 // live Service discovery state. Exact duplicate entries are emitted only once.
 func (c *Config) managedHostEntries(services []corev1.Service) ([]Entry, error) {
-	serviceList := preferServiceNamespaces(services, c.Ns)
 	var desired []Entry
-	for _, service := range serviceList {
+	for _, service := range services {
 		if strings.EqualFold(service.Name, "kubernetes") {
 			continue
 		}
@@ -307,8 +320,11 @@ func (c *Config) managedHostEntries(services []corev1.Service) ([]Entry, error) 
 			}
 			ip = net.ParseIP(name)
 		}
-		if ip != nil {
-			desired = append(desired, Entry{IP: ip.String(), Domain: service.Name})
+		if ip == nil {
+			continue
+		}
+		for _, domain := range serviceHostDomains(service, c.WorkloadNamespace) {
+			desired = append(desired, Entry{IP: ip.String(), Domain: domain})
 		}
 	}
 	sort.SliceStable(desired, func(i, j int) bool { return desired[i].Domain > desired[j].Domain })
@@ -456,37 +472,6 @@ func (c *Config) entryList2String(entryList []Entry) string {
 	}
 	_ = w.Flush()
 	return sb.String()
-}
-
-// preferServiceNamespaces selects one short-name owner per Service name. Ns is
-// ordered with the workload namespace first, matching DNS search precedence.
-func preferServiceNamespaces(serviceList []corev1.Service, namespacePriority []string) []corev1.Service {
-	if len(namespacePriority) == 0 || len(serviceList) < 2 {
-		return serviceList
-	}
-	rank := make(map[string]int, len(namespacePriority))
-	for i, namespace := range namespacePriority {
-		if _, ok := rank[namespace]; !ok {
-			rank[namespace] = i
-		}
-	}
-	selected := make(map[string]int, len(serviceList))
-	for i, service := range serviceList {
-		previous, ok := selected[service.Name]
-		if !ok || rank[service.Namespace] < rank[serviceList[previous].Namespace] {
-			selected[service.Name] = i
-		}
-	}
-	if len(selected) == len(serviceList) {
-		return serviceList
-	}
-	result := make([]corev1.Service, 0, len(selected))
-	for i, service := range serviceList {
-		if selected[service.Name] == i {
-			result = append(result, service)
-		}
-	}
-	return result
 }
 
 // CleanupHosts removes all KubeVPN-managed entries from the system hosts file.
