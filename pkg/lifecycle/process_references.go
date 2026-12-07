@@ -104,7 +104,7 @@ func ProcessFileReferences(dir string) (map[string]struct{}, error) {
 }
 
 func processReferenceNotRunning(err error) bool {
-	return errors.Is(err, process.ErrorProcessNotRunning) || errors.Is(err, os.ErrNotExist)
+	return errors.Is(err, process.ErrorProcessNotRunning) || errors.Is(err, os.ErrNotExist) || processReferencePlatformNotRunning(err)
 }
 
 func processReferenceLive(record processReferenceRecord) (bool, error) {
