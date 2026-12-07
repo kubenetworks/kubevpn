@@ -88,13 +88,14 @@ func (nm *Runtime) setupDNS(ctx context.Context) error {
 
 	plog.G(ctx).Debugf("Listing namespace %s services...", nm.cfg.WorkloadNamespace)
 	nm.dns.dnsConfig = &dns.Config{
-		Config:           relovConf,
-		Ns:               slices.Clone(namespaces),
-		Services:         []v1.Service{},
-		ResolverServices: nm.listServicesForHosts(ctx, namespaces),
-		TunName:          nm.device.tunName,
-		Hosts:            nm.dns.extraHost,
-		Lock:             nm.cfg.Lock,
+		Config:            relovConf,
+		Ns:                slices.Clone(namespaces),
+		WorkloadNamespace: nm.cfg.WorkloadNamespace,
+		Services:          []v1.Service{},
+		ResolverServices:  nm.listServicesForHosts(ctx, namespaces),
+		TunName:           nm.device.tunName,
+		Hosts:             nm.dns.extraHost,
+		Lock:              nm.cfg.Lock,
 		HowToGetExternalName: func(domain string) (string, error) {
 			ip, err := resolveDomainViaClusterDNS(ctx, relovConf.Servers, domain)
 			if err != nil {

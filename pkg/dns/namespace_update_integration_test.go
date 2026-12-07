@@ -6,7 +6,6 @@ import (
 	"os"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 
 	miekgdns "github.com/miekg/dns"
@@ -50,19 +49,14 @@ func TestIntegrationUpdateNamespacesPlatformFailureRestoresPreviousState(t *test
 	var setupSearches [][]string
 	setupDNS := func(_ context.Context, config *Config) error {
 		setupSearches = append(setupSearches, slices.Clone(config.Config.Search))
-		content, readErr := os.ReadFile(path)
-		if readErr != nil {
-			t.Fatalf("read hosts during platform setup: %v", readErr)
+		if got := managedServiceHostIP(t, path, "details.kubevpn"); got != "10.96.0.50" {
+			t.Errorf("details.kubevpn IP during platform setup = %q, want 10.96.0.50", got)
+		}
+		if got := managedServiceHostIP(t, path, "details.default"); got != "10.96.0.100" {
+			t.Errorf("details.default IP during platform setup = %q, want 10.96.0.100", got)
 		}
 		if len(setupSearches) == 1 {
-			if !strings.Contains(string(content), "10.96.0.50") {
-				t.Errorf("candidate platform setup ran before candidate hosts: %s", content)
-			}
 			return platformErr
-		}
-		// The previous hosts must be restored before old platform DNS is reapplied.
-		if !strings.Contains(string(content), "10.96.0.100") || strings.Contains(string(content), "10.96.0.50") {
-			t.Errorf("platform rollback ran before hosts rollback: %s", content)
 		}
 		return platformRollbackErr
 	}
@@ -201,8 +195,8 @@ func TestIntegrationUpdateNamespacesHostsFailureJoinsRollbackError(t *testing.T)
 	}
 
 	err := c.updateNamespaces(ctx,
-		[]string{"kubevpn", "default"},
-		[]string{"kubevpn.svc.cluster.local", "default.svc.cluster.local"},
+		[]string{"default"},
+		[]string{"default.svc.cluster.local"},
 		func(context.Context, *Config) error {
 			t.Fatal("platform setup ran after hosts reconciliation failed")
 			return nil

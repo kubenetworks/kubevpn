@@ -63,10 +63,11 @@ func newRouteWatcherRuntimeWithStats(t *testing.T, clientset *fake.Clientset, na
 		t.Fatal(err)
 	}
 	nm.dns.dnsConfig = &kubevpndns.Config{
-		Config:    &miekgdns.ClientConfig{},
-		Ns:        slices.Clone(namespaces),
-		Lock:      &sync.Mutex{},
-		HostsFile: hostsPath,
+		Config:            &miekgdns.ClientConfig{},
+		Ns:                slices.Clone(namespaces),
+		WorkloadNamespace: nm.cfg.WorkloadNamespace,
+		Lock:              &sync.Mutex{},
+		HostsFile:         hostsPath,
 	}
 	generation, err := nm.transport.prepareTransport(ctx, transportPF)
 	if err != nil {
@@ -176,13 +177,13 @@ func TestIntegrationRouteWatchersPreserveMultipleNamespaces(t *testing.T) {
 	foundDetails := false
 	for _, line := range strings.Split(string(content), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "10.96.0.100" && fields[1] == "details" {
+		if len(fields) >= 2 && fields[0] == "10.96.0.100" && fields[1] == "details.default" {
 			foundDetails = true
 			break
 		}
 	}
 	if !foundDetails {
-		t.Fatalf("default/details did not reach the temporary hosts file: %s", content)
+		t.Fatalf("qualified default/details did not reach the temporary hosts file: %s", content)
 	}
 }
 
@@ -225,7 +226,7 @@ func TestIntegrationRouteWatcherCancellationAndReconnectPreserveSibling(t *testi
 		t.Fatal(err)
 	}
 	awaitRouteWatcherService(t, nm, "default", "sibling-after-cancel", "10.96.0.101", 1)
-	awaitRouteWatcherHostIP(t, hostsPath, "sibling-after-cancel", "10.96.0.101")
+	awaitRouteWatcherHostIP(t, hostsPath, "sibling-after-cancel.default", "10.96.0.101")
 
 	// Phase 2: change only the disconnected namespace, then reconnect it. Its new
 	// snapshot replaces manager with replacement without clearing either default row.
@@ -243,8 +244,8 @@ func TestIntegrationRouteWatcherCancellationAndReconnectPreserveSibling(t *testi
 	awaitRouteWatcherService(t, nm, "kubevpn", "manager", "", 0)
 	awaitRouteWatcherService(t, nm, "default", "details", "10.96.0.100", 1)
 	awaitRouteWatcherService(t, nm, "default", "sibling-after-cancel", "10.96.0.101", 1)
-	awaitRouteWatcherHostIP(t, hostsPath, "details", "10.96.0.100")
-	awaitRouteWatcherHostIP(t, hostsPath, "manager", "")
+	awaitRouteWatcherHostIP(t, hostsPath, "details.default", "10.96.0.100")
+	awaitRouteWatcherHostIP(t, hostsPath, "manager.kubevpn", "")
 }
 
 func TestIntegrationRouteWatcherForbiddenNamespacePreservesHealthySibling(t *testing.T) {
@@ -291,7 +292,7 @@ func TestIntegrationRouteWatcherForbiddenNamespacePreservesHealthySibling(t *tes
 	awaitRouteWatcherService(t, nm, "default", "healthy-after-forbidden", "10.96.0.101", 1)
 	awaitRouteWatcherService(t, nm, "default", "details", "10.96.0.100", 1)
 	awaitRouteWatcherService(t, nm, "forbidden", "denied", "", 0)
-	awaitRouteWatcherHostIP(t, hostsPath, "healthy-after-forbidden", "10.96.0.101")
+	awaitRouteWatcherHostIP(t, hostsPath, "healthy-after-forbidden.default", "10.96.0.101")
 	select {
 	case <-healthyDone:
 		t.Fatal("forbidden namespace stopped its healthy sibling")
@@ -299,7 +300,7 @@ func TestIntegrationRouteWatcherForbiddenNamespacePreservesHealthySibling(t *tes
 	}
 }
 
-func TestIntegrationRouteWatchersSameNameDeletionSelectsRemainingNamespace(t *testing.T) {
+func TestIntegrationRouteWatchersWorkloadDeletionDoesNotTransferBareName(t *testing.T) {
 	clientset := fake.NewSimpleClientset(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn", UID: "uid-manager"}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "uid-default"}},
@@ -319,13 +320,15 @@ func TestIntegrationRouteWatchersSameNameDeletionSelectsRemainingNamespace(t *te
 	awaitRouteWatcherService(t, nm, "kubevpn", "details", "10.96.0.50", 1)
 	awaitRouteWatcherService(t, nm, "default", "details", "10.96.0.100", 1)
 	awaitRouteWatcherHostIP(t, hostsPath, "details", "10.96.0.50")
+	awaitRouteWatcherHostIP(t, hostsPath, "details.default", "10.96.0.100")
 
 	if err := clientset.CoreV1().Services("kubevpn").Delete(ctx, "details", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	awaitRouteWatcherService(t, nm, "kubevpn", "details", "", 0)
 	awaitRouteWatcherService(t, nm, "default", "details", "10.96.0.100", 1)
-	awaitRouteWatcherHostIP(t, hostsPath, "details", "10.96.0.100")
+	awaitRouteWatcherHostIP(t, hostsPath, "details", "")
+	awaitRouteWatcherHostIP(t, hostsPath, "details.default", "10.96.0.100")
 	content, err := os.ReadFile(hostsPath)
 	if err != nil {
 		t.Fatal(err)

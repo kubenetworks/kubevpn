@@ -29,7 +29,11 @@ func serviceHostsEnv(t *testing.T) (*Config, string, context.Context, *bytes.Buf
 	if err := os.WriteFile(path, []byte("127.0.0.1 localhost\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c := &Config{Lock: &sync.Mutex{}, TunName: "test-services"}
+	c := &Config{
+		Lock:              &sync.Mutex{},
+		TunName:           "test-services",
+		WorkloadNamespace: "default",
+	}
 	c.readHosts = func() ([]byte, error) { return os.ReadFile(path) }
 	c.writeHosts = func(content string) error {
 		file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -79,6 +83,55 @@ func assertManagedHostAbsent(t *testing.T, path, tunName, domain string) {
 	}
 }
 
+func managedServiceHostIP(t *testing.T, path, domain string) string {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(content), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && lineHasDomain(line, domain) && strings.Contains(line, config.HostsKeyword) {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+func TestIntegrationServiceHostsScopeBareNamesToWorkloadNamespace(t *testing.T) {
+	c, path, ctx, _ := serviceHostsEnv(t)
+	c.WorkloadNamespace = "kubevpn"
+	c.Ns = []string{"kubevpn", "default"}
+
+	c.UpdateServices(ctx, "kubevpn", []corev1.Service{{
+		ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "kubevpn"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.50"},
+	}})
+	c.UpdateServices(ctx, "default", []corev1.Service{{
+		ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.100"},
+	}})
+
+	if got := managedServiceHostIP(t, path, "details"); got != "10.96.0.50" {
+		t.Fatalf("bare details IP = %q, want workload IP 10.96.0.50", got)
+	}
+	if got := managedServiceHostIP(t, path, "details.kubevpn"); got != "10.96.0.50" {
+		t.Fatalf("details.kubevpn IP = %q, want 10.96.0.50", got)
+	}
+	if got := managedServiceHostIP(t, path, "details.default"); got != "10.96.0.100" {
+		t.Fatalf("details.default IP = %q, want 10.96.0.100", got)
+	}
+
+	// Removing the workload Service removes the bare name. It must not silently
+	// transfer bare details to default/details.
+	c.UpdateServices(ctx, "kubevpn", nil)
+	assertManagedHostAbsent(t, path, c.TunName, "details")
+	assertManagedHostAbsent(t, path, c.TunName, "details.kubevpn")
+	if got := managedServiceHostIP(t, path, "details.default"); got != "10.96.0.100" {
+		t.Fatalf("qualified default Service was not preserved: IP %q", got)
+	}
+}
+
 func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 	c, path, ctx, logs := serviceHostsEnv(t)
 	n, err := c.AddServiceNameToHosts(ctx, Entry{IP: "10.1.0.1", Domain: "extra"})
@@ -87,8 +140,8 @@ func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 	}
 	services := []corev1.Service{svc("web", "10.96.0.1"), svc("headless", "None"), svc("kubernetes", "10.96.0.2")}
 	c.UpdateServices(ctx, "default", services)
-	assertServiceHosts(t, path, "localhost", "extra", "web")
-	if !strings.Contains(logs.String(), "Reconciled 2 managed hosts entries") {
+	assertServiceHosts(t, path, "localhost", "extra", "web", "web.default")
+	if !strings.Contains(logs.String(), "Reconciled 3 managed hosts entries") {
 		t.Errorf("missing reconciled managed-entry count: %s", logs.String())
 	}
 	if !strings.Contains(logs.String(), "3 services") {
@@ -121,23 +174,25 @@ func TestIntegration_UpdateServicesHostsLifecycle(t *testing.T) {
 	if !bytes.Equal(before, after) {
 		t.Errorf("unchanged snapshot modified hosts:\nbefore: %q\nafter:  %q", before, after)
 	}
-	assertServiceHosts(t, path, "extra", "web")
+	assertServiceHosts(t, path, "extra", "web", "web.default")
 
 	// A delta replaces the namespace's Service set and removes stale managed rows.
 	logs.Reset()
 	c.UpdateServices(ctx, "default", []corev1.Service{svc("later", "10.96.0.3")})
-	assertServiceHosts(t, path, "localhost", "later", "extra")
+	assertServiceHosts(t, path, "localhost", "later", "later.default", "extra")
 	assertManagedHostAbsent(t, path, c.TunName, "web")
+	assertManagedHostAbsent(t, path, c.TunName, "web.default")
 	if len(c.Services) != 1 || c.Services[0].Name != "later" {
 		t.Fatalf("service set not replaced: %v", c.Services)
 	}
-	if !strings.Contains(logs.String(), "Reconciled 2 managed hosts entries") {
+	if !strings.Contains(logs.String(), "Reconciled 3 managed hosts entries") {
 		t.Errorf("delta reconciliation missing: %s", logs.String())
 	}
 	logs.Reset()
 	c.UpdateServices(ctx, "default", nil)
 	assertServiceHosts(t, path, "localhost", "extra")
 	assertManagedHostAbsent(t, path, c.TunName, "later")
+	assertManagedHostAbsent(t, path, c.TunName, "later.default")
 	if !strings.Contains(logs.String(), "Reconciled 1 managed hosts entries") {
 		t.Errorf("delete reconciliation did not report the managed ExtraDomain row: %s", logs.String())
 	}
@@ -375,7 +430,7 @@ func TestIntegrationUpdateServicesKeepsResolverServicesHostsOnly(t *testing.T) {
 	if _, err := c.AddServiceNameToHosts(ctx); err != nil {
 		t.Fatal(err)
 	}
-	assertServiceHosts(t, path, "details", "reviews")
+	assertServiceHosts(t, path, "details", "details.default", "reviews.other")
 
 	c.UpdateServices(ctx, "default", []corev1.Service{{
 		ObjectMeta: metav1.ObjectMeta{Name: "ratings", Namespace: "default"},
@@ -384,8 +439,9 @@ func TestIntegrationUpdateServicesKeepsResolverServicesHostsOnly(t *testing.T) {
 	if len(c.Services) != 1 || c.Services[0].Namespace != "default" || c.Services[0].Name != "ratings" {
 		t.Fatalf("hosts-only ResolverServices leaked into live Services: %+v", c.Services)
 	}
-	assertServiceHosts(t, path, "reviews", "ratings")
+	assertServiceHosts(t, path, "ratings", "ratings.default", "reviews.other")
 	assertManagedHostAbsent(t, path, c.TunName, "details")
+	assertManagedHostAbsent(t, path, c.TunName, "details.default")
 }
 
 func TestIntegrationUpdateServicesNamespaceIsolation(t *testing.T) {
@@ -400,19 +456,20 @@ func TestIntegrationUpdateServicesNamespaceIsolation(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"},
 		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.100"},
 	}})
-	assertServiceHosts(t, path, "kubevpn-traffic-manager", "details")
+	assertServiceHosts(t, path, "kubevpn-traffic-manager.kubevpn", "details", "details.default")
 
 	// An empty snapshot from kubevpn replaces only kubevpn. It must not erase default/details.
 	c.UpdateServices(ctx, "kubevpn", nil)
 	if len(c.Services) != 1 || c.Services[0].Namespace != "default" || c.Services[0].Name != "details" {
 		t.Fatalf("one namespace snapshot replaced the global Service set: %+v", c.Services)
 	}
-	assertServiceHosts(t, path, "details")
-	assertManagedHostAbsent(t, path, c.TunName, "kubevpn-traffic-manager")
+	assertServiceHosts(t, path, "details", "details.default")
+	assertManagedHostAbsent(t, path, c.TunName, "kubevpn-traffic-manager.kubevpn")
 }
 
 func TestIntegrationHostsPreferWorkloadNamespaceForDuplicateServiceNames(t *testing.T) {
 	c, path, ctx, _ := serviceHostsEnv(t)
+	c.WorkloadNamespace = "kubevpn"
 	c.Ns = []string{"kubevpn", "default"}
 	c.ResolverServices = []corev1.Service{
 		{ObjectMeta: metav1.ObjectMeta{Name: "details", Namespace: "default"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.100"}},
@@ -423,16 +480,17 @@ func TestIntegrationHostsPreferWorkloadNamespaceForDuplicateServiceNames(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Fatalf("duplicate short names must produce one hosts entry, got %d", n)
+	if n != 3 {
+		t.Fatalf("bare and qualified Service names must produce three hosts entries, got %d", n)
 	}
-	assertServiceHosts(t, path, "details")
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	if got := managedServiceHostIP(t, path, "details"); got != "10.96.0.50" {
+		t.Fatalf("bare details IP = %q, want 10.96.0.50", got)
 	}
-	if !strings.Contains(string(content), "10.96.0.50") || strings.Contains(string(content), "10.96.0.100") {
-		t.Fatalf("workload namespace must own the short-name hosts entry: %s", content)
+	if got := managedServiceHostIP(t, path, "details.kubevpn"); got != "10.96.0.50" {
+		t.Fatalf("details.kubevpn IP = %q, want 10.96.0.50", got)
+	}
+	if got := managedServiceHostIP(t, path, "details.default"); got != "10.96.0.100" {
+		t.Fatalf("details.default IP = %q, want 10.96.0.100", got)
 	}
 }
 
@@ -470,8 +528,8 @@ func TestIntegration_UpdateServicesHostsFailureRecovery(t *testing.T) {
 			c.writeHosts = write
 			logs.Reset()
 			c.UpdateServices(ctx, "default", services)
-			assertServiceHosts(t, path, "localhost", "web")
-			if !strings.Contains(logs.String(), "Reconciled 1 managed hosts entries") {
+			assertServiceHosts(t, path, "localhost", "web", "web.default")
+			if !strings.Contains(logs.String(), "Reconciled 2 managed hosts entries") {
 				t.Errorf("recovery success missing: %s", logs.String())
 			}
 		})
