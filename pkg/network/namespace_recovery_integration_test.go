@@ -3,6 +3,7 @@ package network
 import (
 	"bytes"
 	"context"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -104,6 +105,27 @@ func (m *namespaceStreamMonitor) activeStreams(namespace string) int {
 	return m.active[namespace]
 }
 
+func (m *namespaceStreamMonitor) singleActiveStream(namespace string) *namespaceStreamState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active[namespace] != 1 {
+		return nil
+	}
+	for state := range m.streams {
+		if state.active && state.namespace == namespace {
+			return state
+		}
+	}
+	return nil
+}
+
+func (m *namespaceStreamMonitor) streamActive(state *namespaceStreamState) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.streams[state]
+	return ok && state.active
+}
+
 func TestIntegrationNamespaceListRecovery(t *testing.T) {
 	clientset := fake.NewSimpleClientset(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubevpn", UID: "uid-manager"}},
@@ -171,6 +193,7 @@ func TestIntegrationNamespaceListRecovery(t *testing.T) {
 	if failed {
 		t.Fatal("namespace discovery remained degraded after recovery")
 	}
+	workers.Wait()
 	if runtime.GOOS != "windows" {
 		nm.startNamespaceWatchers(watchCtx, recoveredNamespaces, false)
 	}
@@ -283,15 +306,22 @@ func TestIntegrationNamespaceRecoveryDrainsNamespacePages(t *testing.T) {
 	if calls.Load() != 3 {
 		t.Fatalf("recovery did not drain exactly two successful pages after the initial failure: calls=%d", calls.Load())
 	}
+	workers.Wait()
 	nm.dns.mu.RLock()
-	_, watchingTarget := nm.dns.watchingNamespaces["z-target"]
+	watchingNamespaces := make(map[string]struct{}, len(nm.dns.watchingNamespaces))
+	for namespace := range nm.dns.watchingNamespaces {
+		watchingNamespaces[namespace] = struct{}{}
+	}
 	nm.dns.mu.RUnlock()
 	if runtime.GOOS == "windows" {
-		if watchingTarget {
-			t.Fatal("Windows recovery added a watcher for a later-page namespace")
+		wantWatchers := map[string]struct{}{"kubevpn": {}}
+		if !maps.Equal(watchingNamespaces, wantWatchers) {
+			t.Fatalf("Windows recovery changed the workload-only watcher registry: got %v, want %v", watchingNamespaces, wantWatchers)
 		}
-	} else if !watchingTarget {
-		t.Fatal("later-page namespace was published without a route watcher")
+	} else {
+		if _, watchingTarget := watchingNamespaces["z-target"]; !watchingTarget {
+			t.Fatal("later-page namespace was published without a route watcher")
+		}
 	}
 	recoveredCalls := calls.Load()
 	time.Sleep(50 * time.Millisecond)
@@ -413,7 +443,16 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 	}
 
 	// Preserve the real legacy {"":{}} diagnostic startup before allowing recovery.
-	for monitor.activeStreams("") != 1 || countService("default", "seed") != 1 {
+	var initialEmptyStream *namespaceStreamState
+	for {
+		streamReady := monitor.activeStreams("") == 1
+		if runtime.GOOS == "windows" {
+			initialEmptyStream = monitor.singleActiveStream("")
+			streamReady = initialEmptyStream != nil
+		}
+		if streamReady && countService("default", "seed") == 1 {
+			break
+		}
 		select {
 		case <-ctx.Done():
 			t.Fatal("initial empty-namespace diagnostic stream did not start")
@@ -444,7 +483,7 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 		recovered := !failed && slices.Equal(namespaces, want)
 		if runtime.GOOS == "windows" {
 			recovered = recovered && slices.Contains(search, "default.svc.cluster.local") && slices.Contains(search, "kubevpn.svc.cluster.local") &&
-				emptyStillRegistered && watchers == 1 && monitor.activeStreams("") == 1 &&
+				emptyStillRegistered && watchers == 1 && monitor.activeStreams("") == 1 && monitor.streamActive(initialEmptyStream) &&
 				monitor.activeStreams("default") == 0 && monitor.activeStreams("kubevpn") == 0
 		} else {
 			recovered = recovered && !emptyStillRegistered && watchers == len(want) &&
@@ -506,7 +545,7 @@ func TestIntegrationNamespaceRecoveryReplacesEmptyWorkload(t *testing.T) {
 				_, emptyRegistered := nm.dns.watchingNamespaces[""]
 				watchers := len(nm.dns.watchingNamespaces)
 				nm.dns.mu.RUnlock()
-				if emptyRegistered && watchers == 1 && monitor.activeStreams("") == 1 &&
+				if emptyRegistered && watchers == 1 && monitor.activeStreams("") == 1 && monitor.streamActive(initialEmptyStream) &&
 					monitor.activeStreams("default") == 0 && monitor.activeStreams("kubevpn") == 0 {
 					break
 				}
