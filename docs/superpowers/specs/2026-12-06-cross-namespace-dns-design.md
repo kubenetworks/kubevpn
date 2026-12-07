@@ -1,5 +1,12 @@
 # Cross-Namespace Service DNS Reliability Design
 
+> **Superseded on 2026-12-07:** The all-namespace bare-name/search design below was
+> reviewed and rejected. The implemented contract is workload-only bare names and
+> explicit namespace-qualified cross-namespace names; see
+> `docs/19-dns-resolution.md` and
+> `docs/superpowers/plans/2026-12-07-workload-namespace-dns.md`.
+> The remainder is retained only as historical analysis, not implementation guidance.
+
 ## 1. Problem and evidence
 
 A central connection explicitly using `--namespace kubevpn` must resolve the short name

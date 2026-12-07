@@ -123,6 +123,11 @@ on the client** (see below).
   successful enumeration; there is no steady-state polling and namespace enumeration is not
   moved into the manager.
 
+Recovered namespace discovery still does not expand DNS search suffixes beyond the
+WorkloadNamespace or create bare-name hosts aliases in other namespaces. Discovered Services
+outside the WorkloadNamespace receive only namespace-qualified hosts rows. The authoritative
+resolution policy is [19-dns-resolution.md](19-dns-resolution.md) section 6.
+
 ## Stays on the client (non-goals)
 
 TUN device + local gvisor stack, local route table writes, `/etc/hosts`/resolver writes,
@@ -167,7 +172,7 @@ Implemented (unit-tested, additive, degrade-safe) — **pending CI minikube e2e*
 - **C2**: `TunConfigServer.WarmClusterDNSCache` (`pkg/xds/tun_config_dns.go`) publishes the
   manager pod's `/etc/resolv.conf` to `CLUSTER_DNS_RESOLV`; `util.GetDNSServiceIPFromPod`
   reads that key first and falls back to `exec`. Namespace enumeration stays on the client,
-  with initial-failure-only retry and Service-only search suffix expansion.
+  with initial-failure-only retry and WorkloadNamespace-only search-domain scoping.
   Timing: **both** the CIDR and DNS warm-ups run **synchronously in `xds.Main` before the
   server serves** (bounded 10s / 5s), so both caches are present before the first client
   connects (no fallback race). Both are cheap now — no probe pod / no exec, just a few API

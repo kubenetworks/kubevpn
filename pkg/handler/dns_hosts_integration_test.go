@@ -4,6 +4,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"runtime"
@@ -14,7 +15,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 )
 
-func requireServiceHostsRecord(t *testing.T, serviceIP string, dumpFailureDiagnostics func()) {
+func requireServiceHostsRecord(t *testing.T, serviceIP, domain string, dumpFailureDiagnostics func()) {
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		return
@@ -26,7 +27,7 @@ func requireServiceHostsRecord(t *testing.T, serviceIP string, dumpFailureDiagno
 		if err == nil {
 			for _, line := range strings.Split(string(content), "\n") {
 				fields := strings.Fields(line)
-				if strings.Contains(line, config.HostsKeyword) && len(fields) >= 2 && fields[0] == serviceIP && fields[1] == "details" {
+				if strings.Contains(line, config.HostsKeyword) && len(fields) >= 2 && fields[0] == serviceIP && fields[1] == domain {
 					return
 				}
 			}
@@ -37,7 +38,7 @@ func requireServiceHostsRecord(t *testing.T, serviceIP string, dumpFailureDiagno
 			if dumpFailureDiagnostics != nil {
 				dumpFailureDiagnostics()
 			}
-			t.Fatalf("missing KubeVPN hosts record for details -> %s: %v", serviceIP, ctx.Err())
+			t.Fatalf("missing KubeVPN hosts record for %s -> %s: %v", domain, serviceIP, ctx.Err())
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -64,6 +65,25 @@ func dumpDNSResolverDiagnostics(t *testing.T) {
 }
 
 func shortDomainEndpoint(t *testing.T, serviceIP string, dumpFailureDiagnostics func()) string {
-	requireServiceHostsRecord(t, serviceIP, dumpFailureDiagnostics)
+	requireServiceHostsRecord(t, serviceIP, "details", dumpFailureDiagnostics)
 	return "http://details:9080/health"
+}
+
+func activeWorkloadNamespace(t *testing.T) string {
+	t.Helper()
+	output, err := exec.Command("kubevpn", "status", "-o", "json").Output()
+	if err != nil {
+		t.Fatalf("read active workload namespace: %v", err)
+	}
+	var statuses connStatus
+	if err := json.Unmarshal(output, &statuses); err != nil {
+		t.Fatalf("decode status while reading workload namespace: %v", err)
+	}
+	for _, connection := range statuses.List {
+		if connection != nil && connection.Status == "connected" {
+			return connection.Namespace
+		}
+	}
+	t.Fatal("no connected session while checking bare-name namespace")
+	return ""
 }

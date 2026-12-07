@@ -13,9 +13,9 @@ The DNS package (`pkg/dns`) configures the local machine's DNS to resolve Kubern
 > bare-short-name mapping; resolver configuration serves qualified names and fallback
 > resolution, but search-domain success alone is not evidence that the Linux/macOS
 > bare-name hosts contract is satisfied. Windows retains only its workload-namespace
-> watcher, so cross-namespace short names rely on extended search domains and cluster DNS
-> rather than a cross-namespace hosts guarantee. If server discovery is unavailable, newly
-> pushed short-name hosts entries are absent.
+> watcher and uses the same WorkloadNamespace-only search policy; cross-namespace access
+> uses explicit namespace-qualified names. If server discovery is unavailable, newly
+> pushed Service hosts entries are absent.
 
 ## 2. Architecture
 
@@ -142,8 +142,9 @@ For service short-name resolution (e.g., `curl my-svc:8080`), KubeVPN adds entri
 
 ### Entry Management
 
-- **Reconciliation**: `reconcileHosts()` builds the complete managed set from ExtraDomain entries plus selected Service ClusterIPs, replacing only the current TUN's rows on every snapshot/delta. Updates and deletions therefore remove stale addresses. An ExternalName resolution error aborts that reconciliation with the real error, preserving the complete previous managed file/cache state; a later snapshot or reconnect resolves and retries it.
-- **Preservation**: unrelated user-managed hosts rows and KubeVPN rows owned by other TUN devices are retained. ExtraDomain entries remain managed until explicitly changed. Duplicate Service short names still select the highest-priority namespace in `Ns`.
+- **Reconciliation**: `reconcileHosts()` builds the complete managed set from ExtraDomain entries plus selected Service ClusterIPs, replacing only the current TUN's rows on every snapshot/delta. Updates and deletions therefore remove stale addresses. Exact-entry deduplication covers both bare and qualified rows. An ExternalName resolution error aborts that reconciliation with the real error, preserving the complete previous managed file/cache state; a later snapshot or reconnect resolves and retries it.
+- **Preservation**: unrelated user-managed hosts rows and KubeVPN rows owned by other TUN devices are retained. ExtraDomain entries remain managed until explicitly changed.
+- **Namespace policy**: `WorkloadNamespace` is immutable for the connection and is the sole source of bare Service aliases. `Ns` is discovery state, not short-name priority; Services discovered outside `WorkloadNamespace` produce only namespace-qualified rows.
 - **Discovery**: per-namespace traffic-manager gRPC watchers feed full Service sets to `UpdateServices`; no client-side Service informer remains. Repeating an unchanged snapshot performs no write and emits no successful-write log.
 - **Cleanup**: `CleanupHosts()` removes all lines containing the KubeVPN marker keyword. Filtering uses the same non-creating, short-write/close-checked full-file writer as reconciliation, including when the file disappears between read and replacement.
 
@@ -151,34 +152,27 @@ For service short-name resolution (e.g., `curl my-svc:8080`), KubeVPN adds entri
 
 `withHostsFileLockAt()` uses `flock(LOCK_EX)` on Unix (`dns_lock_unix.go`) or a global named Mutex on Windows (`dns_lock_windows.go`, via `windows.CreateMutex`/`WaitForSingleObject`) to prevent concurrent writes from multiple KubeVPN instances. Reconciliation holds that lock across the entire read/filter/truncate/write sequence, not just the final write, and opens an existing file without `O_CREATE` so a missing or concurrently deleted hosts file is never recreated. If the lock cannot be acquired, `fn` runs unlocked as a best-effort fallback (single-instance usage stays correct) on both platforms.
 
-## 6. Cross-Namespace Short Name Resolution
+## 6. Workload-Namespace and Explicit Cross-Namespace Resolution
 
-When connecting to a Kubernetes cluster in one namespace (e.g., `kubevpn`) but proxying workloads in other namespaces (e.g., `default`), KubeVPN automatically enables short-name resolution across all namespaces.
+Bare Service names follow Kubernetes namespace semantics: they belong only to the
+connection's WorkloadNamespace. For example, with WorkloadNamespace `kubevpn`,
+`details` means only `details.kubevpn.svc.cluster.local`; it never falls through to
+`default/details`, including after `kubevpn/details` is deleted.
 
-### How it works:
+Only the WorkloadNamespace Service suffix is retained in DNS search domains. Inherited
+namespace-specific Service suffixes are removed, and discovery of additional namespaces
+does not expand this list during initial setup or recovery.
 
-1. **Extended search domains**: The DNS configuration includes not just the workload namespace, but also all other namespaces in the cluster. Expansion adds **only Kubernetes Service suffixes** (`<namespace>.svc.cluster.local`, or the cluster's discovered `svc.*` equivalent); it does not generate `<namespace>.cluster.local`, bare-local, or cloud-derived domains. For example:
-   - Original search domains: `["kubevpn.svc.cluster.local", "svc.cluster.local"]`
-   - Extended search domains: `["kubevpn.svc.cluster.local", "svc.cluster.local", "default.svc.cluster.local", "test.svc.cluster.local"]`
+For Linux/macOS hosts reconciliation, a Service in WorkloadNamespace produces both
+`details` and `details.kubevpn` rows. A discovered Service in another namespace
+produces only a qualified row such as `details.default`. Namespace-qualified names
+therefore remain available without creating ambiguous global bare-name aliases.
 
-2. **Short-name resolution flow**:
-   - User runs `curl reviews` (short name)
-   - System resolver tries `reviews.kubevpn.svc.cluster.local` (connect namespace)
-   - If not found, tries `reviews.default.svc.cluster.local` (proxied namespace)
-   - Eventually resolves to the correct service in the proxied namespace
-
-3. **Platform support**: This works on all platforms (Linux/macOS/Windows) through the platform-specific DNS setup:
-   - **Linux**: systemd-resolved or tailscale library with extended search domains. Recovery reuses the existing library configurator, while resolvectl replaces the complete per-link domain list.
-   - **macOS**: `/etc/resolver` files plus extended search domains
-   - **Windows**: LUID API with extended search domains; route discovery retains its single workload-namespace watcher
-
-4. **Initial discovery recovery**: Namespace enumeration remains client-owned and drains every List continuation page as one workload-first, duplicate/empty-filtered enumeration; any page error retains the workload-only fallback. If the initial Namespace List fails, connection setup continues with the workload namespace and starts one bounded-backoff recovery worker. A successful later enumeration applies the recovered namespace priority, hosts, scoped search configuration, and platform DNS as one transaction: candidate state is published only after every step succeeds. On failure, the last fully applied Ns/search/hosts state remains published; rollback restores an exact snapshot of the previous desired managed entries without re-resolving Services, then restores cached `Hosts` and previous platform DNS, and rollback errors are joined with the original error. Runtime remains degraded and retries until the complete update succeeds, then starts only watchers that are not already running. Empty workload values are retained only for the legacy uninitialized startup diagnostic; successful recovery independently cancels and joins that diagnostic stream, removes its registry entry, and clears its Service bucket through ordinary reconciliation before starting recovered watchers. Recovered watchers belong to the session context, not the short-lived retry worker. The worker exits after successful recovery—there is no permanent namespace polling—and cancellation joins it with the other transport workers. Windows updates its DNS configuration after recovery but retains its existing single watcher.
-
-Darwin hosts-only seeds distributed by an initial all-namespace diagnostic snapshot are reconciled with the recovered namespace policy inside the same candidate transaction. The candidate clones `hostsOnlyServiceSets`, or initializes it from ResolverServices when no Service snapshot has initialized the maps, then prunes buckets absent from the successful enumeration and retains buckets for selected namespaces still awaiting their first live snapshot. A non-nil initialized pruned map (possibly empty) is published only after hosts and platform setup both succeed; failure leaves the live map unchanged, including its prior nil state. A later first live snapshot initializes only live `serviceSets` and cannot overwrite or reseed that published map. Live `serviceSets`, `Config.Services`, and `ResolverServices` are not mutated by namespace publication, and ResolverServices never enters resolver generation.
-
-### Hosts file bare-name guarantee (Linux/macOS):
-
-On Linux/macOS, KubeVPN receives Service records from the traffic manager through the `WatchNamespaceRoutes` gRPC stream and reconciles them in `/etc/hosts`; this managed row is the authoritative guarantee for a bare Service short name. Resolver/search configuration handles qualified names and provides fallback resolution, not a substitute for that hosts record. macOS also seeds initial records through client-side per-namespace Service Lists. If multiple namespaces contain the same Service name, hosts generation writes only the highest-priority namespace in `Ns`; the workload namespace is first, matching search-domain precedence. Every subsequent snapshot or delta reconciles the managed set, replacing the row when its address or owning namespace changes and removing it when the Service disappears. Windows retains only its workload-namespace watcher and therefore has no equivalent cross-namespace hosts guarantee; short names outside that namespace use the extended-search/cluster-DNS fallback.
+Use `details.default`, `details.default.svc`, or
+`details.default.svc.cluster.local` to access another namespace explicitly. The
+fully qualified form is preferred when resolution must be independent of local
+search-domain behavior. Windows retains its single WorkloadNamespace watcher and
+uses the same WorkloadNamespace-only search policy.
 
 ## 7. Related Files
 

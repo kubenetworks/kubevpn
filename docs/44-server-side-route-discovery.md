@@ -83,6 +83,11 @@ user-managed rows, and rows owned by other TUN devices are preserved. The full h
 read/filter/truncate/write sequence holds the existing path-aware inter-process lock, never
 creates a missing hosts file, and skips both the write and success log for an unchanged snapshot.
 
+Discovery supplies Service facts; it does not define short-name policy. Additional discovered
+namespaces do not add DNS search suffixes or global bare-name hosts aliases. Only the
+WorkloadNamespace receives bare-name rows, while other namespaces receive namespace-qualified
+rows. See [19-dns-resolution.md](19-dns-resolution.md) section 6 for the resolution contract.
+
 ### Connection deadlines and diagnostics
 
 The route watcher starts **after** TUN IP allocation and DNS setup. A `Forwarded ports`
@@ -143,9 +148,10 @@ permissions or restored API access take effect without reconnecting the whole VP
 are not retained, even when an older client parks on a disabled response instead of retrying.
 A healthy subscription still uses snapshot/delta updates rather than periodic reconnection.
 
-Without discovery, per-pod catch-all routes and new short-name hosts entries are absent. There
-is **no client-side fallback informer**. The existing old-manager `Unimplemented` compatibility
-handling is unchanged by this initialization repair.
+Without discovery, per-pod catch-all routes and new WorkloadNamespace bare-name or
+namespace-qualified Service hosts entries are absent. There is **no client-side fallback
+informer**. The existing old-manager `Unimplemented` compatibility handling is unchanged by
+this initialization repair.
 
 ## 3. RBAC
 
