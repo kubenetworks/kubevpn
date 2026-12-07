@@ -107,6 +107,47 @@ func TestProcessReferenceHelperProcess(t *testing.T) {
 	}
 }
 
+func TestProcessReferenceLiveExitedChild(t *testing.T) {
+	command := exec.Command(os.Args[0], "-test.run=^TestProcessReferenceHelperProcess$")
+	command.Env = append(os.Environ(), "KUBEVPN_PROCESS_REFERENCE_HELPER=1")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	record := processReferenceRecord{PID: command.Process.Pid, StartTime: finalReviewProcessStart(t, command.Process.Pid)}
+	if err := command.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	live, err := processReferenceLive(record)
+	if err != nil {
+		t.Fatalf("exited child identity returned an error: %v", err)
+	}
+	if live {
+		t.Fatalf("exited child identity is live: %+v", record)
+	}
+}
+
+func TestProcessReferenceNotRunningError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "gopsutil sentinel", err: process.ErrorProcessNotRunning, want: true},
+		{name: "missing process", err: os.ErrNotExist, want: true},
+		{name: "missing proc stat", err: &os.PathError{Op: "open", Path: "/proc/123/stat", Err: os.ErrNotExist}, want: true},
+		{name: "permission denied", err: &os.PathError{Op: "open", Path: "/proc/123/stat", Err: os.ErrPermission}, want: false},
+		{name: "malformed identity", err: errors.New("insufficient process identity data"), want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := processReferenceNotRunning(test.err); got != test.want {
+				t.Fatalf("processReferenceNotRunning(%v)=%t, want %t", test.err, got, test.want)
+			}
+		})
+	}
+}
+
 func TestFinalReviewProcessReferencesValidateIdentityAndLiveness(t *testing.T) {
 	dir := t.TempDir()
 	activeID := uuid.NewString()
