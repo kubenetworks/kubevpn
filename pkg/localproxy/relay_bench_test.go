@@ -151,16 +151,40 @@ func TestProxyBenchSinkCleanupClosesAcceptedConnections(t *testing.T) {
 	// The client remains open. Sink cleanup must close the accepted server side.
 }
 
-func startProxyBenchServer(b *testing.B, protocol string, connector Connector) string {
-	b.Helper()
+func (s *proxyBenchSink) connectionCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.connections)
+}
+
+type proxyBenchServer struct {
+	addr     string
+	listener net.Listener
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopOnce sync.Once
+}
+
+func (s *proxyBenchServer) Stop() {
+	s.stopOnce.Do(func() {
+		s.cancel()
+		_ = s.listener.Close()
+		<-s.done
+	})
+}
+
+func startProxyBenchServer(tb testing.TB, protocol string, connector Connector) *proxyBenchServer {
+	tb.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
+	server := &proxyBenchServer{
+		addr: ln.Addr().String(), listener: ln, cancel: cancel, done: make(chan struct{}),
+	}
 	go func() {
-		defer close(done)
+		defer close(server.done)
 		switch protocol {
 		case "socks5":
 			_ = serveSOCKS5(ctx, ln, connector)
@@ -170,12 +194,8 @@ func startProxyBenchServer(b *testing.B, protocol string, connector Connector) s
 			panic("unknown benchmark protocol " + protocol)
 		}
 	}()
-	b.Cleanup(func() {
-		cancel()
-		_ = ln.Close()
-		<-done
-	})
-	return ln.Addr().String()
+	tb.Cleanup(server.Stop)
+	return server
 }
 
 type proxyBenchDialer struct{}
@@ -289,6 +309,118 @@ func TestDialProxyBenchHandshakeTimeout(t *testing.T) {
 	}
 }
 
+func waitProxyBenchSinkConnections(sink *proxyBenchSink, want int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if sink.connectionCount() == want {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return sink.connectionCount() == want
+}
+
+func newProxyBenchActiveConnection(t *testing.T, protocol string) (net.Conn, *proxyBenchSink, *proxyBenchServer) {
+	t.Helper()
+	sink := newProxyBenchSink(t, false)
+	server := startProxyBenchServer(t, protocol, proxyBenchConnector{addr: sink.addr})
+	conn, err := dialProxyBench(protocol, server.addr, "service.default.svc.cluster.local:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err = conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err = writeProxyBenchAll(conn, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for sink.received.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if sink.received.Load() != 1 {
+		t.Fatalf("sink received %d bytes, expected 1", sink.received.Load())
+	}
+	return conn, sink, server
+}
+
+func TestProxyOutRelayHalfClose(t *testing.T) {
+	for _, protocol := range []string{"socks5", "http-connect"} {
+		t.Run(protocol, func(t *testing.T) {
+			sink := newProxyBenchSink(t, true)
+			server := startProxyBenchServer(t, protocol, proxyBenchConnector{addr: sink.addr})
+			conn, err := dialProxyBench(protocol, server.addr, "service.default.svc.cluster.local:80")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err = conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			payload := []byte("half-close preserves the response")
+			if err = writeProxyBenchAll(conn, payload); err != nil {
+				t.Fatal(err)
+			}
+			tcpConn, ok := conn.(*net.TCPConn)
+			if !ok {
+				t.Fatalf("client connection has type %T, expected *net.TCPConn", conn)
+			}
+			if err = tcpConn.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			response, err := io.ReadAll(conn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(response) != string(payload) {
+				t.Fatalf("response %q, expected %q", response, payload)
+			}
+			if !waitProxyBenchSinkConnections(sink, 0, time.Second) {
+				t.Fatalf("half-close left %d destination connections", sink.connectionCount())
+			}
+		})
+	}
+}
+
+func TestProxyOutConnectFailure(t *testing.T) {
+	targetListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetAddr := targetListener.Addr().String()
+	if err = targetListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, protocol := range []string{"socks5", "http-connect"} {
+		t.Run(protocol, func(t *testing.T) {
+			server := startProxyBenchServer(t, protocol, NewHostConnector())
+			conn, err := dialProxyBench(protocol, server.addr, targetAddr)
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatal("destination connect failure returned an open proxied connection")
+			}
+			if err == nil {
+				t.Fatal("expected destination connect failure")
+			}
+		})
+	}
+}
+
+func TestProxyOutWorkersTerminateAfterClientClose(t *testing.T) {
+	for _, protocol := range []string{"socks5", "http-connect"} {
+		t.Run(protocol, func(t *testing.T) {
+			conn, sink, _ := newProxyBenchActiveConnection(t, protocol)
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !waitProxyBenchSinkConnections(sink, 0, time.Second) {
+				t.Fatalf("client close left %d destination connections and relay workers", sink.connectionCount())
+			}
+		})
+	}
+}
+
 func writeProxyBenchAll(w io.Writer, p []byte) error {
 	for len(p) > 0 {
 		n, err := w.Write(p)
@@ -319,7 +451,7 @@ func BenchmarkProxyOutThroughput(b *testing.B) {
 						connector = proxyBenchConnector{addr: sink.addr}
 						target = "service.default.svc.cluster.local:80"
 					}
-					proxyAddr := startProxyBenchServer(b, protocol, connector)
+					proxyAddr := startProxyBenchServer(b, protocol, connector).addr
 
 					conns := make([]net.Conn, flows)
 					defer func() {
@@ -393,7 +525,7 @@ func BenchmarkProxyOutConnect(b *testing.B) {
 					connector = proxyBenchConnector{addr: sink.addr}
 					target = "service.default.svc.cluster.local:80"
 				}
-				proxyAddr := startProxyBenchServer(b, protocol, connector)
+				proxyAddr := startProxyBenchServer(b, protocol, connector).addr
 				payload := make([]byte, 64)
 				latencies := make([]time.Duration, b.N)
 				b.SetBytes(64)

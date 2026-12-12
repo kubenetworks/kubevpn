@@ -74,7 +74,9 @@ Run:
 go test ./pkg/localproxy -count=1
 ```
 
-Expected: `PASS`, including `TestProxyBenchSinkCleanupClosesAcceptedConnections`, which keeps the client open and fails if a watchdog client close is needed to release sink cleanup; `TestProxyOutE2ECase` may skip only because its explicit real-cluster environment gate is unset.
+Expected: `PASS`, including `TestProxyBenchSinkCleanupClosesAcceptedConnections`, real-listener half-close/connect-failure/client-close worker termination, and bounded handshake coverage; `TestProxyOutE2ECase` may skip only because its explicit real-cluster environment gate is unset.
+
+**Lifecycle authorization boundary:** `TestProxyOutRelayCancellationStopsWorkers` was characterized against both real protocols and failed: listener cancellation leaves one destination connection and relay worker in each protocol. The unmodified failing fixture and output are preserved as `.superpowers/sdd/relay_cancellation_red_fixture.go.txt` and `.superpowers/sdd/final-rereview-red-relay-lifecycle.txt`. Do not silently drop this gate, mark it skipped, or modify production relay/server code under this measurement plan. Cancellation/worker cleanup remains **BLOCKED** pending a separately authorized production fix; the checked-in passing tests do not claim cancellation coverage.
 
 - [ ] **Step 4: Commit the benchmark fixture**
 
