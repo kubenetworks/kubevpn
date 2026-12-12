@@ -28,27 +28,46 @@ func (c proxyBenchConnector) Connect(ctx context.Context, _ string, _ int) (net.
 }
 
 type proxyBenchSink struct {
-	addr     string
-	listener net.Listener
-	echo     bool
-	received atomic.Int64
-	wg       sync.WaitGroup
+	addr        string
+	listener    net.Listener
+	echo        bool
+	received    atomic.Int64
+	wg          sync.WaitGroup
+	closeOnce   sync.Once
+	mu          sync.Mutex
+	connections map[net.Conn]struct{}
+	closed      bool
 }
 
-func newProxyBenchSink(b *testing.B, echo bool) *proxyBenchSink {
-	b.Helper()
+func newProxyBenchSink(tb testing.TB, echo bool) *proxyBenchSink {
+	tb.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
-	s := &proxyBenchSink{addr: ln.Addr().String(), listener: ln, echo: echo}
+	s := &proxyBenchSink{
+		addr:        ln.Addr().String(),
+		listener:    ln,
+		echo:        echo,
+		connections: make(map[net.Conn]struct{}),
+	}
 	s.wg.Add(1)
 	go s.accept()
-	b.Cleanup(func() {
-		_ = ln.Close()
-		s.wg.Wait()
-	})
+	tb.Cleanup(s.Close)
 	return s
+}
+
+func (s *proxyBenchSink) Close() {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.closed = true
+		_ = s.listener.Close()
+		for conn := range s.connections {
+			_ = conn.Close()
+		}
+	})
+	s.wg.Wait()
 }
 
 func (s *proxyBenchSink) accept() {
@@ -58,10 +77,23 @@ func (s *proxyBenchSink) accept() {
 		if err != nil {
 			return
 		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		s.connections[conn] = struct{}{}
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
-			defer conn.Close()
+			defer func() {
+				_ = conn.Close()
+				s.mu.Lock()
+				delete(s.connections, conn)
+				s.mu.Unlock()
+			}()
 			buf := make([]byte, proxyBenchChunkSize)
 			for {
 				n, readErr := conn.Read(buf)
@@ -77,6 +109,46 @@ func (s *proxyBenchSink) accept() {
 			}
 		}()
 	}
+}
+
+func TestProxyBenchSinkCleanupClosesAcceptedConnections(t *testing.T) {
+	var client net.Conn
+	var watchdog *time.Timer
+	var watchdogFired atomic.Bool
+	t.Cleanup(func() {
+		if watchdog != nil {
+			watchdog.Stop()
+		}
+		if client != nil {
+			_ = client.Close()
+		}
+		if watchdogFired.Load() {
+			t.Error("sink cleanup required the client watchdog to unblock")
+		}
+	})
+
+	sink := newProxyBenchSink(t, false)
+	conn, err := net.DialTimeout("tcp", sink.addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client = conn
+	watchdog = time.AfterFunc(time.Second, func() {
+		watchdogFired.Store(true)
+		_ = conn.Close()
+	})
+
+	if err = writeProxyBenchAll(conn, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for sink.received.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := sink.received.Load(); got != 1 {
+		t.Fatalf("sink received %d bytes, expected 1", got)
+	}
+	// The client remains open. Sink cleanup must close the accepted server side.
 }
 
 func startProxyBenchServer(b *testing.B, protocol string, connector Connector) string {
