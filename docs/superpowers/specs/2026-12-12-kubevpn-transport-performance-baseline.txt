@@ -1,0 +1,84 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/wencaiwulue/kubevpn/v2/pkg/tunnel
+cpu: Apple M1 Pro
+BenchmarkClientDataPath/size=64/burst=1-10         	   78241	     27857 ns/op	   2.30 MB/s	         1.000 frames/op	   67749 B/op	       4 allocs/op
+BenchmarkClientDataPath/size=64/burst=1-10         	   15386	    142287 ns/op	   0.45 MB/s	         1.000 frames/op	   67469 B/op	       4 allocs/op
+BenchmarkClientDataPath/size=64/burst=1-10         	   34527	     68128 ns/op	   0.94 MB/s	         1.000 frames/op	   67552 B/op	       4 allocs/op
+BenchmarkClientDataPath/size=64/burst=32-10        	    7416	    674579 ns/op	   3.04 MB/s	        32.00 frames/op	 2133845 B/op	     105 allocs/op
+BenchmarkClientDataPath/size=64/burst=32-10        	    3001	    716628 ns/op	   2.86 MB/s	        32.00 frames/op	 2135911 B/op	     105 allocs/op
+BenchmarkClientDataPath/size=64/burst=32-10        	    3160	    719224 ns/op	   2.85 MB/s	        32.00 frames/op	 2131769 B/op	     105 allocs/op
+BenchmarkClientDataPath/size=1415/burst=1-10       	   69463	     34346 ns/op	  41.20 MB/s	         1.000 frames/op	   67493 B/op	       4 allocs/op
+BenchmarkClientDataPath/size=1415/burst=1-10       	   71502	     33476 ns/op	  42.27 MB/s	         1.000 frames/op	   67525 B/op	       4 allocs/op
+BenchmarkClientDataPath/size=1415/burst=1-10       	   80310	     31686 ns/op	  44.66 MB/s	         1.000 frames/op	   67465 B/op	       4 allocs/op
+BenchmarkClientDataPath/size=1415/burst=32-10      	    7870	    550926 ns/op	  82.19 MB/s	        32.00 frames/op	 2131889 B/op	     105 allocs/op
+BenchmarkClientDataPath/size=1415/burst=32-10      	    4557	    500581 ns/op	  90.45 MB/s	        32.00 frames/op	 2133248 B/op	     105 allocs/op
+BenchmarkClientDataPath/size=1415/burst=32-10      	    5181	    489746 ns/op	  92.46 MB/s	        32.00 frames/op	 2126152 B/op	     105 allocs/op
+BenchmarkClientDataPath/size=65533/burst=1-10      	   47990	     45345 ns/op	1445.21 MB/s	         1.000 frames/op	   67508 B/op	       4 allocs/op
+BenchmarkClientDataPath/size=65533/burst=1-10      	   55036	     49157 ns/op	1333.14 MB/s	         1.000 frames/op	   67542 B/op	       4 allocs/op
+BenchmarkClientDataPath/size=65533/burst=1-10      	   55344	     44165 ns/op	1483.82 MB/s	         1.000 frames/op	   67615 B/op	       4 allocs/op
+BenchmarkClientDataPath/size=65533/burst=32-10     	    2451	    930051 ns/op	2254.77 MB/s	        32.00 frames/op	 2129356 B/op	     137 allocs/op
+BenchmarkClientDataPath/size=65533/burst=32-10     	    2187	   1225161 ns/op	1711.66 MB/s	        32.00 frames/op	 2127659 B/op	     137 allocs/op
+BenchmarkClientDataPath/size=65533/burst=32-10     	    2034	   1311931 ns/op	1598.45 MB/s	        32.00 frames/op	 2126340 B/op	     137 allocs/op
+BenchmarkCrossClientMixedModes/rawTCP/stats=off-10 	     558	   9011641 ns/op	       155.7 bulk-MB/s	     21221 request-p95-us	     37838 request-p99-us	 4187031 B/op	   21162 allocs/op
+BenchmarkCrossClientMixedModes/rawTCP/stats=off-10 	     288	   8539066 ns/op	       150.5 bulk-MB/s	     15311 request-p95-us	     29099 request-p99-us	 3850852 B/op	   20557 allocs/op
+BenchmarkCrossClientMixedModes/rawTCP/stats=off-10 	     367	  16142167 ns/op	       165.8 bulk-MB/s	     31988 request-p95-us	     46433 request-p99-us	 7981629 B/op	   40916 allocs/op
+BenchmarkCrossClientMixedModes/rawTCP/stats=on-10  	     471	  12010314 ns/op	       140.8 bulk-MB/s	     25820 request-p95-us	     43158 request-p99-us	 5077248 B/op	   26590 allocs/op
+BenchmarkCrossClientMixedModes/rawTCP/stats=on-10  	     441	   8614753 ns/op	       131.0 bulk-MB/s	     19135 request-p95-us	     28882 request-p99-us	 3469195 B/op	   18355 allocs/op
+BenchmarkCrossClientMixedModes/rawTCP/stats=on-10  	     312	   8507661 ns/op	       128.4 bulk-MB/s	     15011 request-p95-us	     41043 request-p99-us	 3329035 B/op	   17747 allocs/op
+BenchmarkCrossClientMixedModes/TLS/stats=off-10    	     952	   5291315 ns/op	       165.5 bulk-MB/s	     11341 request-p95-us	     25412 request-p99-us	 2603162 B/op	   13189 allocs/op
+BenchmarkCrossClientMixedModes/TLS/stats=off-10    	     464	   7022014 ns/op	       189.0 bulk-MB/s	     14583 request-p95-us	     25735 request-p99-us	 3967612 B/op	   19616 allocs/op
+BenchmarkCrossClientMixedModes/TLS/stats=off-10    	     505	   5658379 ns/op	       185.3 bulk-MB/s	     11225 request-p95-us	     23711 request-p99-us	 3078126 B/op	   15511 allocs/op
+BenchmarkCrossClientMixedModes/TLS/stats=on-10     	     613	   8589417 ns/op	       187.2 bulk-MB/s	     18650 request-p95-us	     33850 request-p99-us	 4754238 B/op	   23680 allocs/op
+BenchmarkCrossClientMixedModes/TLS/stats=on-10     	     680	   6893377 ns/op	       204.5 bulk-MB/s	     13489 request-p95-us	     24112 request-p99-us	 4169151 B/op	   21078 allocs/op
+BenchmarkCrossClientMixedModes/TLS/stats=on-10     	     802	   8998495 ns/op	       208.3 bulk-MB/s	     16676 request-p95-us	     30686 request-p99-us	 5567946 B/op	   28277 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/crossclient/flows=1-10         	   10974	    245348 ns/op	 133.56 MB/s	  105407 B/op	     508 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/crossclient/flows=1-10         	   10000	    250336 ns/op	 130.90 MB/s	  100742 B/op	     506 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/crossclient/flows=1-10         	   10000	    225799 ns/op	 145.12 MB/s	  101796 B/op	     522 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/crossclient/flows=8-10         	   10000	    208196 ns/op	 157.39 MB/s	   99417 B/op	     521 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/crossclient/flows=8-10         	   10915	    207375 ns/op	 158.01 MB/s	  101029 B/op	     548 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/crossclient/flows=8-10         	   10000	    238944 ns/op	 137.14 MB/s	  100296 B/op	     525 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/cluster/flows=1-10             	   10000	    202181 ns/op	 162.07 MB/s	   98844 B/op	     382 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/cluster/flows=1-10             	   10000	    214203 ns/op	 152.98 MB/s	  103150 B/op	     381 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/cluster/flows=1-10             	   10000	    225952 ns/op	 145.02 MB/s	  103912 B/op	     386 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/cluster/flows=8-10             	   10000	    202088 ns/op	 162.15 MB/s	   98728 B/op	     388 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/cluster/flows=8-10             	   12765	    190373 ns/op	 172.13 MB/s	   98169 B/op	     382 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=off/cluster/flows=8-10             	   12920	    224353 ns/op	 146.06 MB/s	   97191 B/op	     393 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/crossclient/flows=1-10          	   10239	    264404 ns/op	 123.93 MB/s	  103873 B/op	     520 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/crossclient/flows=1-10          	    8834	    233551 ns/op	 140.30 MB/s	  101190 B/op	     522 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/crossclient/flows=1-10          	   12038	    225546 ns/op	 145.28 MB/s	  100441 B/op	     509 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/crossclient/flows=8-10          	   10000	    235376 ns/op	 139.22 MB/s	  101024 B/op	     521 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/crossclient/flows=8-10          	   10532	    223517 ns/op	 146.60 MB/s	   98306 B/op	     534 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/crossclient/flows=8-10          	   10209	    223020 ns/op	 146.93 MB/s	   99368 B/op	     562 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/cluster/flows=1-10              	   10000	    200674 ns/op	 163.29 MB/s	  100296 B/op	     385 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/cluster/flows=1-10              	   12110	    203550 ns/op	 160.98 MB/s	   97239 B/op	     435 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/cluster/flows=1-10              	   11805	    203287 ns/op	 161.19 MB/s	   97619 B/op	     435 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/cluster/flows=8-10              	   10742	    214514 ns/op	 152.75 MB/s	   98290 B/op	     474 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/cluster/flows=8-10              	   11601	    207886 ns/op	 157.62 MB/s	   96343 B/op	     460 allocs/op
+BenchmarkCrossClientModes/rawTCP/stats=on/cluster/flows=8-10              	   11730	    202876 ns/op	 161.52 MB/s	   95694 B/op	     448 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/crossclient/flows=1-10            	   20541	    124606 ns/op	 262.97 MB/s	  101883 B/op	     486 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/crossclient/flows=1-10            	   20163	    117505 ns/op	 278.87 MB/s	  100397 B/op	     498 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/crossclient/flows=1-10            	   19190	    130927 ns/op	 250.28 MB/s	  101002 B/op	     503 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/crossclient/flows=8-10            	   20523	    114267 ns/op	 286.77 MB/s	  100637 B/op	     544 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/crossclient/flows=8-10            	   20763	    109402 ns/op	 299.52 MB/s	  100251 B/op	     536 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/crossclient/flows=8-10            	   21076	    112826 ns/op	 290.43 MB/s	   99590 B/op	     537 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/cluster/flows=1-10                	   18445	    133736 ns/op	 245.02 MB/s	   99436 B/op	     384 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/cluster/flows=1-10                	   18108	    133403 ns/op	 245.63 MB/s	   98915 B/op	     387 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/cluster/flows=1-10                	   18148	    130810 ns/op	 250.50 MB/s	   98213 B/op	     383 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/cluster/flows=8-10                	   16677	    137678 ns/op	 238.00 MB/s	   97473 B/op	     433 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/cluster/flows=8-10                	   17306	    137961 ns/op	 237.52 MB/s	   96399 B/op	     427 allocs/op
+BenchmarkCrossClientModes/TLS/stats=off/cluster/flows=8-10                	   16359	    139516 ns/op	 234.87 MB/s	   97946 B/op	     428 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/crossclient/flows=1-10             	   20658	    124599 ns/op	 262.99 MB/s	  100935 B/op	     504 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/crossclient/flows=1-10             	   20353	    126066 ns/op	 259.93 MB/s	  100838 B/op	     503 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/crossclient/flows=1-10             	   18925	    127280 ns/op	 257.45 MB/s	  101656 B/op	     496 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/crossclient/flows=8-10             	   19033	    117253 ns/op	 279.46 MB/s	   99931 B/op	     533 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/crossclient/flows=8-10             	   19813	    119646 ns/op	 273.88 MB/s	   99781 B/op	     548 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/crossclient/flows=8-10             	   19382	    124706 ns/op	 262.76 MB/s	   99612 B/op	     546 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/cluster/flows=1-10                 	   18141	    142218 ns/op	 230.41 MB/s	   99976 B/op	     388 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/cluster/flows=1-10                 	   17720	    135211 ns/op	 242.35 MB/s	   98418 B/op	     386 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/cluster/flows=1-10                 	   18007	    135288 ns/op	 242.21 MB/s	   98827 B/op	     387 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/cluster/flows=8-10                 	   17106	    138623 ns/op	 236.38 MB/s	   94805 B/op	     434 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/cluster/flows=8-10                 	   17340	    137825 ns/op	 237.75 MB/s	   97190 B/op	     430 allocs/op
+BenchmarkCrossClientModes/TLS/stats=on/cluster/flows=8-10                 	   17068	    140853 ns/op	 232.64 MB/s	   94697 B/op	     434 allocs/op
+PASS
+ok  	github.com/wencaiwulue/kubevpn/v2/pkg/tunnel	409.410s
