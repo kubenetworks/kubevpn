@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${SCENARIO:?set SCENARIO to cluster, crossclient, or proxy-out}"
-: "${TRANSPORT:?set TRANSPORT to port-forward, ssh, host-egress, or cluster-connector}"
-: "${TARGET_URL:?set TARGET_URL to a fixed-size HTTP payload}"
-: "${OUTPUT:?set OUTPUT to a new JSONL path}"
+[[ -n "${SCENARIO:-}" ]] || { echo "set SCENARIO to cluster, crossclient, or proxy-out" >&2; exit 2; }
+[[ -n "${TRANSPORT:-}" ]] || { echo "set TRANSPORT to port-forward, ssh, host-egress, or cluster-connector" >&2; exit 2; }
+[[ -n "${TARGET_URL:-}" ]] || { echo "set TARGET_URL to a fixed-size HTTP payload" >&2; exit 2; }
+[[ -n "${OUTPUT:-}" ]] || { echo "set OUTPUT to a new JSONL path" >&2; exit 2; }
 RUNS="${RUNS:-5}"
 FLOWS="${FLOWS:-1}"
 PROXY_URL="${PROXY_URL:-}"
