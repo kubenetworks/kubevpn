@@ -1015,16 +1015,51 @@ git commit -m "docs: record localproxy performance profile"
 - Every real runner invocation sets `EXPECTED_PAYLOAD_BYTES=67108864`, `CLUSTER_CONTEXT="$KUBE_CONTEXT"`, measured `RTT_MS="$PERF_RTT_MS"`, and observed non-secret `TLS="$PERF_TLS_STATE"` / `OBFUSCATION="$PERF_OBFUSCATION_STATE"` values.
 - Produces: raw JSONL measurements for every available scenario; unavailable scenarios are explicitly reported as not verified.
 
+Run Steps 1–7 in the same Bash shell. Step 1 enables `set -euo pipefail` and installs an `EXIT` trap whose ownership flags must remain live through every scenario and any mid-scenario failure.
+
 - [ ] **Step 1: Deploy the fixed-size cluster target in the test namespace**
 
-Use the documented remote context, never the unreachable default `orbstack` context:
+Use the documented remote context, never the unreachable default `orbstack` context. Check both names before creating either resource. `--ignore-not-found` makes an absent resource return empty output while an API failure still aborts the shell. Record ownership immediately after each successful create/expose; the trap never deletes a resource whose flag is zero:
 
 ```bash
+set -euo pipefail
 export KUBECONFIG=/data/.kube/config
 export KUBE_CONTEXT=kubernetes-admin-cf2096c3e67fb41a0b0cfc3de9a72f027
 export PERF_NAMESPACE=default
+created_deployment=0
+created_service=0
+cleanup_perf_target() {
+  local status=$?
+  local cleanup_status=0
+  if ((created_service)); then
+    kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
+      delete service kubevpn-perf-target --ignore-not-found || cleanup_status=$?
+    created_service=0
+  fi
+  if ((created_deployment)); then
+    kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
+      delete deployment kubevpn-perf-target --ignore-not-found || cleanup_status=$?
+    created_deployment=0
+  fi
+  if ((status == 0)); then
+    status=$cleanup_status
+  fi
+  return "$status"
+}
+trap cleanup_perf_target EXIT
+
+existing_deployment="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
+  get deployment kubevpn-perf-target --ignore-not-found -o name)"
+existing_service="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
+  get service kubevpn-perf-target --ignore-not-found -o name)"
+if [[ -n "$existing_deployment" || -n "$existing_service" ]]; then
+  printf 'pre-existing performance target resources; refusing to create or delete them\n' >&2
+  exit 2
+fi
+
 kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
   create deployment kubevpn-perf-target --image=nginx:1.27-alpine
+created_deployment=1
 kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
   rollout status deployment/kubevpn-perf-target --timeout=120s
 kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
@@ -1032,9 +1067,10 @@ kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
   dd if=/dev/urandom of=/usr/share/nginx/html/payload bs=1m count=64
 kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
   expose deployment kubevpn-perf-target --port=80 --target-port=80
+created_service=1
 ```
 
-Expected: deployment becomes available, the payload has exactly 64 MiB, and Service `kubevpn-perf-target` exists. If an identically named resource already exists, stop and inspect it rather than overwriting it.
+Expected: deployment becomes available, the payload has exactly 64 MiB, and Service `kubevpn-perf-target` exists. If either identically named resource already exists, Step 1 exits 2 before creation and the trap deletes nothing. A later rollout, payload, expose, scenario, validation, or commit failure triggers deletion of only the resources whose ownership flags were set.
 
 - [ ] **Step 2: Measure macOS to Service through port-forward transport**
 
@@ -1201,16 +1237,16 @@ fi
 
 Expected: only complete five-run files with sequential run numbers and the scenario-specific scenario, transport, current revision, flow count, 64 MiB per-flow payload, required metadata, and elapsed-wall-time aggregate throughput are committed. Unknown filenames are rejected rather than silently accepted. If no files match the glob, skip the validation and commit, and report every real scenario as not verified instead of creating empty evidence.
 
-- [ ] **Step 7: Remove only the test resources created by Step 1**
+- [ ] **Step 7: Close the ownership-aware cleanup path**
+
+The `EXIT` trap is the cleanup path after both successful and failed scenarios. On normal completion, invoke the same guarded function and then disarm the trap; on any failure, let the trap run instead of issuing separate unconditional deletes:
 
 ```bash
-kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  delete service kubevpn-perf-target --ignore-not-found
-kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  delete deployment kubevpn-perf-target --ignore-not-found
+cleanup_perf_target
+trap - EXIT
 ```
 
-Expected: the test Service and deployment are deleted. Do not remove the traffic manager or any pre-existing workload.
+Expected: only the test Service and deployment actually created by Step 1 are deleted. Pre-existing names abort Step 1 with both ownership flags at zero; no path removes the traffic manager or any pre-existing workload.
 
 ---
 
