@@ -22,7 +22,7 @@
 - An unavailable real environment remains explicitly not verified; loopback results cannot replace it.
 - The representative planning profile does not select a production hot spot: `packetConn.Write` is defined in `pkg/tunnel/connpool_bench_test.go`, while gVisor buffer allocation belongs to a dependency boundary excluded from speculative changes.
 - Follow `plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"` logging conventions if production logging is ever touched; this plan adds no production logging.
-- Run `go build ./...`, `go vet ./pkg/...`, `go test ./pkg/...`, and `make ut-compile` before final delivery.
+- After every change and before every commit—not only in Task 6—run this exact verification loop in order: `go build ./...`, `go vet ./pkg/...`, `go test ./pkg/...`, and `make ut-compile`.
 
 ---
 
@@ -366,6 +366,10 @@ Expected: `PASS`; `TestProxyOutE2ECase` may skip only because its explicit real-
 
 ```bash
 git add pkg/localproxy/relay_bench_test.go
+go build ./...
+go vet ./pkg/...
+go test ./pkg/...
+make ut-compile
 git commit -m "test: add localproxy transport benchmarks"
 ```
 
@@ -549,6 +553,10 @@ Expected: the runner refuses the existing output file, and the error contains no
 
 ```bash
 git add hack/perf/real-matrix.sh
+go build ./...
+go vet ./pkg/...
+go test ./pkg/...
+make ut-compile
 git commit -m "test: add real transport performance matrix runner"
 ```
 
@@ -630,6 +638,10 @@ Expected: both files print `sample counts: PASS`.
 git add \
   docs/superpowers/specs/2026-12-12-localproxy-performance-baseline.txt \
   docs/superpowers/specs/2026-12-12-tunnel-performance-baseline-5.txt
+go build ./...
+go vet ./pkg/...
+go test ./pkg/...
+make ut-compile
 git commit -m "docs: record transport performance baselines"
 ```
 
@@ -700,6 +712,10 @@ If no function satisfies every condition, make no production change in this plan
 
 ```bash
 git add docs/superpowers/specs/2026-12-12-localproxy-performance-profile.txt
+go build ./...
+go vet ./pkg/...
+go test ./pkg/...
+make ut-compile
 git commit -m "docs: record localproxy performance profile"
 ```
 
@@ -836,6 +852,10 @@ PY
 if git diff --cached --quiet; then
   echo 'no real transport results to commit'
 else
+  go build ./...
+  go vet ./pkg/...
+  go test ./pkg/...
+  make ut-compile
   git commit -m "docs: record real transport performance matrix"
 fi
 ```
