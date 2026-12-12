@@ -30,6 +30,8 @@
 
 - Create `pkg/localproxy/relay_bench_test.go`: real TCP sink, SOCKS5/HTTP CONNECT clients, host-egress and controlled cluster-mode benchmarks, bulk and short-connection measurements.
 - Create `hack/perf/real-matrix.sh`: repeatable curl-based scenario runner with concurrency, raw JSONL output, no credential logging, and overwrite protection.
+- Create `hack/perf/real_matrix_regression.py`: executable local-only runner, evidence-batch, UID-cleanup, and listener-lifecycle regressions.
+- Create `docs/superpowers/specs/2026-12-12-localproxy-performance-baseline-fixture.txt`: final fixture revision/blob and baseline capture provenance.
 - Create `docs/superpowers/specs/2026-12-12-localproxy-performance-baseline.txt`: unmodified localproxy benchmark output.
 - Create `docs/superpowers/specs/2026-12-12-localproxy-performance-profile.txt`: pprof summaries for representative localproxy workloads.
 - Create `docs/superpowers/specs/2026-12-12-tunnel-performance-baseline-5.txt`: five-sample tunnel output for the existing benchmark matrix.
@@ -49,367 +51,7 @@
 
 - [ ] **Step 1: Add the complete benchmark fixture**
 
-Create `pkg/localproxy/relay_bench_test.go` with this content:
-
-```go
-package localproxy
-
-import (
-	"bufio"
-	"context"
-	"fmt"
-	"io"
-	"net"
-	"net/http"
-	"sort"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
-
-	xproxy "golang.org/x/net/proxy"
-)
-
-const proxyBenchChunkSize = 32 * 1024
-
-type proxyBenchConnector struct{ addr string }
-
-func (c proxyBenchConnector) Connect(ctx context.Context, _ string, _ int) (net.Conn, error) {
-	var d net.Dialer
-	return d.DialContext(ctx, "tcp", c.addr)
-}
-
-type proxyBenchSink struct {
-	addr        string
-	listener    net.Listener
-	echo        bool
-	received    atomic.Int64
-	wg          sync.WaitGroup
-	closeOnce   sync.Once
-	mu          sync.Mutex
-	connections map[net.Conn]struct{}
-	closed      bool
-}
-
-func newProxyBenchSink(tb testing.TB, echo bool) *proxyBenchSink {
-	tb.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	s := &proxyBenchSink{
-		addr:        ln.Addr().String(),
-		listener:    ln,
-		echo:        echo,
-		connections: make(map[net.Conn]struct{}),
-	}
-	s.wg.Add(1)
-	go s.accept()
-	tb.Cleanup(s.Close)
-	return s
-}
-
-func (s *proxyBenchSink) Close() {
-	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.closed = true
-		_ = s.listener.Close()
-		for conn := range s.connections {
-			_ = conn.Close()
-		}
-	})
-	s.wg.Wait()
-}
-
-func (s *proxyBenchSink) accept() {
-	defer s.wg.Done()
-	for {
-		conn, err := s.listener.Accept()
-		if err != nil {
-			return
-		}
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			_ = conn.Close()
-			return
-		}
-		s.connections[conn] = struct{}{}
-		s.wg.Add(1)
-		s.mu.Unlock()
-		go func() {
-			defer s.wg.Done()
-			defer func() {
-				_ = conn.Close()
-				s.mu.Lock()
-				delete(s.connections, conn)
-				s.mu.Unlock()
-			}()
-			buf := make([]byte, proxyBenchChunkSize)
-			for {
-				n, readErr := conn.Read(buf)
-				if n > 0 {
-					s.received.Add(int64(n))
-					if s.echo && writeProxyBenchAll(conn, buf[:n]) != nil {
-						return
-					}
-				}
-				if readErr != nil {
-					return
-				}
-			}
-		}()
-	}
-}
-
-func TestProxyBenchSinkCleanupClosesAcceptedConnections(t *testing.T) {
-	var client net.Conn
-	var watchdog *time.Timer
-	var watchdogFired atomic.Bool
-	t.Cleanup(func() {
-		if watchdog != nil {
-			watchdog.Stop()
-		}
-		if client != nil {
-			_ = client.Close()
-		}
-		if watchdogFired.Load() {
-			t.Error("sink cleanup required the client watchdog to unblock")
-		}
-	})
-
-	sink := newProxyBenchSink(t, false)
-	conn, err := net.DialTimeout("tcp", sink.addr, time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client = conn
-	watchdog = time.AfterFunc(time.Second, func() {
-		watchdogFired.Store(true)
-		_ = conn.Close()
-	})
-
-	if err = writeProxyBenchAll(conn, []byte{1}); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(time.Second)
-	for sink.received.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if got := sink.received.Load(); got != 1 {
-		t.Fatalf("sink received %d bytes, expected 1", got)
-	}
-	// The client remains open. Sink cleanup must close the accepted server side.
-}
-
-func startProxyBenchServer(b *testing.B, protocol string, connector Connector) string {
-	b.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		b.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		switch protocol {
-		case "socks5":
-			_ = serveSOCKS5(ctx, ln, connector)
-		case "http-connect":
-			_ = serveHTTPConnect(ctx, ln, connector)
-		default:
-			panic("unknown benchmark protocol " + protocol)
-		}
-	}()
-	b.Cleanup(func() {
-		cancel()
-		_ = ln.Close()
-		<-done
-	})
-	return ln.Addr().String()
-}
-
-func dialProxyBench(protocol, proxyAddr, targetAddr string) (net.Conn, error) {
-	var conn net.Conn
-	switch protocol {
-	case "socks5":
-		dialer, err := xproxy.SOCKS5("tcp", proxyAddr, nil, xproxy.Direct)
-		if err != nil {
-			return nil, err
-		}
-		conn, err = dialer.Dial("tcp", targetAddr)
-		if err != nil {
-			return nil, err
-		}
-	case "http-connect":
-		var err error
-		conn, err = net.DialTimeout("tcp", proxyAddr, 5*time.Second)
-		if err != nil {
-			return nil, err
-		}
-		if _, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		if resp.StatusCode != http.StatusOK {
-			_ = conn.Close()
-			return nil, fmt.Errorf("CONNECT status %s", resp.Status)
-		}
-	default:
-		return nil, fmt.Errorf("unknown benchmark protocol %s", protocol)
-	}
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	return conn, nil
-}
-
-func writeProxyBenchAll(w io.Writer, p []byte) error {
-	for len(p) > 0 {
-		n, err := w.Write(p)
-		if n > 0 {
-			p = p[n:]
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
-}
-
-func BenchmarkProxyOutThroughput(b *testing.B) {
-	for _, mode := range []string{"host-egress", "cluster-connector"} {
-		for _, protocol := range []string{"socks5", "http-connect"} {
-			for _, flows := range []int{1, 8} {
-				b.Run(fmt.Sprintf("%s/%s/flows=%d", mode, protocol, flows), func(b *testing.B) {
-					sink := newProxyBenchSink(b, false)
-					var connector Connector
-					target := sink.addr
-					if mode == "host-egress" {
-						connector = NewHostConnector()
-					} else {
-						connector = proxyBenchConnector{addr: sink.addr}
-						target = "service.default.svc.cluster.local:80"
-					}
-					proxyAddr := startProxyBenchServer(b, protocol, connector)
-
-					conns := make([]net.Conn, flows)
-					for i := range conns {
-						conn, err := dialProxyBench(protocol, proxyAddr, target)
-						if err != nil {
-							b.Fatal(err)
-						}
-						conns[i] = conn
-					}
-					defer func() {
-						for _, conn := range conns {
-							_ = conn.Close()
-						}
-					}()
-
-					chunk := make([]byte, proxyBenchChunkSize)
-					var remaining atomic.Int64
-					remaining.Store(int64(b.N))
-					errCh := make(chan error, flows)
-					var writers sync.WaitGroup
-					b.SetBytes(proxyBenchChunkSize)
-					b.ReportAllocs()
-					b.ResetTimer()
-					for _, conn := range conns {
-						writers.Add(1)
-						go func() {
-							defer writers.Done()
-							for remaining.Add(-1) >= 0 {
-								if err := writeProxyBenchAll(conn, chunk); err != nil {
-									errCh <- err
-									return
-								}
-							}
-						}()
-					}
-					writers.Wait()
-					close(errCh)
-					for err := range errCh {
-						if err != nil {
-							b.Fatal(err)
-						}
-					}
-
-					expected := int64(b.N) * proxyBenchChunkSize
-					deadline := time.Now().Add(30 * time.Second)
-					for sink.received.Load() < expected && time.Now().Before(deadline) {
-						time.Sleep(time.Millisecond)
-					}
-					b.StopTimer()
-					if got := sink.received.Load(); got != expected {
-						b.Fatalf("sink received %d bytes, expected %d", got, expected)
-					}
-				})
-			}
-		}
-	}
-}
-
-func BenchmarkProxyOutConnect(b *testing.B) {
-	for _, mode := range []string{"host-egress", "cluster-connector"} {
-		for _, protocol := range []string{"socks5", "http-connect"} {
-			b.Run(mode+"/"+protocol, func(b *testing.B) {
-				sink := newProxyBenchSink(b, true)
-				var connector Connector
-				target := sink.addr
-				if mode == "host-egress" {
-					connector = NewHostConnector()
-				} else {
-					connector = proxyBenchConnector{addr: sink.addr}
-					target = "service.default.svc.cluster.local:80"
-				}
-				proxyAddr := startProxyBenchServer(b, protocol, connector)
-				payload := make([]byte, 64)
-				latencies := make([]time.Duration, b.N)
-				b.SetBytes(64)
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					start := time.Now()
-					conn, err := dialProxyBench(protocol, proxyAddr, target)
-					if err == nil {
-						err = writeProxyBenchAll(conn, payload)
-					}
-					if err == nil {
-						_, err = io.ReadFull(conn, payload)
-					}
-					if conn != nil {
-						_ = conn.Close()
-					}
-					if err != nil {
-						b.Fatal(err)
-					}
-					latencies[i] = time.Since(start)
-				}
-				b.StopTimer()
-				sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-				b.ReportMetric(float64(proxyBenchPercentile(latencies, 0.95))/float64(time.Microsecond), "request-p95-us")
-				b.ReportMetric(float64(proxyBenchPercentile(latencies, 0.99))/float64(time.Microsecond), "request-p99-us")
-			})
-		}
-	}
-}
-
-func proxyBenchPercentile(values []time.Duration, percentile float64) time.Duration {
-	if len(values) == 0 {
-		return 0
-	}
-	index := int(float64(len(values)-1)*percentile + 0.5)
-	return values[index]
-}
-```
+Use the authoritative checked-in fixture at `pkg/localproxy/relay_bench_test.go`; do not recreate it from a duplicated Markdown listing. The fixture includes the real-listener lifecycle integration tests, bounded handshake deadlines, accepted-connection registration, and idempotent sink cleanup. Any fixture change must be made in that Go file with focused red/green evidence before recapturing either baseline.
 
 - [ ] **Step 2: Run the benchmark smoke matrix**
 
@@ -454,129 +96,13 @@ git commit -m "test: add localproxy transport benchmarks"
 
 **Interfaces:**
 - Consumes required environment variables: `SCENARIO`, `TRANSPORT`, `TARGET_URL`, `OUTPUT`.
-- Consumes optional environment variables: `PROXY_URL`, `RUNS` (default `5`), `FLOWS` (default `1`), `EXPECTED_PAYLOAD_BYTES` (default `0`, meaning no fixed-size assertion), `CLUSTER_CONTEXT` (default `not-applicable`), `RTT_MS` (default `0`), `TLS` (default `not-applicable`), and `OBFUSCATION` (default `not-applicable`).
-- Produces: one JSON object per run in an atomically created new `OUTPUT` file. Each row retains scenario, transport, revision, platform, run, flow count, elapsed monotonic `wall_seconds`, individual `request_seconds`, and aggregate throughput; it also records Go version, cluster context, RTT, expected bytes per flow, TLS/obfuscation state, and a sanitized command description.
+- Consumes optional environment variables: `PROXY_URL`, `RUNS` (default `5`), `FLOWS` (default `1`), `EXPECTED_PAYLOAD_BYTES` (default `0`, meaning no fixed-size assertion), `CLUSTER_CONTEXT` (default `not-applicable`), `RTT_MS` (default `0`), `TLS`/`OBFUSCATION` (default `not-applicable`), `MACHINE`, `HARDWARE`, `KUBEVPN_VERSION`, `KUBEVPN_REVISION`, and `PATH_LABEL` (identity fields also default to `not-applicable` for local smoke only).
+- Produces: one JSON object per run in an atomically created new `OUTPUT` file. Each row retains scenario, transport, revision, platform, run, flow count, elapsed monotonic `wall_seconds`, individual `request_seconds`, and aggregate throughput; it also records machine model, hardware, measured KubeVPN version/revision, exact path label, Go version, cluster context, finite RTT, expected bytes per flow, freshly observed TLS/obfuscation state, and the exact sanitized command constant. JSON serialization uses `allow_nan=False`.
 - Refuses an existing output with exit 2 before any request. Raw curl diagnostics and credential-bearing target/proxy URLs are never printed or written.
 
 - [ ] **Step 1: Add the matrix runner**
 
-Create `hack/perf/real-matrix.sh` with this content:
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-[[ -n "${SCENARIO:-}" ]] || { echo "set SCENARIO to cluster, crossclient, or proxy-out" >&2; exit 2; }
-[[ -n "${TRANSPORT:-}" ]] || { echo "set TRANSPORT to port-forward, ssh, host-egress, or cluster-connector" >&2; exit 2; }
-[[ -n "${TARGET_URL:-}" ]] || { echo "set TARGET_URL to a fixed-size HTTP payload" >&2; exit 2; }
-[[ -n "${OUTPUT:-}" ]] || { echo "set OUTPUT to a new JSONL path" >&2; exit 2; }
-RUNS="${RUNS:-5}"
-FLOWS="${FLOWS:-1}"
-PROXY_URL="${PROXY_URL:-}"
-EXPECTED_PAYLOAD_BYTES="${EXPECTED_PAYLOAD_BYTES:-0}"
-CLUSTER_CONTEXT="${CLUSTER_CONTEXT:-not-applicable}"
-RTT_MS="${RTT_MS:-0}"
-TLS="${TLS:-not-applicable}"
-OBFUSCATION="${OBFUSCATION:-not-applicable}"
-
-[[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || { echo "RUNS must be a positive integer" >&2; exit 2; }
-[[ "$FLOWS" =~ ^[1-9][0-9]*$ ]] || { echo "FLOWS must be a positive integer" >&2; exit 2; }
-[[ "$EXPECTED_PAYLOAD_BYTES" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "EXPECTED_PAYLOAD_BYTES must be a non-negative integer" >&2; exit 2; }
-[[ "$RTT_MS" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "RTT_MS must be a non-negative number" >&2; exit 2; }
-[[ -n "$CLUSTER_CONTEXT" ]] || { echo "CLUSTER_CONTEXT must not be empty" >&2; exit 2; }
-[[ -n "$TLS" ]] || { echo "TLS must not be empty" >&2; exit 2; }
-[[ -n "$OBFUSCATION" ]] || { echo "OBFUSCATION must not be empty" >&2; exit 2; }
-for tool in curl python3 git go; do
-  command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
-done
-
-# Bash noclobber uses exclusive creation, so competing runners cannot share evidence.
-if ! (set -o noclobber; : >"$OUTPUT") 2>/dev/null; then
-  echo "refusing to create output; path exists or is not writable" >&2
-  exit 2
-fi
-workdir="$(mktemp -d)"
-trap 'rm -rf "$workdir"' EXIT
-revision="$(git rev-parse HEAD)"
-platform="$(uname -srm)"
-go_version="$(go version)"
-export SCENARIO TRANSPORT TARGET_URL PROXY_URL EXPECTED_PAYLOAD_BYTES
-export CLUSTER_CONTEXT RTT_MS TLS OBFUSCATION revision platform go_version
-
-for ((run = 1; run <= RUNS; run++)); do
-  python3 - "$workdir" "$FLOWS" "$run" >>"$OUTPUT" <<'PY'
-import json
-import os
-import pathlib
-import subprocess
-import sys
-import time
-
-workdir = pathlib.Path(sys.argv[1])
-flows, run = map(int, sys.argv[2:4])
-command = [
-    "curl", "--fail", "--silent", "--output", "/dev/null",
-    "--write-out", "%{time_total} %{size_download}\n", "--max-time", "120",
-]
-if os.environ["PROXY_URL"]:
-    command.extend(["--proxy", os.environ["PROXY_URL"]])
-command.append(os.environ["TARGET_URL"])
-
-processes = []
-started_ns = time.monotonic_ns()
-for flow in range(1, flows + 1):
-    with (workdir / str(flow)).open("w") as output:
-        process = subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL)
-    processes.append(process)
-status = 0
-for flow, process in enumerate(processes, start=1):
-    returncode = process.wait()
-    if returncode:
-        status = returncode
-        print(
-            f"run {run} flow {flow}: request failed; curl diagnostics suppressed",
-            file=sys.stderr,
-        )
-finished_ns = time.monotonic_ns()
-if status:
-    raise SystemExit(status)
-
-rows = []
-for flow in range(1, flows + 1):
-    seconds, size = (workdir / str(flow)).read_text().strip().split()
-    rows.append((float(seconds), int(size)))
-if not rows or any(seconds < 0 or size <= 0 for seconds, size in rows):
-    raise SystemExit("empty or invalid response payload")
-expected_bytes = int(os.environ["EXPECTED_PAYLOAD_BYTES"])
-if expected_bytes and any(size != expected_bytes for _, size in rows):
-    raise SystemExit("response payload size did not match EXPECTED_PAYLOAD_BYTES")
-wall_seconds = (finished_ns - started_ns) / 1_000_000_000
-if wall_seconds <= 0:
-    raise SystemExit("invalid elapsed wall time")
-total_bytes = sum(size for _, size in rows)
-result = {
-    "scenario": os.environ["SCENARIO"],
-    "transport": os.environ["TRANSPORT"],
-    "revision": os.environ["revision"],
-    "platform": os.environ["platform"],
-    "go_version": os.environ["go_version"],
-    "cluster_context": os.environ["CLUSTER_CONTEXT"],
-    "rtt_ms": float(os.environ["RTT_MS"]),
-    "tls": os.environ["TLS"],
-    "obfuscation": os.environ["OBFUSCATION"],
-    "command": "curl --fail --silent --output /dev/null --max-time 120 [--proxy PROXY_URL] TARGET_URL; URL values omitted",
-    "run": run,
-    "flows": flows,
-    "expected_payload_bytes": expected_bytes,
-    "wall_seconds": wall_seconds,
-    "total_bytes": total_bytes,
-    "aggregate_MBps": total_bytes / wall_seconds / 1_000_000,
-    "request_seconds": [seconds for seconds, _ in rows],
-}
-print(json.dumps(result, sort_keys=True))
-PY
-done
-```
+Use the authoritative executable at `hack/perf/real-matrix.sh`; do not maintain a second runner listing in this plan. Its executable regressions live in `hack/perf/real_matrix_regression.py` and cover the complete command and metadata contract.
 
 Then make it executable:
 
@@ -650,187 +176,16 @@ rm -rf "$smoke_dir"
 
 Expected: `real-matrix smoke: PASS`; the JSONL has one run with exactly 8 MiB across two flows and aggregate throughput derived from elapsed wall time.
 
-- [ ] **Step 4: Run timing, credential, atomic-creation, and metadata regressions**
+- [ ] **Step 4: Run all executable runner and evidence-commit regressions**
 
-Run this harness from the repository root. The fake curl controls launch and reported-request durations without changing the runner; the bounded fake-git barrier makes the historical check-then-touch race reproducible. Credential tests use real curl and malformed URLs, so no network service is needed.
+Run the checked-in unittest suite from the repository root. Controlled curl/git doubles cover timing, launch failure, and atomic creation; real local HTTP servers cover hostile `.curlrc`, direct proxy suppression, and explicit-proxy `no_proxy` handling. Temporary Git repositories cover strict validation, unrelated staged paths, empty batches, and incremental historical evidence. No test uses a cluster or ambient proxy configuration.
 
 ```bash
-python3 - <<'PY'
-import json
-import math
-import os
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
-import textwrap
-import time
-import unittest
-
-REPO = Path.cwd().resolve()
-RUNNER = REPO / 'hack/perf/real-matrix.sh'
-
-class RealMatrixRegressionTest(unittest.TestCase):
-    def setUp(self):
-        self.tempdir = tempfile.TemporaryDirectory(prefix='real-matrix-test-')
-        self.root = Path(self.tempdir.name)
-        self.fakebin = self.root / 'bin'
-        self.fakebin.mkdir()
-
-    def tearDown(self):
-        self.tempdir.cleanup()
-
-    def install_fake_curl(self):
-        path = self.fakebin / 'curl'
-        path.write_text(textwrap.dedent('''\
-            #!/usr/bin/env bash
-            set -euo pipefail
-            if [[ -n "${FAKE_CURL_SLEEP:-}" ]]; then
-              sleep "$FAKE_CURL_SLEEP"
-            fi
-            printf '%s %s\\n' "${FAKE_CURL_SECONDS:-0.010000}" "${FAKE_CURL_BYTES:-1024}"
-        '''))
-        path.chmod(0o755)
-
-    def install_barrier_git(self):
-        path = self.fakebin / 'git'
-        path.write_text(textwrap.dedent('''\
-            #!/usr/bin/env python3
-            import os
-            from pathlib import Path
-            import sys
-            import time
-            state = os.environ.get('MATRIX_TEST_GIT_BARRIER')
-            if state:
-                barrier = Path(state)
-                barrier.mkdir(exist_ok=True)
-                (barrier / str(os.getpid())).touch()
-                deadline = time.monotonic() + 0.75
-                while len(list(barrier.iterdir())) < 2 and time.monotonic() < deadline:
-                    time.sleep(0.005)
-            real_git = os.environ['REAL_GIT']
-            os.execv(real_git, [real_git, *sys.argv[1:]])
-        '''))
-        path.chmod(0o755)
-
-    def environment(self, output, **overrides):
-        env = os.environ.copy()
-        for name in (
-            'SCENARIO', 'TRANSPORT', 'TARGET_URL', 'PROXY_URL', 'OUTPUT', 'RUNS', 'FLOWS',
-            'EXPECTED_PAYLOAD_BYTES', 'CLUSTER_CONTEXT', 'RTT_MS', 'TLS', 'OBFUSCATION',
-        ):
-            env.pop(name, None)
-        env.update({
-            'SCENARIO': 'cluster', 'TRANSPORT': 'port-forward',
-            'TARGET_URL': 'http://127.0.0.1:9/unused', 'OUTPUT': str(output),
-            'RUNS': '1', 'FLOWS': '1', 'EXPECTED_PAYLOAD_BYTES': '0',
-            'CLUSTER_CONTEXT': 'not-applicable', 'RTT_MS': '0',
-            'TLS': 'not-applicable', 'OBFUSCATION': 'not-applicable',
-        })
-        env.update({key: str(value) for key, value in overrides.items()})
-        if list(self.fakebin.iterdir()):
-            env['PATH'] = str(self.fakebin) + os.pathsep + env['PATH']
-        return env
-
-    def run_runner(self, output, **overrides):
-        return subprocess.run(
-            [str(RUNNER)], cwd=REPO, env=self.environment(output, **overrides),
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
-        )
-
-    def test_concurrent_wall_time_is_elapsed_and_drives_throughput(self):
-        self.install_fake_curl()
-        output = self.root / 'wall.jsonl'
-        started = time.monotonic()
-        result = self.run_runner(
-            output, RUNS=1, FLOWS=2, EXPECTED_PAYLOAD_BYTES=1024,
-            FAKE_CURL_SLEEP='0.25', FAKE_CURL_SECONDS='0.010000',
-        )
-        elapsed = time.monotonic() - started
-        self.assertEqual(result.returncode, 0, result.stderr)
-        row = json.loads(output.read_text())
-        self.assertEqual(row['request_seconds'], [0.01, 0.01])
-        self.assertGreaterEqual(row['wall_seconds'], 0.15)
-        self.assertLessEqual(row['wall_seconds'], elapsed + 0.05)
-        self.assertGreater(row['wall_seconds'], 5 * max(row['request_seconds']))
-        self.assertEqual(row['total_bytes'], 2048)
-        self.assertTrue(math.isclose(
-            row['aggregate_MBps'], row['total_bytes'] / row['wall_seconds'] / 1_000_000,
-            rel_tol=1e-12,
-        ))
-
-    def test_failure_never_exposes_target_url_credentials(self):
-        output = self.root / 'target.jsonl'
-        target = 'http://target-user:target-secret@[::1'
-        result = self.run_runner(output, TARGET_URL=target)
-        captured = result.stdout + result.stderr
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('request failed', result.stderr)
-        self.assertNotIn('target-user:target-secret', captured)
-        self.assertNotIn(target, captured)
-
-    def test_failure_never_exposes_proxy_url_credentials(self):
-        output = self.root / 'proxy.jsonl'
-        proxy = 'http://proxy-user:proxy-secret@[::1'
-        result = self.run_runner(output, PROXY_URL=proxy)
-        captured = result.stdout + result.stderr
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('request failed', result.stderr)
-        self.assertNotIn('proxy-user:proxy-secret', captured)
-        self.assertNotIn(proxy, captured)
-
-    def test_atomic_output_creation_allows_exactly_one_race_winner(self):
-        self.install_fake_curl()
-        self.install_barrier_git()
-        output = self.root / 'race.jsonl'
-        env = self.environment(
-            output, RUNS=3, FLOWS=2, EXPECTED_PAYLOAD_BYTES=1024,
-            FAKE_CURL_SLEEP='0.05', MATRIX_TEST_GIT_BARRIER=str(self.root / 'git-barrier'),
-            REAL_GIT=shutil.which('git'),
-        )
-        processes = [
-            subprocess.Popen(
-                [str(RUNNER)], cwd=REPO, env=env,
-                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
-            for _ in range(2)
-        ]
-        results = []
-        for process in processes:
-            stdout, stderr = process.communicate(timeout=15)
-            results.append((process.returncode, stdout, stderr))
-        self.assertEqual(sorted(result[0] for result in results), [0, 2], results)
-        rows = [json.loads(line) for line in output.read_text().splitlines()]
-        self.assertEqual(len(rows), 3, rows)
-        self.assertEqual([row['run'] for row in rows], [1, 2, 3])
-
-    def test_metadata_and_expected_payload_validation(self):
-        self.install_fake_curl()
-        output = self.root / 'metadata.jsonl'
-        result = self.run_runner(
-            output, EXPECTED_PAYLOAD_BYTES=1024, CLUSTER_CONTEXT='context.test',
-            RTT_MS='12.5', TLS='enabled', OBFUSCATION='disabled',
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        row = json.loads(output.read_text())
-        self.assertEqual(row['cluster_context'], 'context.test')
-        self.assertEqual(row['rtt_ms'], 12.5)
-        self.assertEqual(row['tls'], 'enabled')
-        self.assertEqual(row['obfuscation'], 'disabled')
-        self.assertEqual(row['expected_payload_bytes'], 1024)
-        self.assertTrue(row['go_version'])
-        self.assertTrue(row['command'])
-        self.assertNotIn('http://127.0.0.1', row['command'])
-        mismatch = self.root / 'mismatch.jsonl'
-        result = self.run_runner(mismatch, EXPECTED_PAYLOAD_BYTES=2048)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(mismatch.read_text(), '')
-
-unittest.main(verbosity=2)
-PY
+python3 hack/perf/real_matrix_regression.py
+bash -n hack/perf/real-matrix.sh
 ```
 
-Expected: five tests pass. The two-flow test requires elapsed `wall_seconds` to exceed five times the largest reported request duration and verifies `aggregate_MBps == total_bytes / wall_seconds / 1_000_000`. Both credential tests require nonzero exit and reject userinfo or complete URLs in captured output. The race requires return codes `[0, 2]` and exactly the winner's three sequential rows. The metadata test also requires a nonzero-size mismatch to fail without appending a row.
+Expected: every unittest passes and Bash syntax exits 0. The suite requires exact sanitized-command equality under `PYTHONOPTIMIZE=1`, finite RTT/strict JSON, bounded child termination/reaping, explicit current-batch paths, and current-`HEAD` revision checks only for newly generated evidence.
 
 - [ ] **Step 5: Commit the runner**
 
@@ -849,6 +204,7 @@ git commit -m "test: harden real transport performance evidence"
 
 **Files:**
 - Create: `docs/superpowers/specs/2026-12-12-localproxy-performance-baseline.txt`
+- Create: `docs/superpowers/specs/2026-12-12-localproxy-performance-baseline-fixture.txt`
 - Create: `docs/superpowers/specs/2026-12-12-tunnel-performance-baseline-5.txt`
 - Uses: `pkg/localproxy/relay_bench_test.go`
 - Uses: existing `pkg/tunnel/client_data_path_bench_test.go` and `pkg/tunnel/xclient_throughput_test.go`
@@ -859,18 +215,43 @@ git commit -m "test: harden real transport performance evidence"
 
 - [ ] **Step 1: Capture the localproxy baseline without competing heavyweight work**
 
-Run the long-lived and short-connection benchmarks separately. Each short operation creates two TCP connections; fixed iterations avoid macOS ephemeral-port exhaustion caused by time-driven calibration.
+After all fixture changes are committed, recapture both benchmark families from that identical final fixture. Refuse an uncommitted fixture diff, record its Git revision and blob before either run, and verify the blob is unchanged afterward. The output file is recreated by the Throughput command, so no older Connect samples can survive. Each short operation creates two TCP connections; fixed iterations avoid macOS ephemeral-port exhaustion caused by time-driven calibration.
 
 ```bash
 set -o pipefail
+fixture=pkg/localproxy/relay_bench_test.go
+git diff --quiet -- "$fixture"
+fixture_revision="$(git log -1 --format=%H -- "$fixture")"
+fixture_blob="$(git hash-object "$fixture")"
+baseline_revision="$(git rev-parse HEAD)"
 go test ./pkg/localproxy -run '^$' \
   -bench 'BenchmarkProxyOutThroughput$' \
   -benchmem -benchtime=2s -count=5 \
   2>&1 | tee docs/superpowers/specs/2026-12-12-localproxy-performance-baseline.txt
+for _ in {1..120}; do
+  initial_time_wait="$(netstat -an -p tcp | awk '$6 == "TIME_WAIT" {n++} END {print n+0}')"
+  ((initial_time_wait <= 10)) && break
+  sleep 1
+done
+((initial_time_wait <= 10))
 go test ./pkg/localproxy -run '^$' \
   -bench 'BenchmarkProxyOutConnect$' \
   -benchmem -benchtime=200x -count=5 \
   2>&1 | tee -a docs/superpowers/specs/2026-12-12-localproxy-performance-baseline.txt
+[[ "$(git hash-object "$fixture")" == "$fixture_blob" ]]
+cat >docs/superpowers/specs/2026-12-12-localproxy-performance-baseline-fixture.txt <<EOF
+fixture_path=$fixture
+fixture_git_revision=$fixture_revision
+fixture_git_blob=$fixture_blob
+baseline_git_revision=$baseline_revision
+captured_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+machine=$(sysctl -n hw.model)
+hardware=$(sysctl -n machdep.cpu.brand_string)
+platform=$(uname -srm)
+initial_time_wait_before_connect=$initial_time_wait
+throughput_command=go test ./pkg/localproxy -run '^$' -bench 'BenchmarkProxyOutThroughput$' -benchmem -benchtime=2s -count=5
+connect_command=go test ./pkg/localproxy -run '^$' -bench 'BenchmarkProxyOutConnect$' -benchmem -benchtime=200x -count=5
+EOF
 ```
 
 Before the Connect command, require initial TIME_WAIT sockets to be at most 10. Expected: both commands exit 0 with `PASS`; every host-egress, cluster-connector, SOCKS5, and HTTP CONNECT sub-benchmark has five samples. Do not increase the fixed 200-operation count on macOS without checking ephemeral-port capacity and initial TIME_WAIT state.
@@ -920,6 +301,7 @@ Expected: both files print `sample counts: PASS`.
 ```bash
 git add \
   docs/superpowers/specs/2026-12-12-localproxy-performance-baseline.txt \
+  docs/superpowers/specs/2026-12-12-localproxy-performance-baseline-fixture.txt \
   docs/superpowers/specs/2026-12-12-tunnel-performance-baseline-5.txt
 go build ./...
 go vet ./pkg/...
@@ -1012,7 +394,7 @@ git commit -m "docs: record localproxy performance profile"
 
 **Interfaces:**
 - Consumes: an already running 64 MiB fixed-size HTTP target and an already established KubeVPN connection or proxy listener.
-- Every real runner invocation sets `EXPECTED_PAYLOAD_BYTES=67108864`, `CLUSTER_CONTEXT="$KUBE_CONTEXT"`, measured `RTT_MS="$PERF_RTT_MS"`, and observed non-secret `TLS="$PERF_TLS_STATE"` / `OBFUSCATION="$PERF_OBFUSCATION_STATE"` values.
+- Every real runner invocation sets `EXPECTED_PAYLOAD_BYTES=67108864`, `CLUSTER_CONTEXT="$KUBE_CONTEXT"`, freshly measured `RTT_MS="$PERF_RTT_MS"`, exact `PATH_LABEL="$PERF_PATH_LABEL"`, and freshly observed non-secret `TLS="$PERF_TLS_STATE"` / `OBFUSCATION="$PERF_OBFUSCATION_STATE"` values. All invocations inherit measured machine/hardware identity and the exact KubeVPN binary version/full revision verified against the clean intended checkout.
 - Produces: raw JSONL measurements for every available scenario; unavailable scenarios are explicitly reported as not verified.
 
 Run Steps 1–7 in the same Bash shell. Step 1 enables `set -euo pipefail` and installs an `EXIT` trap whose ownership flags must remain live through every scenario and any mid-scenario failure.
@@ -1021,6 +403,8 @@ Run Steps 1–7 in the same Bash shell. Step 1 enables `set -euo pipefail` and i
 
 Use the documented remote context, never the unreachable default `orbstack` context. Check both names before creating either resource. `--ignore-not-found` makes an absent resource return empty output while an API failure still aborts the shell. Record ownership immediately after each successful create/expose; the trap never deletes a resource whose flag is zero:
 
+The installed kubectl has no direct UID-precondition delete option. Use the repository's installed client-go `metav1.DeleteOptions` API instead; never fall back to name-only deletion. The helper applies a 15-second REST request timeout, a 30-second delete context, and a 90-second deletion wait. The same `EXIT` path owns the optional standalone proxy PID and both created resource UIDs.
+
 ```bash
 set -euo pipefail
 export KUBECONFIG=/data/.kube/config
@@ -1028,19 +412,169 @@ export KUBE_CONTEXT=kubernetes-admin-cf2096c3e67fb41a0b0cfc3de9a72f027
 export PERF_NAMESPACE=default
 created_deployment=0
 created_service=0
+created_deployment_uid=''
+created_service_uid=''
+proxy_pid=''
+perf_helper_dir="$(mktemp -d)"
+cat >"$perf_helper_dir/delete.go" <<'GO'
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/utils/ptr"
+)
+
+func deleteByUID() error {
+	if len(os.Args) != 5 {
+		return fmt.Errorf("usage: delete kind namespace name uid")
+	}
+	kind, namespace, name, uid := os.Args[1], os.Args[2], os.Args[3], types.UID(os.Args[4])
+	raw, err := clientcmd.LoadFromFile(os.Getenv("KUBECONFIG"))
+	if err != nil {
+		return fmt.Errorf("load kubeconfig: %w", err)
+	}
+	config, err := clientcmd.NewNonInteractiveClientConfig(
+		*raw, os.Getenv("KUBE_CONTEXT"), &clientcmd.ConfigOverrides{}, nil,
+	).ClientConfig()
+	if err != nil {
+		return fmt.Errorf("select cluster context: %w", err)
+	}
+	config.Timeout = 15 * time.Second
+	client, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		return fmt.Errorf("create kubernetes client: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: ptr.To(uid)}}
+	switch kind {
+	case "service":
+		err = client.CoreV1().Services(namespace).Delete(ctx, name, opts)
+	case "deployment":
+		err = client.AppsV1().Deployments(namespace).Delete(ctx, name, opts)
+	default:
+		return fmt.Errorf("unsupported resource kind %q", kind)
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete %s with UID precondition: %w", kind, err)
+	}
+	return wait.PollUntilContextTimeout(
+		context.Background(), time.Second, 90*time.Second, true,
+		func(ctx context.Context) (bool, error) {
+			switch kind {
+			case "service":
+				_, err = client.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
+			case "deployment":
+				_, err = client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+			}
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			if err != nil {
+				return false, fmt.Errorf("wait for %s deletion: %w", kind, err)
+			}
+			return false, nil
+		},
+	)
+}
+
+func main() {
+	if err := deleteByUID(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+GO
+
+stop_proxy_listener() {
+  local pid="$proxy_pid"
+  local status=0
+  proxy_pid=''
+  [[ -n "$pid" ]] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || status=$?
+    for _ in {1..50}; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || status=$?
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+  return "$status"
+}
+
+start_proxy_listener() {
+  local mode="$1"
+  if ! python3 - <<'PY'
+import socket
+sock = socket.socket()
+try:
+    sock.bind(('127.0.0.1', 1081))
+finally:
+    sock.close()
+PY
+  then
+    echo 'refusing to start proxy-out: 127.0.0.1:1081 is already occupied' >&2
+    return 2
+  fi
+  local args=(proxy-out --listen-socks 127.0.0.1:1081 --context "$KUBE_CONTEXT")
+  if [[ "$mode" == host-egress ]]; then
+    args+=(--egress)
+  elif [[ "$mode" != cluster ]]; then
+    echo "unknown proxy-out mode: $mode" >&2
+    return 2
+  fi
+  ./bin/kubevpn "${args[@]}" >"$perf_helper_dir/proxy-$mode.log" 2>&1 &
+  proxy_pid=$!
+  if ! python3 - "$proxy_pid" <<'PY'
+import os
+import socket
+import sys
+import time
+pid = int(sys.argv[1])
+deadline = time.monotonic() + float(os.environ.get('PERF_PROXY_READY_SECONDS', '15'))
+while time.monotonic() < deadline:
+    try:
+        os.kill(pid, 0)
+        with socket.create_connection(('127.0.0.1', 1081), timeout=0.1):
+            raise SystemExit(0)
+    except (OSError, ProcessLookupError):
+        time.sleep(0.05)
+raise SystemExit('owned proxy-out listener did not become ready before the deadline')
+PY
+  then
+    stop_proxy_listener || true
+    return 1
+  fi
+}
+
 cleanup_perf_target() {
   local status=$?
   local cleanup_status=0
+  stop_proxy_listener || cleanup_status=$?
   if ((created_service)); then
-    kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-      delete service kubevpn-perf-target --ignore-not-found || cleanup_status=$?
+    go run "$perf_helper_dir/delete.go" service "$PERF_NAMESPACE" \
+      kubevpn-perf-target "$created_service_uid" || cleanup_status=$?
     created_service=0
   fi
   if ((created_deployment)); then
-    kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-      delete deployment kubevpn-perf-target --ignore-not-found || cleanup_status=$?
+    go run "$perf_helper_dir/delete.go" deployment "$PERF_NAMESPACE" \
+      kubevpn-perf-target "$created_deployment_uid" || cleanup_status=$?
     created_deployment=0
   fi
+  rm -rf "$perf_helper_dir"
   if ((status == 0)); then
     status=$cleanup_status
   fi
@@ -1049,77 +583,153 @@ cleanup_perf_target() {
 trap cleanup_perf_target EXIT
 
 existing_deployment="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  get deployment kubevpn-perf-target --ignore-not-found -o name)"
+  --request-timeout=15s get deployment kubevpn-perf-target --ignore-not-found -o name)"
 existing_service="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  get service kubevpn-perf-target --ignore-not-found -o name)"
+  --request-timeout=15s get service kubevpn-perf-target --ignore-not-found -o name)"
 if [[ -n "$existing_deployment" || -n "$existing_service" ]]; then
   printf 'pre-existing performance target resources; refusing to create or delete them\n' >&2
   exit 2
 fi
 
-kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  create deployment kubevpn-perf-target --image=nginx:1.27-alpine
+created_deployment_uid="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
+  --request-timeout=15s create deployment kubevpn-perf-target \
+  --image=nginx:1.27-alpine -o jsonpath='{.metadata.uid}')"
+[[ -n "$created_deployment_uid" ]]
 created_deployment=1
 kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  rollout status deployment/kubevpn-perf-target --timeout=120s
+  --request-timeout=15s rollout status deployment/kubevpn-perf-target --timeout=120s
 kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  exec deployment/kubevpn-perf-target -- \
+  --request-timeout=15s exec deployment/kubevpn-perf-target -- \
   dd if=/dev/urandom of=/usr/share/nginx/html/payload bs=1m count=64
-kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  expose deployment kubevpn-perf-target --port=80 --target-port=80
+created_service_uid="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
+  --request-timeout=15s expose deployment kubevpn-perf-target \
+  --port=80 --target-port=80 -o jsonpath='{.metadata.uid}')"
+[[ -n "$created_service_uid" ]]
 created_service=1
 ```
 
-Expected: deployment becomes available, the payload has exactly 64 MiB, and Service `kubevpn-perf-target` exists. If either identically named resource already exists, Step 1 exits 2 before creation and the trap deletes nothing. A later rollout, payload, expose, scenario, validation, or commit failure triggers deletion of only the resources whose ownership flags were set.
+Expected: deployment becomes available, the payload has exactly 64 MiB, and Service `kubevpn-perf-target` exists. If either identically named resource already exists, Step 1 exits 2 before creation and the trap deletes nothing. A later rollout, payload, expose, scenario, validation, or commit failure attempts both created-resource cleanups with server-side UID preconditions and bounded API/delete waits while preserving the original status. The same trap kills/waits only the owned proxy PID on success or failure.
 
-- [ ] **Step 2: Measure macOS to Service through port-forward transport**
+- [ ] **Step 2: Build the measured binary and measure macOS to Service through port-forward transport**
 
-After establishing the normal KubeVPN connection using the remote context, measure the target RTT in milliseconds and inspect the active connection's TLS and obfuscation settings. Set only non-secret state values; do not use the local-smoke `not-applicable` placeholders for real evidence:
+Build and run one exact binary for the CLI, daemon, and every standalone listener. Stop the previous daemon before reconnecting with `./bin/kubevpn`; otherwise the running daemon is not proven to come from this checkout. `make kubevpn` receives the full checkout SHA rather than its default abbreviated SHA. The version check also rejects an `unknown` or mismatched daemon version. Record machine model and CPU hardware separately from `uname` OS/architecture.
+
+`refresh_path_metadata` measures HTTP start-transfer round-trip latency through the selected direct or explicit-proxy transport. After every path or outer-transport change, inspect the newly active connection/listener and assign fresh non-secret `OBSERVED_TLS_STATE` and `OBSERVED_OBFUSCATION_STATE` values before calling it. The function clears prior results and unsets those observed inputs after each call, so a later path cannot silently reuse them.
 
 ```bash
-: "${PERF_RTT_MS:?set to the measured target RTT in milliseconds}"
-: "${PERF_TLS_STATE:?set to the observed TLS state, such as enabled or disabled}"
-: "${PERF_OBFUSCATION_STATE:?set to the observed obfuscation state, such as enabled or disabled}"
+SERVICE_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload
+PERF_CHECKOUT_REVISION="$(git rev-parse HEAD)"
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  echo 'real evidence requires a clean tracked checkout' >&2
+  exit 2
+fi
+./bin/kubevpn quit 2>/dev/null || true
+GIT_COMMIT="$PERF_CHECKOUT_REVISION" make kubevpn
+# Establish the normal connection with ./bin/kubevpn and the remote context before continuing.
+PERF_VERSION_OUTPUT="$(./bin/kubevpn version)"
+PERF_KUBEVPN_VERSION="$(awk -F': ' '/^    Version:/ {print $2}' <<<"$PERF_VERSION_OUTPUT")"
+PERF_DAEMON_VERSION="$(awk -F': ' '/^    Daemon:/ {print $2}' <<<"$PERF_VERSION_OUTPUT")"
+PERF_KUBEVPN_REVISION="$(awk -F': ' '/^    Git commit:/ {print $2}' <<<"$PERF_VERSION_OUTPUT")"
+[[ "$PERF_KUBEVPN_REVISION" == "$PERF_CHECKOUT_REVISION" ]]
+[[ -n "$PERF_KUBEVPN_VERSION" && "$PERF_KUBEVPN_VERSION" != unknown ]]
+[[ "$PERF_DAEMON_VERSION" == "$PERF_KUBEVPN_VERSION" ]]
+PERF_MACHINE="$(sysctl -n hw.model)"
+PERF_HARDWARE="$(sysctl -n machdep.cpu.brand_string)"
+export MACHINE="$PERF_MACHINE" HARDWARE="$PERF_HARDWARE"
+export KUBEVPN_VERSION="$PERF_KUBEVPN_VERSION" KUBEVPN_REVISION="$PERF_KUBEVPN_REVISION"
+unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+
+refresh_path_metadata() {
+  local label="$1"
+  local url="$2"
+  local proxy="${3:-}"
+  PERF_PATH_LABEL=''
+  PERF_RTT_MS=''
+  PERF_TLS_STATE=''
+  PERF_OBFUSCATION_STATE=''
+  : "${OBSERVED_TLS_STATE:?reinspect the newly active path and set its TLS state}"
+  : "${OBSERVED_OBFUSCATION_STATE:?reinspect the newly active path and set its obfuscation state}"
+  [[ "$OBSERVED_TLS_STATE" != not-applicable ]]
+  [[ "$OBSERVED_OBFUSCATION_STATE" != not-applicable ]]
+  local curl_args=(curl --disable --fail --silent --head --output /dev/null \
+    --write-out '%{time_starttransfer}' --max-time 30)
+  if [[ -n "$proxy" ]]; then
+    curl_args+=(--noproxy '' --proxy "$proxy")
+  else
+    curl_args+=(--proxy '' --noproxy '*')
+  fi
+  local rtt_seconds
+  rtt_seconds="$("${curl_args[@]}" "$url")"
+  PERF_RTT_MS="$(python3 - "$rtt_seconds" <<'PY'
+import math
+import sys
+value = float(sys.argv[1]) * 1000
+if not math.isfinite(value) or value <= 0:
+    raise SystemExit('measured path RTT must be finite and positive')
+print(f'{value:.6f}')
+PY
+)"
+  PERF_PATH_LABEL="$label"
+  PERF_TLS_STATE="$OBSERVED_TLS_STATE"
+  PERF_OBFUSCATION_STATE="$OBSERVED_OBFUSCATION_STATE"
+  unset OBSERVED_TLS_STATE OBSERVED_OBFUSCATION_STATE
+  printf 'path=%s rtt_ms=%s tls=%s obfuscation=%s\n' \
+    "$PERF_PATH_LABEL" "$PERF_RTT_MS" "$PERF_TLS_STATE" "$PERF_OBFUSCATION_STATE"
+}
+
+# Inspect the new Service/port-forward connection before assigning these values.
+OBSERVED_TLS_STATE="$SERVICE_PORT_FORWARD_TLS"
+OBSERVED_OBFUSCATION_STATE="$SERVICE_PORT_FORWARD_OBFUSCATION"
+refresh_path_metadata service-port-forward "$SERVICE_URL"
 ```
+
+Each invocation inherits the measured machine, hardware, and binary identity exported above and records the freshly bound `PATH_LABEL`:
 
 ```bash
 SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
+PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+TARGET_URL="$SERVICE_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-1.jsonl \
   hack/perf/real-matrix.sh
 SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=8 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
+PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+TARGET_URL="$SERVICE_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-8.jsonl \
   hack/perf/real-matrix.sh
 ```
 
-Expected: each new JSONL contains five successful runs. A failed DNS, connection, timeout, or HTTP result is an environment failure to diagnose, not a passing performance sample.
+Expected: each new JSONL contains five successful runs. A failed DNS, connection, timeout, or HTTP result is an environment failure to diagnose, not a passing performance sample. Both flow counts share one refresh because the path and outer transport do not change between them.
 
 - [ ] **Step 3: Measure macOS to Pod IP and client-to-client paths**
 
-Get the target Pod IP and measure the direct Pod URL:
+Get the target Pod IP, inspect the active path again, and refresh metadata before the direct Pod URL run:
 
 ```bash
 POD_IP="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  get pod -l app=kubevpn-perf-target -o jsonpath='{.items[0].status.podIP}')"
+  --request-timeout=15s get pod -l app=kubevpn-perf-target -o jsonpath='{.items[0].status.podIP}')"
+POD_URL="http://$POD_IP/payload"
+OBSERVED_TLS_STATE="$POD_PORT_FORWARD_TLS"
+OBSERVED_OBFUSCATION_STATE="$POD_PORT_FORWARD_OBFUSCATION"
+refresh_path_metadata pod-port-forward "$POD_URL"
 SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-TARGET_URL="http://$POD_IP/payload" \
+PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+TARGET_URL="$POD_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-pod-port-forward-1.jsonl \
   hack/perf/real-matrix.sh
 ```
 
-For client-to-client, start the same fixed-size HTTP payload on client B and set `TARGET_URL` to client B's KubeVPN TUN IP and actual HTTP port. Then run:
+For client-to-client, start the same fixed-size HTTP payload on client B and set `CLIENT_B_PAYLOAD_URL` to client B's KubeVPN TUN IP and actual HTTP port. Inspect the newly selected client-to-client path, assign fresh observed values, and refresh again:
 
 ```bash
+OBSERVED_TLS_STATE="$CLIENT_B_PORT_FORWARD_TLS"
+OBSERVED_OBFUSCATION_STATE="$CLIENT_B_PORT_FORWARD_OBFUSCATION"
+refresh_path_metadata client-b-port-forward "$CLIENT_B_PAYLOAD_URL"
 SCENARIO=crossclient TRANSPORT=port-forward RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 TARGET_URL="$CLIENT_B_PAYLOAD_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-crossclient-port-forward-1.jsonl \
   hack/perf/real-matrix.sh
@@ -1129,41 +739,49 @@ Expected: five successful runs when client B is available. If no second client i
 
 - [ ] **Step 4: Measure both proxy-out connector modes**
 
-Start standalone cluster mode on `127.0.0.1:1081`, then run:
+Use only the owned listener helpers from Step 1. Each helper refuses a pre-occupied port, records exactly one background PID, performs bounded readiness, and is stopped through the same function used by the `EXIT` trap. Refresh metadata after every connector-mode change:
 
 ```bash
+PROXY_URL=socks5h://127.0.0.1:1081
+start_proxy_listener cluster
+OBSERVED_TLS_STATE="$PROXY_CLUSTER_TLS"
+OBSERVED_OBFUSCATION_STATE="$PROXY_CLUSTER_OBFUSCATION"
+refresh_path_metadata proxy-cluster-connector "$SERVICE_URL" "$PROXY_URL"
 SCENARIO=proxy-out TRANSPORT=cluster-connector RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-PROXY_URL=socks5h://127.0.0.1:1081 \
-TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
+PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+PROXY_URL="$PROXY_URL" TARGET_URL="$SERVICE_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-cluster-connector-1.jsonl \
   hack/perf/real-matrix.sh
-```
+stop_proxy_listener
 
-Stop that listener. Start standalone `kubevpn proxy-out --listen-socks 127.0.0.1:1081 --egress` under an active KubeVPN connection, then run:
-
-```bash
+start_proxy_listener host-egress
+OBSERVED_TLS_STATE="$PROXY_HOST_TLS"
+OBSERVED_OBFUSCATION_STATE="$PROXY_HOST_OBFUSCATION"
+refresh_path_metadata proxy-host-egress "$SERVICE_URL" "$PROXY_URL"
 SCENARIO=proxy-out TRANSPORT=host-egress RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-PROXY_URL=socks5h://127.0.0.1:1081 \
-TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
+PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+PROXY_URL="$PROXY_URL" TARGET_URL="$SERVICE_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-host-egress-1.jsonl \
   hack/perf/real-matrix.sh
+stop_proxy_listener
 ```
 
-Expected: each mode produces five successful runs and is compared only with its own baseline.
+Expected: each mode produces five successful runs and is compared only with its own baseline. Any failure triggers the same PID cleanup as normal completion; no prose-only stop step is required.
 
 - [ ] **Step 5: Measure the SSH outer transport**
 
-Reconnect using the user's existing SSH jump configuration and verify the active data path is SSH. Use the same Service URL and output schema:
+Reconnect with `./bin/kubevpn` using the user's existing SSH jump configuration, verify the active data path is SSH, inspect its newly active TLS/obfuscation settings, and refresh rather than reusing the port-forward metadata:
 
 ```bash
+OBSERVED_TLS_STATE="$SERVICE_SSH_TLS"
+OBSERVED_OBFUSCATION_STATE="$SERVICE_SSH_OBFUSCATION"
+refresh_path_metadata service-ssh "$SERVICE_URL"
 SCENARIO=cluster TRANSPORT=ssh RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
+PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+TARGET_URL="$SERVICE_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-ssh-1.jsonl \
   hack/perf/real-matrix.sh
 ```
@@ -1172,70 +790,128 @@ Expected: five successful runs only when SSH credentials and a reachable SSH dat
 
 - [ ] **Step 6: Validate and commit only successfully generated real results**
 
+Set `PERF_EVIDENCE_BATCH` to a newline-delimited list of only the current batch's paths. Do not populate it from a glob: previously committed files may be included for schema validation, but only newly generated files are checked against current `HEAD` and committed incrementally. An empty batch skips validation and commits even if unrelated content is staged; a nonempty batch rejects unrelated staged paths.
+
 ```bash
-python3 - <<'PY'
+batch_paths=()
+while IFS= read -r path; do
+  [[ -z "$path" ]] || batch_paths+=("$path")
+done <<< "${PERF_EVIDENCE_BATCH:-}"
+if ((${#batch_paths[@]} == 0)); then
+  echo 'no current real-evidence batch; skip validation and commit'
+else
+python3 - "${batch_paths[@]}" <<'PY'
 import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 
 expected_by_name = {
-    '2026-12-12-real-cluster-port-forward-1.jsonl': ('cluster', 'port-forward', 1),
-    '2026-12-12-real-cluster-port-forward-8.jsonl': ('cluster', 'port-forward', 8),
-    '2026-12-12-real-cluster-pod-port-forward-1.jsonl': ('cluster', 'port-forward', 1),
-    '2026-12-12-real-crossclient-port-forward-1.jsonl': ('crossclient', 'port-forward', 1),
-    '2026-12-12-real-proxy-out-cluster-connector-1.jsonl': ('proxy-out', 'cluster-connector', 1),
-    '2026-12-12-real-proxy-out-host-egress-1.jsonl': ('proxy-out', 'host-egress', 1),
-    '2026-12-12-real-cluster-ssh-1.jsonl': ('cluster', 'ssh', 1),
+    '2026-12-12-real-cluster-port-forward-1.jsonl': ('cluster', 'port-forward', 1, 'service-port-forward'),
+    '2026-12-12-real-cluster-port-forward-8.jsonl': ('cluster', 'port-forward', 8, 'service-port-forward'),
+    '2026-12-12-real-cluster-pod-port-forward-1.jsonl': ('cluster', 'port-forward', 1, 'pod-port-forward'),
+    '2026-12-12-real-crossclient-port-forward-1.jsonl': ('crossclient', 'port-forward', 1, 'client-b-port-forward'),
+    '2026-12-12-real-proxy-out-cluster-connector-1.jsonl': ('proxy-out', 'cluster-connector', 1, 'proxy-cluster-connector'),
+    '2026-12-12-real-proxy-out-host-egress-1.jsonl': ('proxy-out', 'host-egress', 1, 'proxy-host-egress'),
+    '2026-12-12-real-cluster-ssh-1.jsonl': ('cluster', 'ssh', 1, 'service-ssh'),
 }
-paths = sorted(Path('docs/superpowers/specs').glob('2026-12-12-real-*.jsonl'))
-if not paths:
-    print('no real results were generated; keep all scenarios unverified')
-    raise SystemExit(0)
+sanitized_command = (
+    'curl --disable --fail --silent --output /dev/null --write-out '
+    '"%{time_total} %{size_download}\\n" --max-time 120 '
+    '[direct: --proxy "" --noproxy "*"; explicit: --noproxy "" --proxy PROXY_URL] '
+    'TARGET_URL; URL values omitted'
+)
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+def reject_json_constant(value):
+    raise ValueError(f'non-standard JSON constant: {value}')
+
+def finite_number(value):
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+def tracked_in_head(path):
+    return subprocess.run(
+        ['git', 'cat-file', '-e', f'HEAD:{path.as_posix()}'],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+paths = [Path(value) for value in sys.argv[1:]]
+require(paths, 'the current evidence batch must not be empty')
+require(len(set(paths)) == len(paths), 'duplicate evidence path in current batch')
 revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 for path in paths:
-    assert path.name in expected_by_name, (str(path), 'missing scenario expectations')
-    scenario, transport, flows = expected_by_name[path.name]
-    rows = [json.loads(line) for line in path.read_text().splitlines()]
-    assert len(rows) == 5, (str(path), len(rows))
-    assert [row['run'] for row in rows] == [1, 2, 3, 4, 5], str(path)
+    require(not path.is_absolute() and '..' not in path.parts, (str(path), 'unsafe path'))
+    require(path.parent == Path('docs/superpowers/specs'), (str(path), 'unexpected directory'))
+    require(path.is_file(), (str(path), 'missing evidence file'))
+    require(path.name in expected_by_name, (str(path), 'missing scenario expectations'))
+    is_new = not tracked_in_head(path)
+    scenario, transport, flows, path_label = expected_by_name[path.name]
+    rows = [
+        json.loads(line, parse_constant=reject_json_constant)
+        for line in path.read_text().splitlines()
+    ]
+    require(len(rows) == 5, (str(path), len(rows)))
+    require(all(isinstance(row, dict) for row in rows), str(path))
+    require([row.get('run') for row in rows] == [1, 2, 3, 4, 5], str(path))
     for row in rows:
-        assert row['scenario'] == scenario, (str(path), row['scenario'])
-        assert row['transport'] == transport, (str(path), row['transport'])
-        assert row['revision'] == revision, (str(path), row['revision'])
-        assert row['flows'] == flows, (str(path), row['flows'])
-        assert row['platform'], str(path)
-        assert row['go_version'], str(path)
-        assert row['cluster_context'] and row['cluster_context'] != 'not-applicable', str(path)
-        assert isinstance(row['rtt_ms'], (int, float)) and row['rtt_ms'] > 0, str(path)
-        assert row['tls'] and row['tls'] != 'not-applicable', str(path)
-        assert row['obfuscation'] and row['obfuscation'] != 'not-applicable', str(path)
-        assert row['command'], str(path)
-        assert row['expected_payload_bytes'] == 67108864, str(path)
-        assert row['total_bytes'] == 67108864 * flows, str(path)
-        assert row['wall_seconds'] > 0, str(path)
-        assert len(row['request_seconds']) == flows, str(path)
-        assert all(seconds > 0 for seconds in row['request_seconds']), str(path)
-        assert row['aggregate_MBps'] > 0, str(path)
-        assert math.isclose(
+        require(row.get('scenario') == scenario, (str(path), row.get('scenario')))
+        require(row.get('transport') == transport, (str(path), row.get('transport')))
+        require(row.get('path_label') == path_label, (str(path), row.get('path_label')))
+        require(isinstance(row.get('revision'), str) and row['revision'], str(path))
+        require(isinstance(row.get('kubevpn_revision'), str) and row['kubevpn_revision'], str(path))
+        if is_new:
+            require(row['revision'] == revision, (str(path), 'checkout revision'))
+            require(row['kubevpn_revision'] == revision, (str(path), 'binary revision'))
+        require(row.get('flows') == flows, (str(path), row.get('flows')))
+        for field in ('platform', 'machine', 'hardware', 'go_version', 'kubevpn_version'):
+            require(isinstance(row.get(field), str) and row[field], (str(path), field))
+        for field in ('machine', 'hardware', 'kubevpn_version'):
+            require(row[field] not in {'not-applicable', 'unknown'}, (str(path), field))
+        require(row.get('cluster_context') and row['cluster_context'] != 'not-applicable', str(path))
+        require(finite_number(row.get('rtt_ms')) and row['rtt_ms'] > 0, str(path))
+        require(row.get('tls') and row['tls'] != 'not-applicable', str(path))
+        require(row.get('obfuscation') and row['obfuscation'] != 'not-applicable', str(path))
+        require(row.get('command') == sanitized_command, (str(path), 'sanitized command'))
+        require(row.get('expected_payload_bytes') == 67108864, str(path))
+        require(row.get('total_bytes') == 67108864 * flows, str(path))
+        require(finite_number(row.get('wall_seconds')) and row['wall_seconds'] > 0, str(path))
+        request_seconds = row.get('request_seconds')
+        require(isinstance(request_seconds, list) and len(request_seconds) == flows, str(path))
+        require(all(finite_number(seconds) and seconds > 0 for seconds in request_seconds), str(path))
+        require(finite_number(row.get('aggregate_MBps')) and row['aggregate_MBps'] > 0, str(path))
+        require(math.isclose(
             row['aggregate_MBps'], row['total_bytes'] / row['wall_seconds'] / 1_000_000,
             rel_tol=1e-12,
-        ), str(path)
-    print(path, 'five sequential validated real samples: PASS')
+        ), str(path))
+    print(path, 'five sequential validated real samples: PASS', 'new' if is_new else 'historical')
 subprocess.run(['git', 'add', '--', *map(str, paths)], check=True)
+allowed = {path.as_posix() for path in paths}
+staged = subprocess.check_output(
+    ['git', 'diff', '--cached', '--name-only', '-z'], text=True,
+).split('\0')
+unexpected = sorted(path for path in staged if path and path not in allowed)
+require(not unexpected, f'unrelated staged paths refused: {unexpected}')
 PY
-if git diff --cached --quiet; then
-  echo 'no real transport results to commit'
+if git diff --cached --quiet -- "${batch_paths[@]}"; then
+  echo 'no changes in the current real-evidence batch'
 else
   go build ./...
   go vet ./pkg/...
   go test ./pkg/...
   make ut-compile
-  git commit -m "docs: record real transport performance matrix"
+  git commit --only -m "docs: record real transport performance matrix" -- "${batch_paths[@]}"
+fi
 fi
 ```
 
-Expected: only complete five-run files with sequential run numbers and the scenario-specific scenario, transport, current revision, flow count, 64 MiB per-flow payload, required metadata, and elapsed-wall-time aggregate throughput are committed. Unknown filenames are rejected rather than silently accepted. If no files match the glob, skip the validation and commit, and report every real scenario as not verified instead of creating empty evidence.
+Expected: only complete five-run files in the explicit current batch with sequential run numbers, scenario-specific path labels, 64 MiB per-flow payloads, finite numeric metadata, exact sanitized commands, and elapsed-wall-time aggregate throughput are committed. New files must match current `HEAD` in both checkout and measured-binary revisions; historical files receive the same schema/scenario checks without a stale-revision rejection. Empty batches skip commits based only on the batch list, unrelated staged paths reject nonempty batches, and unknown filenames are rejected. Unavailable scenarios remain not verified instead of creating empty evidence.
 
 - [ ] **Step 7: Close the ownership-aware cleanup path**
 
@@ -1246,7 +922,7 @@ cleanup_perf_target
 trap - EXIT
 ```
 
-Expected: only the test Service and deployment actually created by Step 1 are deleted. Pre-existing names abort Step 1 with both ownership flags at zero; no path removes the traffic manager or any pre-existing workload.
+Expected: only the test Service and deployment UIDs actually captured by Step 1 are deleted with server-side preconditions. Pre-existing names abort Step 1 with both ownership flags at zero; same-name replacements fail the UID precondition rather than being deleted. No path removes the traffic manager, a pre-existing workload, or an unrelated listener/process.
 
 ---
 
@@ -1275,6 +951,7 @@ Expected: every command exits 0. `TestPing` is not used as a performance signal 
 
 ```bash
 go test ./pkg/localproxy -count=1
+python3 hack/perf/real_matrix_regression.py
 bash -n hack/perf/real-matrix.sh
 go test ./pkg/localproxy -run '^$' \
   -bench 'BenchmarkProxyOut(Throughput|Connect)$' \
@@ -1304,18 +981,42 @@ Use this exact decision rule:
 - [ ] **Step 5: Commit any remaining verification evidence**
 
 ```bash
-git add docs/superpowers/plans/2026-12-12-kubevpn-transport-performance-baseline.md \
-  docs/superpowers/specs hack/perf pkg/localproxy/relay_bench_test.go
+verification_paths=(
+  docs/superpowers/plans/2026-12-12-kubevpn-transport-performance-baseline.md
+  docs/superpowers/specs/2026-12-12-localproxy-performance-baseline.txt
+  docs/superpowers/specs/2026-12-12-localproxy-performance-baseline-fixture.txt
+  docs/superpowers/specs/2026-12-12-tunnel-performance-baseline-5.txt
+  docs/superpowers/specs/2026-12-12-localproxy-performance-profile.txt
+  hack/perf/real-matrix.sh
+  hack/perf/real_matrix_regression.py
+  pkg/localproxy/relay_bench_test.go
+)
+git add -- "${verification_paths[@]}"
 git diff --cached --check
-git diff --cached --name-only
-if git diff --cached --quiet; then
+python3 - "${verification_paths[@]}" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+allowed = {Path(value).as_posix() for value in sys.argv[1:]}
+staged = subprocess.check_output(
+    ['git', 'diff', '--cached', '--name-only', '-z'], text=True,
+).split('\0')
+unexpected = sorted(path for path in staged if path and path not in allowed)
+if unexpected:
+    raise ValueError(f'unrelated staged paths refused: {unexpected}')
+PY
+if git diff --cached --quiet -- "${verification_paths[@]}"; then
   echo 'no remaining measurement evidence to commit'
 else
-  git commit -m "docs: complete transport performance measurement foundation"
+  go build ./...
+  go vet ./pkg/...
+  go test ./pkg/...
+  make ut-compile
+  git commit --only -m "docs: complete transport performance measurement foundation" -- "${verification_paths[@]}"
 fi
 ```
 
-Expected: the staged list contains only this plan and new, uncommitted evidence from Tasks 3–5; if there is no remaining evidence, skip the commit rather than creating an empty one.
+Expected: the explicit list contains only this plan, measurement tooling, fixture, and frozen evidence. Any unrelated staged path aborts before the full verification loop or commit; an empty diff within the listed paths skips the commit.
 
 ## Final Reporting Contract
 

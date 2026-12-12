@@ -13,6 +13,14 @@ CLUSTER_CONTEXT="${CLUSTER_CONTEXT:-not-applicable}"
 RTT_MS="${RTT_MS:-0}"
 TLS="${TLS:-not-applicable}"
 OBFUSCATION="${OBFUSCATION:-not-applicable}"
+MACHINE="${MACHINE:-not-applicable}"
+HARDWARE="${HARDWARE:-not-applicable}"
+KUBEVPN_VERSION="${KUBEVPN_VERSION:-not-applicable}"
+KUBEVPN_REVISION="${KUBEVPN_REVISION:-not-applicable}"
+PATH_LABEL="${PATH_LABEL:-not-applicable}"
+
+# Never allow ambient curl proxy configuration to select the measured transport.
+unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
 
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || { echo "RUNS must be a positive integer" >&2; exit 2; }
 [[ "$FLOWS" =~ ^[1-9][0-9]*$ ]] || { echo "FLOWS must be a positive integer" >&2; exit 2; }
@@ -21,9 +29,22 @@ OBFUSCATION="${OBFUSCATION:-not-applicable}"
 [[ -n "$CLUSTER_CONTEXT" ]] || { echo "CLUSTER_CONTEXT must not be empty" >&2; exit 2; }
 [[ -n "$TLS" ]] || { echo "TLS must not be empty" >&2; exit 2; }
 [[ -n "$OBFUSCATION" ]] || { echo "OBFUSCATION must not be empty" >&2; exit 2; }
+[[ -n "$MACHINE" ]] || { echo "MACHINE must not be empty" >&2; exit 2; }
+[[ -n "$HARDWARE" ]] || { echo "HARDWARE must not be empty" >&2; exit 2; }
+[[ -n "$KUBEVPN_VERSION" ]] || { echo "KUBEVPN_VERSION must not be empty" >&2; exit 2; }
+[[ -n "$KUBEVPN_REVISION" ]] || { echo "KUBEVPN_REVISION must not be empty" >&2; exit 2; }
+[[ -n "$PATH_LABEL" ]] || { echo "PATH_LABEL must not be empty" >&2; exit 2; }
 for tool in curl python3 git go; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
+
+python3 - "$RTT_MS" <<'PY'
+import math
+import sys
+rtt_ms = float(sys.argv[1])
+if not math.isfinite(rtt_ms) or rtt_ms < 0:
+    raise SystemExit("RTT_MS must be finite and non-negative")
+PY
 
 # Bash noclobber uses exclusive creation, so competing runners cannot share evidence.
 if ! (set -o noclobber; : >"$OUTPUT") 2>/dev/null; then
@@ -37,10 +58,12 @@ platform="$(uname -srm)"
 go_version="$(go version)"
 export SCENARIO TRANSPORT TARGET_URL PROXY_URL EXPECTED_PAYLOAD_BYTES
 export CLUSTER_CONTEXT RTT_MS TLS OBFUSCATION revision platform go_version
+export MACHINE HARDWARE KUBEVPN_VERSION KUBEVPN_REVISION PATH_LABEL
 
 for ((run = 1; run <= RUNS; run++)); do
   python3 - "$workdir" "$FLOWS" "$run" >>"$OUTPUT" <<'PY'
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -49,30 +72,64 @@ import time
 
 workdir = pathlib.Path(sys.argv[1])
 flows, run = map(int, sys.argv[2:4])
+rtt_ms = float(os.environ["RTT_MS"])
+if not math.isfinite(rtt_ms) or rtt_ms < 0:
+    raise SystemExit("RTT_MS must be finite and non-negative")
 command = [
-    "curl", "--fail", "--silent", "--output", "/dev/null",
+    "curl", "--disable", "--fail", "--silent", "--output", "/dev/null",
     "--write-out", "%{time_total} %{size_download}\n", "--max-time", "120",
 ]
 if os.environ["PROXY_URL"]:
-    command.extend(["--proxy", os.environ["PROXY_URL"]])
+    command.extend(["--noproxy", "", "--proxy", os.environ["PROXY_URL"]])
+else:
+    command.extend(["--proxy", "", "--noproxy", "*"])
 command.append(os.environ["TARGET_URL"])
+curl_env = {
+    key: value for key, value in os.environ.items()
+    if key.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+}
 
 processes = []
-started_ns = time.monotonic_ns()
-for flow in range(1, flows + 1):
-    with (workdir / str(flow)).open("w") as output:
-        process = subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL)
-    processes.append(process)
-status = 0
-for flow, process in enumerate(processes, start=1):
-    returncode = process.wait()
-    if returncode:
-        status = returncode
-        print(
-            f"run {run} flow {flow}: request failed; curl diagnostics suppressed",
-            file=sys.stderr,
-        )
-finished_ns = time.monotonic_ns()
+try:
+    started_ns = time.monotonic_ns()
+    for flow in range(1, flows + 1):
+        with (workdir / str(flow)).open("w") as output:
+            process = subprocess.Popen(
+                command, stdout=output, stderr=subprocess.DEVNULL, env=curl_env,
+            )
+        processes.append(process)
+    status = 0
+    for flow, process in enumerate(processes, start=1):
+        returncode = process.wait()
+        if returncode:
+            status = returncode
+            print(
+                f"run {run} flow {flow}: request failed; curl diagnostics suppressed",
+                file=sys.stderr,
+            )
+    finished_ns = time.monotonic_ns()
+except BaseException:
+    running = [process for process in processes if process.poll() is None]
+    for process in running:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + 1.0
+    for process in running:
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    for process in running:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+    for process in processes:
+        process.wait()
+    raise
 if status:
     raise SystemExit(status)
 
@@ -80,7 +137,7 @@ rows = []
 for flow in range(1, flows + 1):
     seconds, size = (workdir / str(flow)).read_text().strip().split()
     rows.append((float(seconds), int(size)))
-if not rows or any(seconds < 0 or size <= 0 for seconds, size in rows):
+if not rows or any(not math.isfinite(seconds) or seconds < 0 or size <= 0 for seconds, size in rows):
     raise SystemExit("empty or invalid response payload")
 expected_bytes = int(os.environ["EXPECTED_PAYLOAD_BYTES"])
 if expected_bytes and any(size != expected_bytes for _, size in rows):
@@ -94,12 +151,22 @@ result = {
     "transport": os.environ["TRANSPORT"],
     "revision": os.environ["revision"],
     "platform": os.environ["platform"],
+    "machine": os.environ["MACHINE"],
+    "hardware": os.environ["HARDWARE"],
     "go_version": os.environ["go_version"],
+    "kubevpn_version": os.environ["KUBEVPN_VERSION"],
+    "kubevpn_revision": os.environ["KUBEVPN_REVISION"],
+    "path_label": os.environ["PATH_LABEL"],
     "cluster_context": os.environ["CLUSTER_CONTEXT"],
-    "rtt_ms": float(os.environ["RTT_MS"]),
+    "rtt_ms": rtt_ms,
     "tls": os.environ["TLS"],
     "obfuscation": os.environ["OBFUSCATION"],
-    "command": "curl --fail --silent --output /dev/null --max-time 120 [--proxy PROXY_URL] TARGET_URL; URL values omitted",
+    "command": (
+        'curl --disable --fail --silent --output /dev/null --write-out '
+        '"%{time_total} %{size_download}\\n" --max-time 120 '
+        '[direct: --proxy "" --noproxy "*"; explicit: --noproxy "" --proxy PROXY_URL] '
+        'TARGET_URL; URL values omitted'
+    ),
     "run": run,
     "flows": flows,
     "expected_payload_bytes": expected_bytes,
@@ -108,6 +175,6 @@ result = {
     "aggregate_MBps": total_bytes / wall_seconds / 1_000_000,
     "request_seconds": [seconds for seconds, _ in rows],
 }
-print(json.dumps(result, sort_keys=True))
+print(json.dumps(result, sort_keys=True, allow_nan=False))
 PY
 done
