@@ -18,6 +18,8 @@ import (
 
 const proxyBenchChunkSize = 32 * 1024
 
+var proxyBenchIOTimeout = 30 * time.Second
+
 type proxyBenchConnector struct{ addr string }
 
 func (c proxyBenchConnector) Connect(ctx context.Context, _ string, _ int) (net.Conn, error) {
@@ -104,11 +106,25 @@ func startProxyBenchServer(b *testing.B, protocol string, connector Connector) s
 	return ln.Addr().String()
 }
 
+type proxyBenchDialer struct{}
+
+func (proxyBenchDialer) Dial(network, addr string) (net.Conn, error) {
+	conn, err := net.DialTimeout(network, addr, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if err = conn.SetDeadline(time.Now().Add(proxyBenchIOTimeout)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 func dialProxyBench(protocol, proxyAddr, targetAddr string) (net.Conn, error) {
 	var conn net.Conn
 	switch protocol {
 	case "socks5":
-		dialer, err := xproxy.SOCKS5("tcp", proxyAddr, nil, xproxy.Direct)
+		dialer, err := xproxy.SOCKS5("tcp", proxyAddr, nil, proxyBenchDialer{})
 		if err != nil {
 			return nil, err
 		}
@@ -118,7 +134,7 @@ func dialProxyBench(protocol, proxyAddr, targetAddr string) (net.Conn, error) {
 		}
 	case "http-connect":
 		var err error
-		conn, err = net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+		conn, err = (proxyBenchDialer{}).Dial("tcp", proxyAddr)
 		if err != nil {
 			return nil, err
 		}
@@ -138,8 +154,67 @@ func dialProxyBench(protocol, proxyAddr, targetAddr string) (net.Conn, error) {
 	default:
 		return nil, fmt.Errorf("unknown benchmark protocol %s", protocol)
 	}
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(proxyBenchIOTimeout))
 	return conn, nil
+}
+
+func TestDialProxyBenchHandshakeTimeout(t *testing.T) {
+	originalTimeout := proxyBenchIOTimeout
+	proxyBenchIOTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { proxyBenchIOTimeout = originalTimeout })
+
+	for _, protocol := range []string{"socks5", "http-connect"} {
+		t.Run(protocol, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			accepted := make(chan net.Conn, 1)
+			acceptDone := make(chan struct{})
+			go func() {
+				defer close(acceptDone)
+				conn, acceptErr := ln.Accept()
+				if acceptErr == nil {
+					accepted <- conn
+				}
+			}()
+			t.Cleanup(func() {
+				_ = ln.Close()
+				<-acceptDone
+				select {
+				case conn := <-accepted:
+					_ = conn.Close()
+				default:
+				}
+			})
+
+			type dialResult struct {
+				conn net.Conn
+				err  error
+			}
+			resultCh := make(chan dialResult, 1)
+			start := time.Now()
+			go func() {
+				conn, dialErr := dialProxyBench(protocol, ln.Addr().String(), "example.com:80")
+				resultCh <- dialResult{conn: conn, err: dialErr}
+			}()
+
+			select {
+			case result := <-resultCh:
+				if result.conn != nil {
+					_ = result.conn.Close()
+				}
+				if result.err == nil {
+					t.Fatal("expected stalled handshake to fail")
+				}
+				if elapsed := time.Since(start); elapsed >= time.Second {
+					t.Fatalf("stalled handshake returned after %s", elapsed)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stalled handshake did not return within 1s")
+			}
+		})
+	}
 }
 
 func writeProxyBenchAll(w io.Writer, p []byte) error {
@@ -175,6 +250,13 @@ func BenchmarkProxyOutThroughput(b *testing.B) {
 					proxyAddr := startProxyBenchServer(b, protocol, connector)
 
 					conns := make([]net.Conn, flows)
+					defer func() {
+						for _, conn := range conns {
+							if conn != nil {
+								_ = conn.Close()
+							}
+						}
+					}()
 					for i := range conns {
 						conn, err := dialProxyBench(protocol, proxyAddr, target)
 						if err != nil {
@@ -182,11 +264,6 @@ func BenchmarkProxyOutThroughput(b *testing.B) {
 						}
 						conns[i] = conn
 					}
-					defer func() {
-						for _, conn := range conns {
-							_ = conn.Close()
-						}
-					}()
 
 					chunk := make([]byte, proxyBenchChunkSize)
 					var remaining atomic.Int64
