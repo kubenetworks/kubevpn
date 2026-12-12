@@ -382,8 +382,9 @@ git commit -m "test: add localproxy transport benchmarks"
 
 **Interfaces:**
 - Consumes required environment variables: `SCENARIO`, `TRANSPORT`, `TARGET_URL`, `OUTPUT`.
-- Consumes optional environment variables: `PROXY_URL`, `RUNS` (default `5`), `FLOWS` (default `1`).
-- Produces: one JSON object per run in a new `OUTPUT` file; credentials and proxy URLs are never written.
+- Consumes optional environment variables: `PROXY_URL`, `RUNS` (default `5`), `FLOWS` (default `1`), `EXPECTED_PAYLOAD_BYTES` (default `0`, meaning no fixed-size assertion), `CLUSTER_CONTEXT` (default `not-applicable`), `RTT_MS` (default `0`), `TLS` (default `not-applicable`), and `OBFUSCATION` (default `not-applicable`).
+- Produces: one JSON object per run in an atomically created new `OUTPUT` file. Each row retains scenario, transport, revision, platform, run, flow count, elapsed monotonic `wall_seconds`, individual `request_seconds`, and aggregate throughput; it also records Go version, cluster context, RTT, expected bytes per flow, TLS/obfuscation state, and a sanitized command description.
+- Refuses an existing output with exit 2 before any request. Raw curl diagnostics and credential-bearing target/proxy URLs are never printed or written.
 
 - [ ] **Step 1: Add the matrix runner**
 
@@ -400,69 +401,101 @@ set -euo pipefail
 RUNS="${RUNS:-5}"
 FLOWS="${FLOWS:-1}"
 PROXY_URL="${PROXY_URL:-}"
+EXPECTED_PAYLOAD_BYTES="${EXPECTED_PAYLOAD_BYTES:-0}"
+CLUSTER_CONTEXT="${CLUSTER_CONTEXT:-not-applicable}"
+RTT_MS="${RTT_MS:-0}"
+TLS="${TLS:-not-applicable}"
+OBFUSCATION="${OBFUSCATION:-not-applicable}"
 
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || { echo "RUNS must be a positive integer" >&2; exit 2; }
 [[ "$FLOWS" =~ ^[1-9][0-9]*$ ]] || { echo "FLOWS must be a positive integer" >&2; exit 2; }
-[[ ! -e "$OUTPUT" ]] || { echo "refusing to overwrite $OUTPUT" >&2; exit 2; }
-for tool in curl python3 git; do
+[[ "$EXPECTED_PAYLOAD_BYTES" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "EXPECTED_PAYLOAD_BYTES must be a non-negative integer" >&2; exit 2; }
+[[ "$RTT_MS" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "RTT_MS must be a non-negative number" >&2; exit 2; }
+[[ -n "$CLUSTER_CONTEXT" ]] || { echo "CLUSTER_CONTEXT must not be empty" >&2; exit 2; }
+[[ -n "$TLS" ]] || { echo "TLS must not be empty" >&2; exit 2; }
+[[ -n "$OBFUSCATION" ]] || { echo "OBFUSCATION must not be empty" >&2; exit 2; }
+for tool in curl python3 git go; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
 
+# Bash noclobber uses exclusive creation, so competing runners cannot share evidence.
+if ! (set -o noclobber; : >"$OUTPUT") 2>/dev/null; then
+  echo "refusing to create output; path exists or is not writable" >&2
+  exit 2
+fi
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 revision="$(git rev-parse HEAD)"
 platform="$(uname -srm)"
-touch "$OUTPUT"
+go_version="$(go version)"
+export SCENARIO TRANSPORT TARGET_URL PROXY_URL EXPECTED_PAYLOAD_BYTES
+export CLUSTER_CONTEXT RTT_MS TLS OBFUSCATION revision platform go_version
 
 for ((run = 1; run <= RUNS; run++)); do
-  pids=()
-  for ((flow = 1; flow <= FLOWS; flow++)); do
-    args=(curl --fail --silent --show-error --output /dev/null
-      --write-out '%{time_total} %{size_download}\n' --max-time 120)
-    if [[ -n "$PROXY_URL" ]]; then
-      args+=(--proxy "$PROXY_URL")
-    fi
-    "${args[@]}" "$TARGET_URL" >"$workdir/$flow" 2>"$workdir/$flow.err" &
-    pids+=("$!")
-  done
-  status=0
-  for pid in "${pids[@]}"; do
-    wait "$pid" || status=$?
-  done
-  if ((status != 0)); then
-    for ((flow = 1; flow <= FLOWS; flow++)); do
-      if [[ -s "$workdir/$flow.err" ]]; then
-        printf 'flow %d: ' "$flow" >&2
-        command cat "$workdir/$flow.err" >&2
-      fi
-    done
-    exit "$status"
-  fi
-
-  python3 - "$workdir" "$FLOWS" "$SCENARIO" "$TRANSPORT" "$revision" "$platform" "$run" >>"$OUTPUT" <<'PY'
+  python3 - "$workdir" "$FLOWS" "$run" >>"$OUTPUT" <<'PY'
 import json
+import os
 import pathlib
+import subprocess
 import sys
+import time
 
 workdir = pathlib.Path(sys.argv[1])
-flows = int(sys.argv[2])
-scenario, transport, revision, platform = sys.argv[3:7]
-run = int(sys.argv[7])
+flows, run = map(int, sys.argv[2:4])
+command = [
+    "curl", "--fail", "--silent", "--output", "/dev/null",
+    "--write-out", "%{time_total} %{size_download}\n", "--max-time", "120",
+]
+if os.environ["PROXY_URL"]:
+    command.extend(["--proxy", os.environ["PROXY_URL"]])
+command.append(os.environ["TARGET_URL"])
+
+processes = []
+started_ns = time.monotonic_ns()
+for flow in range(1, flows + 1):
+    with (workdir / str(flow)).open("w") as output:
+        process = subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL)
+    processes.append(process)
+status = 0
+for flow, process in enumerate(processes, start=1):
+    returncode = process.wait()
+    if returncode:
+        status = returncode
+        print(
+            f"run {run} flow {flow}: request failed; curl diagnostics suppressed",
+            file=sys.stderr,
+        )
+finished_ns = time.monotonic_ns()
+if status:
+    raise SystemExit(status)
+
 rows = []
 for flow in range(1, flows + 1):
     seconds, size = (workdir / str(flow)).read_text().strip().split()
     rows.append((float(seconds), int(size)))
-if not rows or any(size <= 0 for _, size in rows):
+if not rows or any(seconds < 0 or size <= 0 for seconds, size in rows):
     raise SystemExit("empty or invalid response payload")
-wall_seconds = max(seconds for seconds, _ in rows)
+expected_bytes = int(os.environ["EXPECTED_PAYLOAD_BYTES"])
+if expected_bytes and any(size != expected_bytes for _, size in rows):
+    raise SystemExit("response payload size did not match EXPECTED_PAYLOAD_BYTES")
+wall_seconds = (finished_ns - started_ns) / 1_000_000_000
+if wall_seconds <= 0:
+    raise SystemExit("invalid elapsed wall time")
 total_bytes = sum(size for _, size in rows)
 result = {
-    "scenario": scenario,
-    "transport": transport,
-    "revision": revision,
-    "platform": platform,
+    "scenario": os.environ["SCENARIO"],
+    "transport": os.environ["TRANSPORT"],
+    "revision": os.environ["revision"],
+    "platform": os.environ["platform"],
+    "go_version": os.environ["go_version"],
+    "cluster_context": os.environ["CLUSTER_CONTEXT"],
+    "rtt_ms": float(os.environ["RTT_MS"]),
+    "tls": os.environ["TLS"],
+    "obfuscation": os.environ["OBFUSCATION"],
+    "command": "curl --fail --silent --output /dev/null --max-time 120 [--proxy PROXY_URL] TARGET_URL; URL values omitted",
     "run": run,
     "flows": flows,
+    "expected_payload_bytes": expected_bytes,
     "wall_seconds": wall_seconds,
     "total_bytes": total_bytes,
     "aggregate_MBps": total_bytes / wall_seconds / 1_000_000,
@@ -495,13 +528,15 @@ Expected: syntax check exits 0; the second command exits 2 and prints `set SCENA
 Run:
 
 ```bash
-python3 - <<'PY'
+smoke_dir="$(mktemp -d)"
+python3 - "$smoke_dir" <<'PY'
 from pathlib import Path
-Path('/tmp/kubevpn-perf-payload').write_bytes(b'k' * (4 * 1024 * 1024))
+import sys
+Path(sys.argv[1], 'payload').write_bytes(b'k' * (4 * 1024 * 1024))
 PY
-python3 -m http.server 18080 --bind 127.0.0.1 --directory /tmp >/tmp/kubevpn-perf-http.log 2>&1 &
+python3 -m http.server 18080 --bind 127.0.0.1 --directory "$smoke_dir" >"$smoke_dir/http.log" 2>&1 &
 server_pid=$!
-trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+trap 'kill "$server_pid" 2>/dev/null || true; rm -rf "$smoke_dir"' EXIT
 python3 - <<'PY'
 import socket
 import time
@@ -515,49 +550,225 @@ else:
     raise SystemExit('HTTP server did not become ready')
 PY
 SCENARIO=cluster TRANSPORT=port-forward \
-TARGET_URL=http://127.0.0.1:18080/kubevpn-perf-payload \
-OUTPUT=/tmp/kubevpn-real-matrix-smoke.jsonl RUNS=1 FLOWS=2 \
+TARGET_URL=http://127.0.0.1:18080/payload \
+OUTPUT="$smoke_dir/smoke.jsonl" RUNS=1 FLOWS=2 EXPECTED_PAYLOAD_BYTES=4194304 \
+CLUSTER_CONTEXT=not-applicable RTT_MS=0 TLS=not-applicable OBFUSCATION=not-applicable \
   hack/perf/real-matrix.sh
-python3 - <<'PY'
+python3 - "$smoke_dir/smoke.jsonl" <<'PY'
 import json
+import math
 from pathlib import Path
-row = json.loads(Path('/tmp/kubevpn-real-matrix-smoke.jsonl').read_text())
+import sys
+row = json.loads(Path(sys.argv[1]).read_text())
 assert row['flows'] == 2
+assert row['expected_payload_bytes'] == 4 * 1024 * 1024
 assert row['total_bytes'] == 8 * 1024 * 1024
-assert row['aggregate_MBps'] > 0
+assert row['wall_seconds'] > 0
+assert math.isclose(row['aggregate_MBps'], row['total_bytes'] / row['wall_seconds'] / 1_000_000)
 assert len(row['request_seconds']) == 2
+assert row['cluster_context'] == 'not-applicable'
+assert row['rtt_ms'] == 0
+assert row['tls'] == row['obfuscation'] == 'not-applicable'
 print('real-matrix smoke: PASS')
 PY
 kill "$server_pid"
 trap - EXIT
+rm -rf "$smoke_dir"
 ```
 
-Expected: `real-matrix smoke: PASS`; the JSONL has one run with exactly 8 MiB across two flows.
+Expected: `real-matrix smoke: PASS`; the JSONL has one run with exactly 8 MiB across two flows and aggregate throughput derived from elapsed wall time.
 
-- [ ] **Step 4: Verify overwrite protection without exposing proxy credentials**
+- [ ] **Step 4: Run timing, credential, atomic-creation, and metadata regressions**
 
-Run:
+Run this harness from the repository root. The fake curl controls launch and reported-request durations without changing the runner; the bounded fake-git barrier makes the historical check-then-touch race reproducible. Credential tests use real curl and malformed URLs, so no network service is needed.
 
 ```bash
-SCENARIO=proxy-out TRANSPORT=host-egress \
-TARGET_URL=http://127.0.0.1:18080/unused \
-PROXY_URL='socks5h://user:secret@127.0.0.1:1081' \
-OUTPUT=/tmp/kubevpn-real-matrix-smoke.jsonl RUNS=1 FLOWS=1 \
-  hack/perf/real-matrix.sh 2>/tmp/kubevpn-real-matrix-overwrite.err || test $? -eq 2
-! grep -q 'secret' /tmp/kubevpn-real-matrix-overwrite.err
+python3 - <<'PY'
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import time
+import unittest
+
+REPO = Path.cwd().resolve()
+RUNNER = REPO / 'hack/perf/real-matrix.sh'
+
+class RealMatrixRegressionTest(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory(prefix='real-matrix-test-')
+        self.root = Path(self.tempdir.name)
+        self.fakebin = self.root / 'bin'
+        self.fakebin.mkdir()
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def install_fake_curl(self):
+        path = self.fakebin / 'curl'
+        path.write_text(textwrap.dedent('''\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            if [[ -n "${FAKE_CURL_SLEEP:-}" ]]; then
+              sleep "$FAKE_CURL_SLEEP"
+            fi
+            printf '%s %s\\n' "${FAKE_CURL_SECONDS:-0.010000}" "${FAKE_CURL_BYTES:-1024}"
+        '''))
+        path.chmod(0o755)
+
+    def install_barrier_git(self):
+        path = self.fakebin / 'git'
+        path.write_text(textwrap.dedent('''\
+            #!/usr/bin/env python3
+            import os
+            from pathlib import Path
+            import sys
+            import time
+            state = os.environ.get('MATRIX_TEST_GIT_BARRIER')
+            if state:
+                barrier = Path(state)
+                barrier.mkdir(exist_ok=True)
+                (barrier / str(os.getpid())).touch()
+                deadline = time.monotonic() + 0.75
+                while len(list(barrier.iterdir())) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.005)
+            real_git = os.environ['REAL_GIT']
+            os.execv(real_git, [real_git, *sys.argv[1:]])
+        '''))
+        path.chmod(0o755)
+
+    def environment(self, output, **overrides):
+        env = os.environ.copy()
+        for name in (
+            'SCENARIO', 'TRANSPORT', 'TARGET_URL', 'PROXY_URL', 'OUTPUT', 'RUNS', 'FLOWS',
+            'EXPECTED_PAYLOAD_BYTES', 'CLUSTER_CONTEXT', 'RTT_MS', 'TLS', 'OBFUSCATION',
+        ):
+            env.pop(name, None)
+        env.update({
+            'SCENARIO': 'cluster', 'TRANSPORT': 'port-forward',
+            'TARGET_URL': 'http://127.0.0.1:9/unused', 'OUTPUT': str(output),
+            'RUNS': '1', 'FLOWS': '1', 'EXPECTED_PAYLOAD_BYTES': '0',
+            'CLUSTER_CONTEXT': 'not-applicable', 'RTT_MS': '0',
+            'TLS': 'not-applicable', 'OBFUSCATION': 'not-applicable',
+        })
+        env.update({key: str(value) for key, value in overrides.items()})
+        if list(self.fakebin.iterdir()):
+            env['PATH'] = str(self.fakebin) + os.pathsep + env['PATH']
+        return env
+
+    def run_runner(self, output, **overrides):
+        return subprocess.run(
+            [str(RUNNER)], cwd=REPO, env=self.environment(output, **overrides),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+        )
+
+    def test_concurrent_wall_time_is_elapsed_and_drives_throughput(self):
+        self.install_fake_curl()
+        output = self.root / 'wall.jsonl'
+        started = time.monotonic()
+        result = self.run_runner(
+            output, RUNS=1, FLOWS=2, EXPECTED_PAYLOAD_BYTES=1024,
+            FAKE_CURL_SLEEP='0.25', FAKE_CURL_SECONDS='0.010000',
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(output.read_text())
+        self.assertEqual(row['request_seconds'], [0.01, 0.01])
+        self.assertGreaterEqual(row['wall_seconds'], 0.15)
+        self.assertLessEqual(row['wall_seconds'], elapsed + 0.05)
+        self.assertGreater(row['wall_seconds'], 5 * max(row['request_seconds']))
+        self.assertEqual(row['total_bytes'], 2048)
+        self.assertTrue(math.isclose(
+            row['aggregate_MBps'], row['total_bytes'] / row['wall_seconds'] / 1_000_000,
+            rel_tol=1e-12,
+        ))
+
+    def test_failure_never_exposes_target_url_credentials(self):
+        output = self.root / 'target.jsonl'
+        target = 'http://target-user:target-secret@[::1'
+        result = self.run_runner(output, TARGET_URL=target)
+        captured = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('request failed', result.stderr)
+        self.assertNotIn('target-user:target-secret', captured)
+        self.assertNotIn(target, captured)
+
+    def test_failure_never_exposes_proxy_url_credentials(self):
+        output = self.root / 'proxy.jsonl'
+        proxy = 'http://proxy-user:proxy-secret@[::1'
+        result = self.run_runner(output, PROXY_URL=proxy)
+        captured = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('request failed', result.stderr)
+        self.assertNotIn('proxy-user:proxy-secret', captured)
+        self.assertNotIn(proxy, captured)
+
+    def test_atomic_output_creation_allows_exactly_one_race_winner(self):
+        self.install_fake_curl()
+        self.install_barrier_git()
+        output = self.root / 'race.jsonl'
+        env = self.environment(
+            output, RUNS=3, FLOWS=2, EXPECTED_PAYLOAD_BYTES=1024,
+            FAKE_CURL_SLEEP='0.05', MATRIX_TEST_GIT_BARRIER=str(self.root / 'git-barrier'),
+            REAL_GIT=shutil.which('git'),
+        )
+        processes = [
+            subprocess.Popen(
+                [str(RUNNER)], cwd=REPO, env=env,
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            for _ in range(2)
+        ]
+        results = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=15)
+            results.append((process.returncode, stdout, stderr))
+        self.assertEqual(sorted(result[0] for result in results), [0, 2], results)
+        rows = [json.loads(line) for line in output.read_text().splitlines()]
+        self.assertEqual(len(rows), 3, rows)
+        self.assertEqual([row['run'] for row in rows], [1, 2, 3])
+
+    def test_metadata_and_expected_payload_validation(self):
+        self.install_fake_curl()
+        output = self.root / 'metadata.jsonl'
+        result = self.run_runner(
+            output, EXPECTED_PAYLOAD_BYTES=1024, CLUSTER_CONTEXT='context.test',
+            RTT_MS='12.5', TLS='enabled', OBFUSCATION='disabled',
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(output.read_text())
+        self.assertEqual(row['cluster_context'], 'context.test')
+        self.assertEqual(row['rtt_ms'], 12.5)
+        self.assertEqual(row['tls'], 'enabled')
+        self.assertEqual(row['obfuscation'], 'disabled')
+        self.assertEqual(row['expected_payload_bytes'], 1024)
+        self.assertTrue(row['go_version'])
+        self.assertTrue(row['command'])
+        self.assertNotIn('http://127.0.0.1', row['command'])
+        mismatch = self.root / 'mismatch.jsonl'
+        result = self.run_runner(mismatch, EXPECTED_PAYLOAD_BYTES=2048)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(mismatch.read_text(), '')
+
+unittest.main(verbosity=2)
+PY
 ```
 
-Expected: the runner refuses the existing output file, and the error contains no proxy credentials.
+Expected: five tests pass. The two-flow test requires elapsed `wall_seconds` to exceed five times the largest reported request duration and verifies `aggregate_MBps == total_bytes / wall_seconds / 1_000_000`. Both credential tests require nonzero exit and reject userinfo or complete URLs in captured output. The race requires return codes `[0, 2]` and exactly the winner's three sequential rows. The metadata test also requires a nonzero-size mismatch to fail without appending a row.
 
 - [ ] **Step 5: Commit the runner**
 
 ```bash
-git add hack/perf/real-matrix.sh
+git add hack/perf/real-matrix.sh docs/superpowers/plans/2026-12-12-kubevpn-transport-performance-baseline.md
 go build ./...
 go vet ./pkg/...
 go test ./pkg/...
 make ut-compile
-git commit -m "test: add real transport performance matrix runner"
+git commit -m "test: harden real transport performance evidence"
 ```
 
 ---
@@ -728,7 +939,8 @@ git commit -m "docs: record localproxy performance profile"
 - Creates when the corresponding environment is available: `docs/superpowers/specs/2026-12-12-real-<scenario>-<transport>-<flows>.jsonl`
 
 **Interfaces:**
-- Consumes: an already running fixed-size HTTP target and an already established KubeVPN connection or proxy listener.
+- Consumes: an already running 64 MiB fixed-size HTTP target and an already established KubeVPN connection or proxy listener.
+- Every real runner invocation sets `EXPECTED_PAYLOAD_BYTES=67108864`, `CLUSTER_CONTEXT="$KUBE_CONTEXT"`, measured `RTT_MS="$PERF_RTT_MS"`, and observed non-secret `TLS="$PERF_TLS_STATE"` / `OBFUSCATION="$PERF_OBFUSCATION_STATE"` values.
 - Produces: raw JSONL measurements for every available scenario; unavailable scenarios are explicitly reported as not verified.
 
 - [ ] **Step 1: Deploy the fixed-size cluster target in the test namespace**
@@ -754,14 +966,24 @@ Expected: deployment becomes available, the payload has exactly 64 MiB, and Serv
 
 - [ ] **Step 2: Measure macOS to Service through port-forward transport**
 
-After establishing the normal KubeVPN connection using the remote context:
+After establishing the normal KubeVPN connection using the remote context, measure the target RTT in milliseconds and inspect the active connection's TLS and obfuscation settings. Set only non-secret state values; do not use the local-smoke `not-applicable` placeholders for real evidence:
+
+```bash
+: "${PERF_RTT_MS:?set to the measured target RTT in milliseconds}"
+: "${PERF_TLS_STATE:?set to the observed TLS state, such as enabled or disabled}"
+: "${PERF_OBFUSCATION_STATE:?set to the observed obfuscation state, such as enabled or disabled}"
+```
 
 ```bash
 SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
+EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-1.jsonl \
   hack/perf/real-matrix.sh
 SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=8 \
+EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-8.jsonl \
   hack/perf/real-matrix.sh
@@ -777,6 +999,8 @@ Get the target Pod IP and measure the direct Pod URL:
 POD_IP="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
   get pod -l app=kubevpn-perf-target -o jsonpath='{.items[0].status.podIP}')"
 SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
+EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 TARGET_URL="http://$POD_IP/payload" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-pod-port-forward-1.jsonl \
   hack/perf/real-matrix.sh
@@ -786,6 +1010,8 @@ For client-to-client, start the same fixed-size HTTP payload on client B and set
 
 ```bash
 SCENARIO=crossclient TRANSPORT=port-forward RUNS=5 FLOWS=1 \
+EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 TARGET_URL="$CLIENT_B_PAYLOAD_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-crossclient-port-forward-1.jsonl \
   hack/perf/real-matrix.sh
@@ -799,6 +1025,8 @@ Start standalone cluster mode on `127.0.0.1:1081`, then run:
 
 ```bash
 SCENARIO=proxy-out TRANSPORT=cluster-connector RUNS=5 FLOWS=1 \
+EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 PROXY_URL=socks5h://127.0.0.1:1081 \
 TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-cluster-connector-1.jsonl \
@@ -809,6 +1037,8 @@ Stop that listener. Start standalone `kubevpn proxy-out --listen-socks 127.0.0.1
 
 ```bash
 SCENARIO=proxy-out TRANSPORT=host-egress RUNS=5 FLOWS=1 \
+EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 PROXY_URL=socks5h://127.0.0.1:1081 \
 TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-host-egress-1.jsonl \
@@ -823,6 +1053,8 @@ Reconnect using the user's existing SSH jump configuration and verify the active
 
 ```bash
 SCENARIO=cluster TRANSPORT=ssh RUNS=5 FLOWS=1 \
+EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 TARGET_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-ssh-1.jsonl \
   hack/perf/real-matrix.sh
@@ -835,18 +1067,53 @@ Expected: five successful runs only when SSH credentials and a reachable SSH dat
 ```bash
 python3 - <<'PY'
 import json
+import math
 from pathlib import Path
 import subprocess
 
+expected_by_name = {
+    '2026-12-12-real-cluster-port-forward-1.jsonl': ('cluster', 'port-forward', 1),
+    '2026-12-12-real-cluster-port-forward-8.jsonl': ('cluster', 'port-forward', 8),
+    '2026-12-12-real-cluster-pod-port-forward-1.jsonl': ('cluster', 'port-forward', 1),
+    '2026-12-12-real-crossclient-port-forward-1.jsonl': ('crossclient', 'port-forward', 1),
+    '2026-12-12-real-proxy-out-cluster-connector-1.jsonl': ('proxy-out', 'cluster-connector', 1),
+    '2026-12-12-real-proxy-out-host-egress-1.jsonl': ('proxy-out', 'host-egress', 1),
+    '2026-12-12-real-cluster-ssh-1.jsonl': ('cluster', 'ssh', 1),
+}
 paths = sorted(Path('docs/superpowers/specs').glob('2026-12-12-real-*.jsonl'))
 if not paths:
     print('no real results were generated; keep all scenarios unverified')
     raise SystemExit(0)
+revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 for path in paths:
+    assert path.name in expected_by_name, (str(path), 'missing scenario expectations')
+    scenario, transport, flows = expected_by_name[path.name]
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(rows) == 5, (str(path), len(rows))
-    assert all(row['total_bytes'] > 0 and row['aggregate_MBps'] > 0 for row in rows)
-    print(path, 'five real samples: PASS')
+    assert [row['run'] for row in rows] == [1, 2, 3, 4, 5], str(path)
+    for row in rows:
+        assert row['scenario'] == scenario, (str(path), row['scenario'])
+        assert row['transport'] == transport, (str(path), row['transport'])
+        assert row['revision'] == revision, (str(path), row['revision'])
+        assert row['flows'] == flows, (str(path), row['flows'])
+        assert row['platform'], str(path)
+        assert row['go_version'], str(path)
+        assert row['cluster_context'] and row['cluster_context'] != 'not-applicable', str(path)
+        assert isinstance(row['rtt_ms'], (int, float)) and row['rtt_ms'] > 0, str(path)
+        assert row['tls'] and row['tls'] != 'not-applicable', str(path)
+        assert row['obfuscation'] and row['obfuscation'] != 'not-applicable', str(path)
+        assert row['command'], str(path)
+        assert row['expected_payload_bytes'] == 67108864, str(path)
+        assert row['total_bytes'] == 67108864 * flows, str(path)
+        assert row['wall_seconds'] > 0, str(path)
+        assert len(row['request_seconds']) == flows, str(path)
+        assert all(seconds > 0 for seconds in row['request_seconds']), str(path)
+        assert row['aggregate_MBps'] > 0, str(path)
+        assert math.isclose(
+            row['aggregate_MBps'], row['total_bytes'] / row['wall_seconds'] / 1_000_000,
+            rel_tol=1e-12,
+        ), str(path)
+    print(path, 'five sequential validated real samples: PASS')
 subprocess.run(['git', 'add', '--', *map(str, paths)], check=True)
 PY
 if git diff --cached --quiet; then
@@ -860,7 +1127,7 @@ else
 fi
 ```
 
-Expected: only complete five-run files are committed. If no files match the glob, skip the validation and commit, and report every real scenario as not verified instead of creating empty evidence.
+Expected: only complete five-run files with sequential run numbers and the scenario-specific scenario, transport, current revision, flow count, 64 MiB per-flow payload, required metadata, and elapsed-wall-time aggregate throughput are committed. Unknown filenames are rejected rather than silently accepted. If no files match the glob, skip the validation and commit, and report every real scenario as not verified instead of creating empty evidence.
 
 - [ ] **Step 7: Remove only the test resources created by Step 1**
 
