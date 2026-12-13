@@ -383,6 +383,18 @@ func TestProxyOutRelayHalfClose(t *testing.T) {
 	}
 }
 
+func TestProxyOutRelayCancellationStopsWorkers(t *testing.T) {
+	for _, protocol := range []string{"socks5", "http-connect"} {
+		t.Run(protocol, func(t *testing.T) {
+			_, sink, server := newProxyBenchActiveConnection(t, protocol)
+			server.Stop()
+			if !waitProxyBenchSinkConnections(sink, 0, 750*time.Millisecond) {
+				t.Fatalf("cancellation left %d destination connections and relay workers", sink.connectionCount())
+			}
+		})
+	}
+}
+
 func TestProxyOutConnectFailure(t *testing.T) {
 	targetListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

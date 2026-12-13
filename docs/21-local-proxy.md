@@ -38,7 +38,7 @@ type Server struct {
 }
 ```
 
-`ListenAndServe(ctx)` starts configured listeners concurrently and blocks until context cancellation. Graceful shutdown: cancels context → closes listeners → waits for goroutines.
+`ListenAndServe(ctx)` starts configured listeners concurrently and blocks until context cancellation. Graceful shutdown: cancels context → closes listeners and active proxy connections → unblocks relay workers and waits for listener goroutines.
 
 ### 3.2 SOCKS5 (`socks5.go`)
 
@@ -60,6 +60,8 @@ Standard HTTP CONNECT proxy (RFC 7231):
 ### 3.4 Relay (`relay.go`)
 
 `relayConns(left, right)` — bidirectional `io.Copy` between two `net.Conn`s with `CloseWrite` on TCP connections for clean shutdown.
+
+Each SOCKS5 and HTTP CONNECT handler registers a `context.AfterFunc` callback for the accepted client connection on entry and for the destination connection after `Connector.Connect` succeeds. Context cancellation closes both active connections, unblocking both relay copy workers. Each callback is stopped when its handler returns; the existing deferred closes, protocol handshakes/replies, and TCP half-close behavior remain unchanged. `TestProxyOutRelayCancellationStopsWorkers` covers both protocols by canceling an active proxy and requiring its destination connection and relay workers to terminate.
 
 ### 3.5 Connector Interface
 

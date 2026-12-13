@@ -52,6 +52,8 @@ func serveSOCKS5(ctx context.Context, ln net.Listener, connector Connector) erro
 }
 
 func handleSOCKS5Conn(ctx context.Context, conn net.Conn, connector Connector) {
+	stopClientClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClientClose()
 	defer conn.Close()
 
 	reader := bufio.NewReader(conn)
@@ -72,6 +74,8 @@ func handleSOCKS5Conn(ctx context.Context, conn net.Conn, connector Connector) {
 		_ = writeSOCKS5Reply(conn, socks5ReplyGeneral)
 		return
 	}
+	stopRemoteClose := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	defer stopRemoteClose()
 	defer remote.Close()
 
 	if err := writeSOCKS5Reply(conn, socks5ReplySuccess); err != nil {
