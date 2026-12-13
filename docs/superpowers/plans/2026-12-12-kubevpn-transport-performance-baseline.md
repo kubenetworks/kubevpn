@@ -189,7 +189,7 @@ python3 hack/perf/real_matrix_regression.py
 bash -n hack/perf/real-matrix.sh
 ```
 
-Expected: every unittest passes and Bash syntax exits 0. The suite requires exact sanitized-command equality under `PYTHONOPTIMIZE=1`, finite RTT/strict JSON, bounded child termination/reaping, explicit current-batch paths, and current-`HEAD` revision checks only for newly generated evidence.
+Expected: every unittest passes and Bash syntax exits 0. The suite requires exact sanitized-command equality under `PYTHONOPTIMIZE=1`, finite RTT/strict JSON, bounded child termination/reaping, explicit current-batch paths, and current-`HEAD` revision checks for every new or non-`HEAD`-identical evidence file.
 
 - [ ] **Step 5: Commit the runner**
 
@@ -224,7 +224,10 @@ After all fixture changes are committed, recapture both benchmark families from 
 ```bash
 set -o pipefail
 fixture=pkg/localproxy/relay_bench_test.go
-git diff --quiet -- "$fixture"
+if [[ -n "$(git status --porcelain -- "$fixture")" ]]; then
+  echo 'baseline capture requires a committed fixture with no staged or unstaged changes' >&2
+  exit 2
+fi
 fixture_revision="$(git log -1 --format=%H -- "$fixture")"
 fixture_blob="$(git hash-object "$fixture")"
 baseline_revision="$(git rev-parse HEAD)"
@@ -405,7 +408,7 @@ Run Steps 1–7 in the same Bash shell. Step 1 enables `set -euo pipefail` and i
 
 - [ ] **Step 1: Deploy the fixed-size cluster target in the test namespace**
 
-Use the documented remote context, never the unreachable default `orbstack` context. Check both names before creating either resource. `--ignore-not-found` makes an absent resource return empty output while an API failure still aborts the shell. Record ownership immediately after each successful create/expose; the trap never deletes a resource whose flag is zero:
+Use the documented remote context, never the unreachable default `orbstack` context. Generate a fresh `PERF_RUN_ID` and place it in the Deployment metadata/Pod template, Service metadata, and Service selector. Check both names before creating either resource. `--ignore-not-found` makes an absent resource return empty output while an API failure still aborts the shell. Record ownership immediately after each successful create/expose. If create/expose fails or returns no UID, re-fetch by name and adopt only a resource whose `kubevpn.dev/perf-run-id` label exactly matches this run; an absent, unreadable, or unrelated resource stays unowned and is never deleted. This handles a committed create whose response was lost without name-only ambiguity. The trap never deletes a resource whose flag is zero:
 
 The installed kubectl has no direct UID-precondition delete option. Use the repository's installed client-go `metav1.DeleteOptions` API instead; never fall back to name-only deletion. The helper applies a 15-second REST request timeout, a 30-second delete context, and a 90-second deletion wait. The same `EXIT` path owns the optional standalone proxy PID and both created resource UIDs.
 
@@ -414,6 +417,12 @@ set -euo pipefail
 export KUBECONFIG=/data/.kube/config
 export KUBE_CONTEXT=kubernetes-admin-cf2096c3e67fb41a0b0cfc3de9a72f027
 export PERF_NAMESPACE=default
+PERF_RUN_ID="$(python3 - <<'PY'
+import secrets
+print(secrets.token_hex(16))
+PY
+)"
+export PERF_RUN_ID
 created_deployment=0
 created_service=0
 created_deployment_uid=''
@@ -564,6 +573,115 @@ PY
   fi
 }
 
+recover_created_resource() {
+  local kind="$1"
+  local document
+  local uid
+  if ! document="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
+    --request-timeout=15s get "$kind" kubevpn-perf-target -o json 2>/dev/null)"; then
+    return 1
+  fi
+  uid="$(python3 - "$PERF_RUN_ID" "$document" <<'PY'
+import json
+import sys
+
+document = json.loads(sys.argv[2])
+metadata = document.get('metadata', {})
+labels = metadata.get('labels', {})
+uid = metadata.get('uid', '')
+if labels.get('kubevpn.dev/perf-run-id') == sys.argv[1] and isinstance(uid, str):
+    print(uid)
+PY
+)" || return 1
+  [[ -n "$uid" ]] || return 1
+  case "$kind" in
+    deployment)
+      created_deployment_uid="$uid"
+      created_deployment=1
+      ;;
+    service)
+      created_service_uid="$uid"
+      created_service=1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+create_perf_deployment() {
+  local status
+  local uid
+  set +e
+  uid="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
+    --request-timeout=15s create -f - -o jsonpath='{.metadata.uid}' <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubevpn-perf-target
+  labels:
+    app: kubevpn-perf-target
+    kubevpn.dev/perf-run-id: "$PERF_RUN_ID"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      kubevpn.dev/perf-run-id: "$PERF_RUN_ID"
+  template:
+    metadata:
+      labels:
+        app: kubevpn-perf-target
+        kubevpn.dev/perf-run-id: "$PERF_RUN_ID"
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - containerPort: 80
+EOF
+)"
+  status=$?
+  set -e
+  if ((status == 0)) && [[ -n "$uid" ]]; then
+    created_deployment_uid="$uid"
+    created_deployment=1
+    return 0
+  fi
+  if recover_created_resource deployment; then
+    printf 'recovered committed deployment for run %s after create response was lost\n' "$PERF_RUN_ID" >&2
+    return 0
+  fi
+  echo 'deployment create failed without a recoverable resource owned by this run' >&2
+  ((status != 0)) || status=1
+  return "$status"
+}
+
+create_perf_service() {
+  local status
+  local uid
+  set +e
+  uid="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
+    --request-timeout=15s expose deployment kubevpn-perf-target \
+    --port=80 --target-port=80 \
+    --labels="kubevpn.dev/perf-run-id=$PERF_RUN_ID" \
+    --selector="kubevpn.dev/perf-run-id=$PERF_RUN_ID" \
+    -o jsonpath='{.metadata.uid}')"
+  status=$?
+  set -e
+  if ((status == 0)) && [[ -n "$uid" ]]; then
+    created_service_uid="$uid"
+    created_service=1
+    return 0
+  fi
+  if recover_created_resource service; then
+    printf 'recovered committed Service for run %s after expose response was lost\n' "$PERF_RUN_ID" >&2
+    return 0
+  fi
+  echo 'Service expose failed without a recoverable resource owned by this run' >&2
+  ((status != 0)) || status=1
+  return "$status"
+}
+
 cleanup_perf_target() {
   local status=$?
   local cleanup_status=0
@@ -595,39 +713,79 @@ if [[ -n "$existing_deployment" || -n "$existing_service" ]]; then
   exit 2
 fi
 
-created_deployment_uid="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  --request-timeout=15s create deployment kubevpn-perf-target \
-  --image=nginx:1.27-alpine -o jsonpath='{.metadata.uid}')"
-[[ -n "$created_deployment_uid" ]]
-created_deployment=1
+create_perf_deployment
 kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
   --request-timeout=15s rollout status deployment/kubevpn-perf-target --timeout=120s
 kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
   --request-timeout=15s exec deployment/kubevpn-perf-target -- \
   dd if=/dev/urandom of=/usr/share/nginx/html/payload bs=1m count=64
-created_service_uid="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  --request-timeout=15s expose deployment kubevpn-perf-target \
-  --port=80 --target-port=80 -o jsonpath='{.metadata.uid}')"
-[[ -n "$created_service_uid" ]]
-created_service=1
+create_perf_service
 ```
 
-Expected: deployment becomes available, the payload has exactly 64 MiB, and Service `kubevpn-perf-target` exists. If either identically named resource already exists, Step 1 exits 2 before creation and the trap deletes nothing. A later rollout, payload, expose, scenario, validation, or commit failure attempts both created-resource cleanups with server-side UID preconditions and bounded API/delete waits while preserving the original status. The same trap kills/waits only the owned proxy PID on success or failure.
+Expected: deployment becomes available, the payload has exactly 64 MiB, and Service `kubevpn-perf-target` exists. If either identically named resource already exists, Step 1 exits 2 before creation and the trap deletes nothing. A create/expose timeout re-fetches and adopts only the exact run-ID resource before continuing, so normal and later-failure cleanup delete its recovered UID. An ambiguous unrelated same-name resource is never adopted or deleted. A later rollout, payload, expose, scenario, validation, or commit failure attempts both created-resource cleanups with server-side UID preconditions and bounded API/delete waits while preserving the original status. The same trap kills/waits only the owned proxy PID on success or failure.
 
 - [ ] **Step 2: Build the measured binary and measure macOS to Service through port-forward transport**
 
-Build and run one exact binary for the CLI, daemon, and every standalone listener. Stop the previous daemon before reconnecting with `./bin/kubevpn`; otherwise the running daemon is not proven to come from this checkout. `make kubevpn` receives the full checkout SHA rather than its default abbreviated SHA. The version check also rejects an `unknown` or mismatched daemon version. Record machine model and CPU hardware separately from `uname` OS/architecture.
+Build and run one exact binary for the CLI, daemon, and every standalone listener. Require a completely clean checkout, including untracked files, before building. Stop the previous daemon before reconnecting with `./bin/kubevpn`; ignore a failed quit only when its output explicitly confirms `daemon not running`, and stop the run on every other quit failure. Poll both daemon Unix-socket endpoints until neither accepts connections before building or starting the measured binary, so a same-version daemon from a different revision cannot survive into measurement. `make kubevpn` receives the full checkout SHA rather than its default abbreviated SHA. After reconnecting, the version check also rejects an `unknown` or mismatched daemon version. Record machine model and CPU hardware separately from `uname` OS/architecture.
 
 `refresh_path_metadata` measures HTTP start-transfer round-trip latency through the selected direct or explicit-proxy transport. After every path or outer-transport change, inspect the newly active connection/listener and assign fresh non-secret `OBSERVED_TLS_STATE` and `OBSERVED_OBFUSCATION_STATE` values before calling it. The function clears prior results and unsets those observed inputs after each call, so a later path cannot silently reuse them.
 
 ```bash
 SERVICE_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload
 PERF_CHECKOUT_REVISION="$(git rev-parse HEAD)"
-if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-  echo 'real evidence requires a clean tracked checkout' >&2
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo 'real evidence requires a completely clean checkout, including no untracked files' >&2
   exit 2
 fi
-./bin/kubevpn quit 2>/dev/null || true
+set +e
+PERF_QUIT_OUTPUT="$(./bin/kubevpn quit 2>&1)"
+PERF_QUIT_STATUS=$?
+set -e
+if ((PERF_QUIT_STATUS != 0)); then
+  if ! python3 - "$PERF_QUIT_OUTPUT" <<'PY'
+import sys
+
+value = sys.argv[1].strip().lower()
+confirmed_not_running = {
+    'daemon not running',
+    'daemon-not-running',
+    'error: daemon not running',
+}
+raise SystemExit(0 if value in confirmed_not_running else 1)
+PY
+  then
+    printf 'kubevpn quit failed without a confirmed daemon-not-running result: %s\n' \
+      "$PERF_QUIT_OUTPUT" >&2
+    exit "$PERF_QUIT_STATUS"
+  fi
+fi
+PERF_DAEMON_STOP_SECONDS="${PERF_DAEMON_STOP_SECONDS:-30}"
+python3 - "$PERF_DAEMON_STOP_SECONDS" <<'PY'
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+
+daemon_dir = Path(os.environ['HOME']) / '.kubevpn/daemon'
+endpoints = [daemon_dir / 'user_daemon.sock', daemon_dir / 'root_daemon.sock']
+def endpoint_available(path):
+    if not path.exists():
+        return False
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(0.1)
+        try:
+            sock.connect(str(path))
+        except OSError:
+            return False
+        return True
+
+deadline = time.monotonic() + float(sys.argv[1])
+while any(endpoint_available(path) for path in endpoints):
+    if time.monotonic() >= deadline:
+        raise SystemExit('previous daemon endpoint is still available after quit')
+    time.sleep(0.05)
+PY
 GIT_COMMIT="$PERF_CHECKOUT_REVISION" make kubevpn
 # Establish the normal connection with ./bin/kubevpn and the remote context before continuing.
 PERF_VERSION_OUTPUT="$(./bin/kubevpn version)"
@@ -712,7 +870,7 @@ Get the target Pod IP, inspect the active path again, and refresh metadata befor
 
 ```bash
 POD_IP="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  --request-timeout=15s get pod -l app=kubevpn-perf-target -o jsonpath='{.items[0].status.podIP}')"
+  --request-timeout=15s get pod -l "kubevpn.dev/perf-run-id=$PERF_RUN_ID" -o jsonpath='{.items[0].status.podIP}')"
 POD_URL="http://$POD_IP/payload"
 OBSERVED_TLS_STATE="$POD_PORT_FORWARD_TLS"
 OBSERVED_OBFUSCATION_STATE="$POD_PORT_FORWARD_OBFUSCATION"
@@ -794,7 +952,7 @@ Expected: five successful runs only when SSH credentials and a reachable SSH dat
 
 - [ ] **Step 6: Validate and commit only successfully generated real results**
 
-Set `PERF_EVIDENCE_BATCH` to a newline-delimited list of only the current batch's paths. Do not populate it from a glob: previously committed files may be included for schema validation, but only newly generated files are checked against current `HEAD` and committed incrementally. An empty batch skips validation and commits even if unrelated content is staged; a nonempty batch rejects unrelated staged paths.
+Set `PERF_EVIDENCE_BATCH` to a newline-delimited list of only the current batch's paths. Do not populate it from a glob: previously committed files may be included for schema validation, but only files byte-identical to their tracked `HEAD` blob are exempt from current-revision checks. Every new, deleted/recreated, or modified tracked file must match current `HEAD` in both checkout and measured-binary revisions. An empty batch skips validation and commits even if unrelated content is staged; a nonempty batch rejects unrelated staged paths.
 
 ```bash
 batch_paths=()
@@ -846,6 +1004,17 @@ def tracked_in_head(path):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ).returncode == 0
 
+def byte_identical_to_head(path):
+    if not tracked_in_head(path):
+        return False
+    head_blob = subprocess.check_output(
+        ['git', 'rev-parse', f'HEAD:{path.as_posix()}'], text=True,
+    ).strip()
+    current_blob = subprocess.check_output(
+        ['git', 'hash-object', path.as_posix()], text=True,
+    ).strip()
+    return current_blob == head_blob
+
 paths = [Path(value) for value in sys.argv[1:]]
 require(paths, 'the current evidence batch must not be empty')
 require(len(set(paths)) == len(paths), 'duplicate evidence path in current batch')
@@ -855,7 +1024,7 @@ for path in paths:
     require(path.parent == Path('docs/superpowers/specs'), (str(path), 'unexpected directory'))
     require(path.is_file(), (str(path), 'missing evidence file'))
     require(path.name in expected_by_name, (str(path), 'missing scenario expectations'))
-    is_new = not tracked_in_head(path)
+    requires_current_revision = not byte_identical_to_head(path)
     scenario, transport, flows, path_label = expected_by_name[path.name]
     rows = [
         json.loads(line, parse_constant=reject_json_constant)
@@ -870,7 +1039,7 @@ for path in paths:
         require(row.get('path_label') == path_label, (str(path), row.get('path_label')))
         require(isinstance(row.get('revision'), str) and row['revision'], str(path))
         require(isinstance(row.get('kubevpn_revision'), str) and row['kubevpn_revision'], str(path))
-        if is_new:
+        if requires_current_revision:
             require(row['revision'] == revision, (str(path), 'checkout revision'))
             require(row['kubevpn_revision'] == revision, (str(path), 'binary revision'))
         require(row.get('flows') == flows, (str(path), row.get('flows')))
@@ -894,7 +1063,10 @@ for path in paths:
             row['aggregate_MBps'], row['total_bytes'] / row['wall_seconds'] / 1_000_000,
             rel_tol=1e-12,
         ), str(path))
-    print(path, 'five sequential validated real samples: PASS', 'new' if is_new else 'historical')
+    print(
+        path, 'five sequential validated real samples: PASS',
+        'current-revision' if requires_current_revision else 'head-identical-historical',
+    )
 subprocess.run(['git', 'add', '--', *map(str, paths)], check=True)
 allowed = {path.as_posix() for path in paths}
 staged = subprocess.check_output(
@@ -915,7 +1087,7 @@ fi
 fi
 ```
 
-Expected: only complete five-run files in the explicit current batch with sequential run numbers, scenario-specific path labels, 64 MiB per-flow payloads, finite numeric metadata, exact sanitized commands, and elapsed-wall-time aggregate throughput are committed. New files must match current `HEAD` in both checkout and measured-binary revisions; historical files receive the same schema/scenario checks without a stale-revision rejection. Empty batches skip commits based only on the batch list, unrelated staged paths reject nonempty batches, and unknown filenames are rejected. Unavailable scenarios remain not verified instead of creating empty evidence.
+Expected: only complete five-run files in the explicit current batch with sequential run numbers, scenario-specific path labels, 64 MiB per-flow payloads, finite numeric metadata, exact sanitized commands, and elapsed-wall-time aggregate throughput are committed. New, deleted/recreated, and modified tracked files must match current `HEAD` in both checkout and measured-binary revisions; only tracked files byte-identical to their `HEAD` blob receive the historical stale-revision exemption, with the same schema/scenario checks in both cases. Empty batches skip commits based only on the batch list, unrelated staged paths reject nonempty batches, and unknown filenames are rejected. Unavailable scenarios remain not verified instead of creating empty evidence.
 
 - [ ] **Step 7: Close the ownership-aware cleanup path**
 
@@ -968,11 +1140,37 @@ Expected: all commands exit 0, with the same benchmark sub-test counts as Task 1
 
 ```bash
 git diff --check f8ec08787
+python3 - <<'PY'
+import subprocess
+
+measurement_paths = {
+    'docs/superpowers/plans/2026-12-12-kubevpn-transport-performance-baseline.md',
+    'docs/superpowers/specs/2026-12-12-localproxy-performance-baseline-fixture.txt',
+    'docs/superpowers/specs/2026-12-12-localproxy-performance-baseline.txt',
+    'docs/superpowers/specs/2026-12-12-localproxy-performance-profile.txt',
+    'docs/superpowers/specs/2026-12-12-tunnel-performance-baseline-5.txt',
+    'hack/perf/real-matrix.sh',
+    'hack/perf/real_matrix_regression.py',
+    'pkg/localproxy/relay_bench_test.go',
+}
+authorized_cancellation_paths = {
+    'pkg/localproxy/socks5.go',
+    'pkg/localproxy/httpconnect.go',
+    'docs/21-local-proxy.md',
+}
+allowed = measurement_paths | authorized_cancellation_paths
+changed = set(subprocess.check_output(
+    ['git', 'diff', '--name-only', 'f8ec08787'], text=True,
+).splitlines())
+unexpected = sorted(changed - allowed)
+if unexpected:
+    raise ValueError(f'unauthorized paths in measurement branch: {unexpected}')
+PY
 git status --short
 git diff --name-only f8ec08787
 ```
 
-Expected: no whitespace errors; only this implementation plan, benchmark, runner, and performance evidence files changed. No `cmd/`, generated protobuf, or production relay/tunnel source appears.
+Expected: no whitespace errors; only this implementation plan, benchmark, runner, performance evidence, and the separately authorized `pkg/localproxy/socks5.go`, `pkg/localproxy/httpconnect.go`, and `docs/21-local-proxy.md` cancellation changes appear. Every other production source, `cmd/`, tunnel, generated protobuf, and generated Syncthing asset change is rejected.
 
 - [ ] **Step 4: Deliver the evidence decision**
 
