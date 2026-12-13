@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -70,10 +71,14 @@ class RealMatrixRegressionTest(unittest.TestCase):
         self.fakebin.mkdir()
 
     def tearDown(self):
-        # Safety net for the red characterization; a passing cleanup test leaves none.
-        for record in self.curl_records():
+        # Safety net for red characterizations; passing signal tests leave none.
+        pids = [record['pid'] for record in self.curl_records()]
+        worker_record = self.root / 'python-worker.pid'
+        if worker_record.exists():
+            pids.append(int(worker_record.read_text()))
+        for pid in pids:
             try:
-                os.kill(record['pid'], 9)
+                os.kill(pid, 9)
             except ProcessLookupError:
                 pass
         self.tempdir.cleanup()
@@ -109,6 +114,17 @@ class RealMatrixRegressionTest(unittest.TestCase):
         '''))
         path.chmod(0o755)
 
+    def install_python_worker_recorder(self):
+        path = self.fakebin / 'python3'
+        path.write_text(textwrap.dedent('''\
+            #!/usr/bin/env bash
+            if [[ "${1:-}" == '-' && "$#" == 4 && -n "${MATRIX_WORKER_RECORD:-}" ]]; then
+              printf '%s\\n' "$$" >"$MATRIX_WORKER_RECORD"
+            fi
+            exec "$REAL_PYTHON3" "$@"
+        '''))
+        path.chmod(0o755)
+
     def install_barrier_git(self):
         path = self.fakebin / "git"
         path.write_text(textwrap.dedent('''\
@@ -138,6 +154,7 @@ class RealMatrixRegressionTest(unittest.TestCase):
             'MACHINE', 'HARDWARE', 'KUBEVPN_VERSION', 'KUBEVPN_REVISION', 'PATH_LABEL',
             'FAKE_CURL_RECORD_DIR', 'FAKE_CURL_SLEEP', 'FAKE_CURL_SECONDS',
             'FAKE_CURL_BYTES', 'FAKE_CURL_IGNORE_SIGTERM', 'PYTHONPATH',
+            'MATRIX_WORKER_RECORD', 'REAL_PYTHON3',
         ):
             env.pop(name, None)
         env.update({
@@ -165,6 +182,16 @@ class RealMatrixRegressionTest(unittest.TestCase):
     def curl_records(self):
         record_dir = self.root / "curl-records"
         return [json.loads(path.read_text()) for path in record_dir.glob("*.json")]
+
+    def assert_pid_gone(self, pid):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.01)
+        self.fail(f'pid {pid} was not terminated and reaped')
 
     def serve_payload(self):
         handler = type("Handler", (PayloadHandler,), {"requests": []})
@@ -209,7 +236,9 @@ class RealMatrixRegressionTest(unittest.TestCase):
     def test_failure_never_exposes_proxy_url_credentials(self):
         output = self.root / 'proxy.jsonl'
         proxy = 'http://proxy-user:proxy-secret@[::1'
-        result = self.run_runner(output, PROXY_URL=proxy)
+        result = self.run_runner(
+            output, SCENARIO='proxy-out', TRANSPORT='host-egress', PROXY_URL=proxy,
+        )
         captured = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('request failed', result.stderr)
@@ -298,7 +327,8 @@ class RealMatrixRegressionTest(unittest.TestCase):
         record_dir.mkdir()
         output = self.root / 'explicit.jsonl'
         result = self.run_runner(
-            output, PROXY_URL='http://proxy.invalid:8080', FAKE_CURL_RECORD_DIR=record_dir,
+            output, SCENARIO='proxy-out', TRANSPORT='host-egress',
+            PROXY_URL='http://proxy.invalid:8080', FAKE_CURL_RECORD_DIR=record_dir,
             NO_PROXY='*', no_proxy='*', HTTP_PROXY='http://127.0.0.1:1',
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -335,7 +365,8 @@ class RealMatrixRegressionTest(unittest.TestCase):
         (self.root / '.curlrc').write_text('noproxy = "*"\n')
         output = self.root / 'no-proxy.jsonl'
         result = self.run_runner(
-            output, TARGET_URL='http://127.0.0.1:9/not-direct',
+            output, SCENARIO='proxy-out', TRANSPORT='host-egress',
+            TARGET_URL='http://127.0.0.1:9/not-direct',
             PROXY_URL=f'http://127.0.0.1:{proxy.server_port}',
             EXPECTED_PAYLOAD_BYTES=1024, NO_PROXY='*', no_proxy='*',
         )
@@ -397,6 +428,98 @@ class RealMatrixRegressionTest(unittest.TestCase):
         else:
             self.fail(f'launched curl pid {pid} was not terminated and reaped')
         self.assertEqual(output.read_text(), '')
+
+    def test_proxy_out_without_proxy_url_cannot_record_direct_traffic(self):
+        self.install_fake_curl()
+        record_dir = self.root / 'curl-records'
+        record_dir.mkdir()
+        output = self.root / 'mislabeled.jsonl'
+        result = self.run_runner(
+            output, SCENARIO='proxy-out', TRANSPORT='host-egress',
+            PROXY_URL='', FAKE_CURL_RECORD_DIR=record_dir,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('PROXY_URL', result.stderr)
+        self.assertFalse(output.exists() and output.read_text())
+        self.assertEqual(self.curl_records(), [])
+
+    def test_scenario_transport_enums_and_combinations_are_enforced(self):
+        self.install_fake_curl()
+        cases = (
+            ('unknown', 'port-forward', ''),
+            ('cluster', 'host-egress', ''),
+            ('cluster', 'cluster-connector', ''),
+            ('crossclient', 'ssh', ''),
+            ('crossclient', 'host-egress', ''),
+            ('proxy-out', 'port-forward', 'http://proxy.invalid:8080'),
+            ('cluster', 'port-forward', 'http://proxy.invalid:8080'),
+            ('crossclient', 'port-forward', 'http://proxy.invalid:8080'),
+        )
+        for index, (scenario, transport, proxy_url) in enumerate(cases):
+            with self.subTest(scenario=scenario, transport=transport, proxy=bool(proxy_url)):
+                output = self.root / f'combination-{index}.jsonl'
+                result = self.run_runner(
+                    output, SCENARIO=scenario, TRANSPORT=transport, PROXY_URL=proxy_url,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(output.exists() and output.read_text())
+
+    def test_zero_and_negative_request_durations_are_rejected(self):
+        self.install_fake_curl()
+        for seconds in ('0.000000', '-0.010000'):
+            with self.subTest(seconds=seconds):
+                output = self.root / f'duration-{seconds}.jsonl'
+                result = self.run_runner(output, FAKE_CURL_SECONDS=seconds)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output.read_text(), '')
+
+    def assert_pid_only_signal_cleans_worker_and_curls(self, target, signal_number):
+        self.install_fake_curl()
+        self.install_python_worker_recorder()
+        record_dir = self.root / 'curl-records'
+        record_dir.mkdir()
+        worker_record = self.root / 'python-worker.pid'
+        output = self.root / f'signal-{target}-{signal_number}.jsonl'
+        env = self.environment(
+            output, FLOWS=3, FAKE_CURL_RECORD_DIR=record_dir,
+            FAKE_CURL_SLEEP=30, FAKE_CURL_IGNORE_SIGTERM=1,
+            MATRIX_WORKER_RECORD=worker_record, REAL_PYTHON3=shutil.which('python3'),
+        )
+        process = subprocess.Popen(
+            [str(RUNNER)], cwd=REPO, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 5
+        while (not worker_record.exists() or len(self.curl_records()) != 3) and time.monotonic() < deadline:
+            if process.poll() is not None:
+                self.fail(f'runner exited before launching all workers: {process.returncode}')
+            time.sleep(0.01)
+        self.assertTrue(worker_record.exists(), 'Python worker PID was not recorded')
+        records = self.curl_records()
+        self.assertEqual(len(records), 3, records)
+        worker_pid = int(worker_record.read_text())
+        signal_pid = worker_pid if target == 'python' else process.pid
+        started = time.monotonic()
+        os.kill(signal_pid, signal_number)
+        returncode = process.wait(timeout=6)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertNotEqual(returncode, 0)
+        self.assert_pid_gone(worker_pid)
+        for record in records:
+            self.assert_pid_gone(record['pid'])
+        self.assertEqual(output.read_text(), '')
+
+    def test_sigterm_to_python_pid_terminates_and_reaps_all_curls(self):
+        self.assert_pid_only_signal_cleans_worker_and_curls('python', signal.SIGTERM)
+
+    def test_sigint_to_python_pid_terminates_and_reaps_all_curls(self):
+        self.assert_pid_only_signal_cleans_worker_and_curls('python', signal.SIGINT)
+
+    def test_sigterm_to_bash_pid_is_forwarded_and_reaps_all_curls(self):
+        self.assert_pid_only_signal_cleans_worker_and_curls('bash', signal.SIGTERM)
+
+    def test_sigint_to_bash_pid_is_forwarded_and_reaps_all_curls(self):
+        self.assert_pid_only_signal_cleans_worker_and_curls('bash', signal.SIGINT)
 
     def test_non_finite_rtt_is_rejected_before_curl_or_json_output(self):
         self.install_fake_curl()

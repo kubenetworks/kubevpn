@@ -19,6 +19,19 @@ KUBEVPN_VERSION="${KUBEVPN_VERSION:-not-applicable}"
 KUBEVPN_REVISION="${KUBEVPN_REVISION:-not-applicable}"
 PATH_LABEL="${PATH_LABEL:-not-applicable}"
 
+case "$SCENARIO:$TRANSPORT" in
+  cluster:port-forward|cluster:ssh|crossclient:port-forward)
+    [[ -z "$PROXY_URL" ]] || { echo "PROXY_URL is allowed only for proxy-out" >&2; exit 2; }
+    ;;
+  proxy-out:host-egress|proxy-out:cluster-connector)
+    [[ -n "$PROXY_URL" ]] || { echo "proxy-out requires a nonempty PROXY_URL" >&2; exit 2; }
+    ;;
+  *)
+    echo "unsupported SCENARIO/TRANSPORT combination: $SCENARIO/$TRANSPORT" >&2
+    exit 2
+    ;;
+esac
+
 # Never allow ambient curl proxy configuration to select the measured transport.
 unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
 
@@ -53,6 +66,20 @@ if ! (set -o noclobber; : >"$OUTPUT") 2>/dev/null; then
 fi
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
+python_pid=''
+forwarded_status=0
+forward_to_python() {
+  local status="$1"
+  local signal_name="$2"
+  forwarded_status="$status"
+  if [[ -n "$python_pid" ]]; then
+    kill -s "$signal_name" "$python_pid" 2>/dev/null || true
+  else
+    exit "$status"
+  fi
+}
+trap 'forward_to_python 143 TERM' TERM
+trap 'forward_to_python 130 INT' INT
 revision="$(git rev-parse HEAD)"
 platform="$(uname -srm)"
 go_version="$(go version)"
@@ -61,11 +88,12 @@ export CLUSTER_CONTEXT RTT_MS TLS OBFUSCATION revision platform go_version
 export MACHINE HARDWARE KUBEVPN_VERSION KUBEVPN_REVISION PATH_LABEL
 
 for ((run = 1; run <= RUNS; run++)); do
-  python3 - "$workdir" "$FLOWS" "$run" >>"$OUTPUT" <<'PY'
+  python3 - "$workdir" "$FLOWS" "$run" >>"$OUTPUT" <<'PY' &
 import json
 import math
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import time
@@ -88,6 +116,12 @@ curl_env = {
     key: value for key, value in os.environ.items()
     if key.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
 }
+
+def exit_on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+signal.signal(signal.SIGTERM, exit_on_signal)
+signal.signal(signal.SIGINT, exit_on_signal)
 
 processes = []
 try:
@@ -137,7 +171,7 @@ rows = []
 for flow in range(1, flows + 1):
     seconds, size = (workdir / str(flow)).read_text().strip().split()
     rows.append((float(seconds), int(size)))
-if not rows or any(not math.isfinite(seconds) or seconds < 0 or size <= 0 for seconds, size in rows):
+if not rows or any(not math.isfinite(seconds) or seconds <= 0 or size <= 0 for seconds, size in rows):
     raise SystemExit("empty or invalid response payload")
 expected_bytes = int(os.environ["EXPECTED_PAYLOAD_BYTES"])
 if expected_bytes and any(size != expected_bytes for _, size in rows):
@@ -177,4 +211,24 @@ result = {
 }
 print(json.dumps(result, sort_keys=True, allow_nan=False))
 PY
+  python_pid=$!
+  worker_status=0
+  while true; do
+    set +e
+    wait "$python_pid"
+    wait_status=$?
+    set -e
+    if kill -0 "$python_pid" 2>/dev/null; then
+      continue
+    fi
+    worker_status=$wait_status
+    break
+  done
+  python_pid=''
+  if ((forwarded_status != 0)); then
+    exit "$forwarded_status"
+  fi
+  if ((worker_status != 0)); then
+    exit "$worker_status"
+  fi
 done
