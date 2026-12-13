@@ -485,3 +485,9 @@ fi
 ```
 
 Expected: a passing candidate produces one constant and refreshed evidence; zero produces no production behavior change and removes the experiment files in a cleanup commit. Report the selected size or explicit no-retention result, all test results, and remaining real-environment limitations.
+
+## Final Outcome — Zero Selection (2026-12-13)
+
+The approved experiment gates rejected every candidate (16, 64, 128, 256, and 512 KiB), producing the official result `SELECTED_BUFFER_KIB=0`. No buffer candidate is retained. Production relaying is restored byte-for-byte to the original `io.Copy` implementation from `68d42ab841`; the temporary production helper, both Go experiment files, and the three orphaned experiment drivers are removed. The raw result archive and selection results remain as negative evidence.
+
+The accepted localproxy performance baseline, fixture metadata, and benchmark fixture are retained unchanged; no new baseline is captured. This outcome establishes no performance improvement and makes no production-performance claim. Real cluster, cross-client, external proxy-out, and SSH scenarios remain NOT VERIFIED.
