@@ -30,7 +30,7 @@
 
 - Create `pkg/localproxy/relay_bench_test.go`: real TCP sink, SOCKS5/HTTP CONNECT clients, host-egress and controlled cluster-mode benchmarks, bulk and short-connection measurements.
 - Create `hack/perf/real-matrix.sh`: repeatable curl-based scenario runner with concurrency, raw JSONL output, no credential logging, and overwrite protection.
-- Create `hack/perf/real_matrix_regression.py`: executable local-only runner, evidence-batch, UID-cleanup, and listener-lifecycle regressions.
+- Create `hack/perf/real_matrix_regression.py`: executable local-only runner, evidence-batch, launch-signal, and scope regressions.
 - Create `docs/superpowers/specs/2026-12-12-localproxy-performance-baseline-fixture.txt`: final fixture revision/blob and baseline capture provenance.
 - Create `docs/superpowers/specs/2026-12-12-localproxy-performance-baseline.txt`: unmodified localproxy benchmark output.
 - Create `docs/superpowers/specs/2026-12-12-localproxy-performance-profile.txt`: pprof summaries for representative localproxy workloads.
@@ -404,395 +404,49 @@ git commit -m "docs: record localproxy performance profile"
 - Every real runner invocation sets `EXPECTED_PAYLOAD_BYTES=67108864`, `CLUSTER_CONTEXT="$KUBE_CONTEXT"`, freshly measured `RTT_MS="$PERF_RTT_MS"`, exact `PATH_LABEL="$PERF_PATH_LABEL"`, and freshly observed non-secret `TLS="$PERF_TLS_STATE"` / `OBFUSCATION="$PERF_OBFUSCATION_STATE"` values. All invocations inherit measured machine/hardware identity and the exact KubeVPN binary version/full revision verified against the clean intended checkout.
 - Produces: raw JSONL measurements for every available scenario; unavailable scenarios are explicitly reported as not verified.
 
-Run Steps 1–7 in the same Bash shell. Step 1 enables `set -euo pipefail` and installs an `EXIT` trap whose ownership flags must remain live through every scenario and any mid-scenario failure.
+Run Steps 1–6 in the same Bash shell so the verified identity and freshly measured path metadata remain explicit. This runbook only observes operator-provided resources and processes: it never builds a binary, starts/stops/reconnects a daemon or listener, or creates/adopts/deletes Kubernetes resources.
 
-- [ ] **Step 1: Deploy the fixed-size cluster target in the test namespace**
+- [ ] **Step 1: Verify operator prerequisites and measurement provenance**
 
-Use the documented remote context, never the unreachable default `orbstack` context. Generate a fresh `PERF_RUN_ID` and place it in the Deployment metadata/Pod template, Service metadata, and Service selector. Check both names before creating either resource. `--ignore-not-found` makes an absent resource return empty output while an API failure still aborts the shell. Record ownership immediately after each successful create/expose. If create/expose fails or returns no UID, re-fetch by name and adopt only a resource whose `kubevpn.dev/perf-run-id` label exactly matches this run; an absent, unreadable, or unrelated resource stays unowned and is never deleted. This handles a committed create whose response was lost without name-only ambiguity. The trap never deletes a resource whose flag is zero:
+Before starting, the operator must provide all of the following; an absent prerequisite means the affected scenario is `NOT VERIFIED`, not a reason to automate its setup:
 
-The installed kubectl has no direct UID-precondition delete option. Use the repository's installed client-go `metav1.DeleteOptions` API instead; never fall back to name-only deletion. The helper applies a 15-second REST request timeout, a 30-second delete context, and a 90-second deletion wait. The same `EXIT` path owns the optional standalone proxy PID and both created resource UIDs.
+- A fixed-size 64 MiB HTTP payload already served at `SERVICE_URL` and `POD_URL`. For cross-client measurement, client B already serves the same payload at `CLIENT_B_PAYLOAD_URL`.
+- One measured KubeVPN binary already built outside this runbook from the intended full checkout revision. The user daemon, root daemon, active connection, and any proxy listener are already running from that measured binary. For proxy-out, `PROXY_URL` identifies the already running listener.
+- `PERF_KUBEVPN_PROCESS_PIDS`: a comma-delimited list containing the actual user/root daemon PIDs and, for proxy-out, the active listener PID. Update it whenever the operator changes the active listener. Every PID must name a running KubeVPN process; the recorded `ps` output is evidence, not a process-management hook.
+- `PERF_PROVENANCE_LOG`: an absolute writable path outside the checkout. Each scenario appends its timestamp, binary SHA-256, full checkout/binary revisions, CLI/daemon versions, and fresh `ps` evidence before any request.
+- The remote `KUBE_CONTEXT`, plus freshly inspected non-secret TLS/obfuscation values for each newly active path. Do not use the unreachable default `orbstack` context.
+
+Require a completely clean intended checkout before measurement. Ordinary untracked files are rejected by `git status`; ignored Go source is separately rejected because it can affect a binary without appearing in ordinary status. Do not build or replace the binary here. Record its SHA-256 and full revision, verify the running daemon reports the same version, and re-hash the binary before every scenario.
 
 ```bash
 set -euo pipefail
 export KUBECONFIG=/data/.kube/config
-export KUBE_CONTEXT=kubernetes-admin-cf2096c3e67fb41a0b0cfc3de9a72f027
-export PERF_NAMESPACE=default
-PERF_RUN_ID="$(python3 - <<'PY'
-import secrets
-print(secrets.token_hex(16))
-PY
-)"
-export PERF_RUN_ID
-created_deployment=0
-created_service=0
-created_deployment_uid=''
-created_service_uid=''
-proxy_pid=''
-perf_helper_dir="$(mktemp -d)"
-cat >"$perf_helper_dir/delete.go" <<'GO'
-package main
-
-import (
-	"context"
-	"fmt"
-	"os"
-	"time"
-
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/tools/clientcmd"
-	"k8s.io/utils/ptr"
-)
-
-func deleteByUID() error {
-	if len(os.Args) != 5 {
-		return fmt.Errorf("usage: delete kind namespace name uid")
-	}
-	kind, namespace, name, uid := os.Args[1], os.Args[2], os.Args[3], types.UID(os.Args[4])
-	raw, err := clientcmd.LoadFromFile(os.Getenv("KUBECONFIG"))
-	if err != nil {
-		return fmt.Errorf("load kubeconfig: %w", err)
-	}
-	config, err := clientcmd.NewNonInteractiveClientConfig(
-		*raw, os.Getenv("KUBE_CONTEXT"), &clientcmd.ConfigOverrides{}, nil,
-	).ClientConfig()
-	if err != nil {
-		return fmt.Errorf("select cluster context: %w", err)
-	}
-	config.Timeout = 15 * time.Second
-	client, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		return fmt.Errorf("create kubernetes client: %w", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: ptr.To(uid)}}
-	switch kind {
-	case "service":
-		err = client.CoreV1().Services(namespace).Delete(ctx, name, opts)
-	case "deployment":
-		err = client.AppsV1().Deployments(namespace).Delete(ctx, name, opts)
-	default:
-		return fmt.Errorf("unsupported resource kind %q", kind)
-	}
-	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete %s with UID precondition: %w", kind, err)
-	}
-	return wait.PollUntilContextTimeout(
-		context.Background(), time.Second, 90*time.Second, true,
-		func(ctx context.Context) (bool, error) {
-			switch kind {
-			case "service":
-				_, err = client.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
-			case "deployment":
-				_, err = client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-			}
-			if apierrors.IsNotFound(err) {
-				return true, nil
-			}
-			if err != nil {
-				return false, fmt.Errorf("wait for %s deletion: %w", kind, err)
-			}
-			return false, nil
-		},
-	)
-}
-
-func main() {
-	if err := deleteByUID(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}
-GO
-
-stop_proxy_listener() {
-  local pid="$proxy_pid"
-  local status=0
-  proxy_pid=''
-  [[ -n "$pid" ]] || return 0
-  if kill -0 "$pid" 2>/dev/null; then
-    kill "$pid" 2>/dev/null || status=$?
-    for _ in {1..50}; do
-      kill -0 "$pid" 2>/dev/null || break
-      sleep 0.1
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -KILL "$pid" 2>/dev/null || status=$?
-    fi
-  fi
-  wait "$pid" 2>/dev/null || true
-  return "$status"
-}
-
-start_proxy_listener() {
-  local mode="$1"
-  if ! python3 - <<'PY'
-import socket
-sock = socket.socket()
-try:
-    sock.bind(('127.0.0.1', 1081))
-finally:
-    sock.close()
-PY
-  then
-    echo 'refusing to start proxy-out: 127.0.0.1:1081 is already occupied' >&2
-    return 2
-  fi
-  local args=(proxy-out --listen-socks 127.0.0.1:1081 --context "$KUBE_CONTEXT")
-  if [[ "$mode" == host-egress ]]; then
-    args+=(--egress)
-  elif [[ "$mode" != cluster ]]; then
-    echo "unknown proxy-out mode: $mode" >&2
-    return 2
-  fi
-  ./bin/kubevpn "${args[@]}" >"$perf_helper_dir/proxy-$mode.log" 2>&1 &
-  proxy_pid=$!
-  if ! python3 - "$proxy_pid" <<'PY'
-import os
-import socket
-import sys
-import time
-pid = int(sys.argv[1])
-deadline = time.monotonic() + float(os.environ.get('PERF_PROXY_READY_SECONDS', '15'))
-while time.monotonic() < deadline:
-    try:
-        os.kill(pid, 0)
-        with socket.create_connection(('127.0.0.1', 1081), timeout=0.1):
-            raise SystemExit(0)
-    except (OSError, ProcessLookupError):
-        time.sleep(0.05)
-raise SystemExit('owned proxy-out listener did not become ready before the deadline')
-PY
-  then
-    stop_proxy_listener || true
-    return 1
-  fi
-}
-
-recover_created_resource() {
-  local kind="$1"
-  local document
-  local uid
-  if ! document="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-    --request-timeout=15s get "$kind" kubevpn-perf-target -o json 2>/dev/null)"; then
-    return 1
-  fi
-  uid="$(python3 - "$PERF_RUN_ID" "$document" <<'PY'
-import json
-import sys
-
-document = json.loads(sys.argv[2])
-metadata = document.get('metadata', {})
-labels = metadata.get('labels', {})
-uid = metadata.get('uid', '')
-if labels.get('kubevpn.dev/perf-run-id') == sys.argv[1] and isinstance(uid, str):
-    print(uid)
-PY
-)" || return 1
-  [[ -n "$uid" ]] || return 1
-  case "$kind" in
-    deployment)
-      created_deployment_uid="$uid"
-      created_deployment=1
-      ;;
-    service)
-      created_service_uid="$uid"
-      created_service=1
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}
-
-create_perf_deployment() {
-  local status
-  local uid
-  set +e
-  uid="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-    --request-timeout=15s create -f - -o jsonpath='{.metadata.uid}' <<EOF
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: kubevpn-perf-target
-  labels:
-    app: kubevpn-perf-target
-    kubevpn.dev/perf-run-id: "$PERF_RUN_ID"
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      kubevpn.dev/perf-run-id: "$PERF_RUN_ID"
-  template:
-    metadata:
-      labels:
-        app: kubevpn-perf-target
-        kubevpn.dev/perf-run-id: "$PERF_RUN_ID"
-    spec:
-      containers:
-        - name: nginx
-          image: nginx:1.27-alpine
-          ports:
-            - containerPort: 80
-EOF
-)"
-  status=$?
-  set -e
-  if ((status == 0)) && [[ -n "$uid" ]]; then
-    created_deployment_uid="$uid"
-    created_deployment=1
-    return 0
-  fi
-  if recover_created_resource deployment; then
-    printf 'recovered committed deployment for run %s after create response was lost\n' "$PERF_RUN_ID" >&2
-    return 0
-  fi
-  echo 'deployment create failed without a recoverable resource owned by this run' >&2
-  ((status != 0)) || status=1
-  return "$status"
-}
-
-create_perf_service() {
-  local status
-  local uid
-  set +e
-  uid="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-    --request-timeout=15s expose deployment kubevpn-perf-target \
-    --port=80 --target-port=80 \
-    --labels="kubevpn.dev/perf-run-id=$PERF_RUN_ID" \
-    --selector="kubevpn.dev/perf-run-id=$PERF_RUN_ID" \
-    -o jsonpath='{.metadata.uid}')"
-  status=$?
-  set -e
-  if ((status == 0)) && [[ -n "$uid" ]]; then
-    created_service_uid="$uid"
-    created_service=1
-    return 0
-  fi
-  if recover_created_resource service; then
-    printf 'recovered committed Service for run %s after expose response was lost\n' "$PERF_RUN_ID" >&2
-    return 0
-  fi
-  echo 'Service expose failed without a recoverable resource owned by this run' >&2
-  ((status != 0)) || status=1
-  return "$status"
-}
-
-cleanup_perf_target() {
-  local status=$?
-  local cleanup_status=0
-  stop_proxy_listener || cleanup_status=$?
-  if ((created_service)); then
-    go run "$perf_helper_dir/delete.go" service "$PERF_NAMESPACE" \
-      kubevpn-perf-target "$created_service_uid" || cleanup_status=$?
-    created_service=0
-  fi
-  if ((created_deployment)); then
-    go run "$perf_helper_dir/delete.go" deployment "$PERF_NAMESPACE" \
-      kubevpn-perf-target "$created_deployment_uid" || cleanup_status=$?
-    created_deployment=0
-  fi
-  rm -rf "$perf_helper_dir"
-  if ((status == 0)); then
-    status=$cleanup_status
-  fi
-  return "$status"
-}
-trap cleanup_perf_target EXIT
-
-existing_deployment="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  --request-timeout=15s get deployment kubevpn-perf-target --ignore-not-found -o name)"
-existing_service="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  --request-timeout=15s get service kubevpn-perf-target --ignore-not-found -o name)"
-if [[ -n "$existing_deployment" || -n "$existing_service" ]]; then
-  printf 'pre-existing performance target resources; refusing to create or delete them\n' >&2
-  exit 2
-fi
-
-create_perf_deployment
-kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  --request-timeout=15s rollout status deployment/kubevpn-perf-target --timeout=120s
-kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  --request-timeout=15s exec deployment/kubevpn-perf-target -- \
-  dd if=/dev/urandom of=/usr/share/nginx/html/payload bs=1m count=64
-create_perf_service
-```
-
-Expected: deployment becomes available, the payload has exactly 64 MiB, and Service `kubevpn-perf-target` exists. If either identically named resource already exists, Step 1 exits 2 before creation and the trap deletes nothing. A create/expose timeout re-fetches and adopts only the exact run-ID resource before continuing, so normal and later-failure cleanup delete its recovered UID. An ambiguous unrelated same-name resource is never adopted or deleted. A later rollout, payload, expose, scenario, validation, or commit failure attempts both created-resource cleanups with server-side UID preconditions and bounded API/delete waits while preserving the original status. The same trap kills/waits only the owned proxy PID on success or failure.
-
-- [ ] **Step 2: Build the measured binary and measure macOS to Service through port-forward transport**
-
-Build and run one exact binary for the CLI, daemon, and every standalone listener. Require a completely clean checkout, including untracked files, before building. Stop the previous daemon before reconnecting with `./bin/kubevpn`; ignore a failed quit only when its output explicitly confirms `daemon not running`, and stop the run on every other quit failure. Poll both daemon Unix-socket endpoints until neither accepts connections before building or starting the measured binary, so a same-version daemon from a different revision cannot survive into measurement. `make kubevpn` receives the full checkout SHA rather than its default abbreviated SHA. After reconnecting, the version check also rejects an `unknown` or mismatched daemon version. Record machine model and CPU hardware separately from `uname` OS/architecture.
-
-`refresh_path_metadata` measures HTTP start-transfer round-trip latency through the selected direct or explicit-proxy transport. After every path or outer-transport change, inspect the newly active connection/listener and assign fresh non-secret `OBSERVED_TLS_STATE` and `OBSERVED_OBFUSCATION_STATE` values before calling it. The function clears prior results and unsets those observed inputs after each call, so a later path cannot silently reuse them.
-
-```bash
-SERVICE_URL=http://kubevpn-perf-target.default.svc.cluster.local/payload
+: "${KUBE_CONTEXT:?set the already selected remote cluster context}"
+: "${SERVICE_URL:?set the already running 64 MiB Service target URL}"
+: "${POD_URL:?set the already running 64 MiB Pod target URL}"
+: "${PERF_KUBEVPN_PROCESS_PIDS:?set actual user/root daemon PIDs and any active listener PID}"
+: "${PERF_PROVENANCE_LOG:?set an absolute provenance log path outside the checkout}"
+[[ "$PERF_PROVENANCE_LOG" == /* && "$PERF_PROVENANCE_LOG" != "$PWD/"* ]]
+: >>"$PERF_PROVENANCE_LOG"
+PERF_MEASURED_BINARY=./bin/kubevpn
+[[ -x "$PERF_MEASURED_BINARY" ]]
 PERF_CHECKOUT_REVISION="$(git rev-parse HEAD)"
-if [[ -n "$(git status --porcelain)" ]]; then
-  echo 'real evidence requires a completely clean checkout, including no untracked files' >&2
+if [[ -n "$(git status --porcelain --untracked-files=all)" ]]; then
+  echo 'real evidence requires a clean checkout with no tracked or untracked changes' >&2
   exit 2
 fi
-set +e
-PERF_QUIT_OUTPUT="$(./bin/kubevpn quit 2>&1)"
-PERF_QUIT_STATUS=$?
-set -e
-if ((PERF_QUIT_STATUS != 0)); then
-  if ! python3 - "$PERF_QUIT_OUTPUT" <<'PY'
-import sys
-
-value = sys.argv[1].strip().lower()
-confirmed_not_running = {
-    'daemon not running',
-    'daemon-not-running',
-    'error: daemon not running',
-}
-raise SystemExit(0 if value in confirmed_not_running else 1)
-PY
-  then
-    printf 'kubevpn quit failed without a confirmed daemon-not-running result: %s\n' \
-      "$PERF_QUIT_OUTPUT" >&2
-    exit "$PERF_QUIT_STATUS"
-  fi
+if [[ -n "$(git ls-files --others --ignored --exclude-standard -- '*.go')" ]]; then
+  echo 'real evidence rejects ignored Go source in the measured checkout' >&2
+  exit 2
 fi
-PERF_DAEMON_STOP_SECONDS="${PERF_DAEMON_STOP_SECONDS:-30}"
-python3 - "$PERF_DAEMON_STOP_SECONDS" <<'PY'
-import os
-from pathlib import Path
-import socket
-import sys
-import time
-
-daemon_dir = Path(os.environ['HOME']) / '.kubevpn/daemon'
-endpoints = [daemon_dir / 'user_daemon.sock', daemon_dir / 'root_daemon.sock']
-def endpoint_available(path):
-    if not path.exists():
-        return False
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(0.1)
-        try:
-            sock.connect(str(path))
-        except OSError:
-            return False
-        return True
-
-deadline = time.monotonic() + float(sys.argv[1])
-while any(endpoint_available(path) for path in endpoints):
-    if time.monotonic() >= deadline:
-        raise SystemExit('previous daemon endpoint is still available after quit')
-    time.sleep(0.05)
-PY
-GIT_COMMIT="$PERF_CHECKOUT_REVISION" make kubevpn
-# Establish the normal connection with ./bin/kubevpn and the remote context before continuing.
-PERF_VERSION_OUTPUT="$(./bin/kubevpn version)"
+PERF_BINARY_SHA256="$(shasum -a 256 "$PERF_MEASURED_BINARY" | awk '{print $1}')"
+[[ "$PERF_BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+PERF_VERSION_OUTPUT="$("$PERF_MEASURED_BINARY" version)"
 PERF_KUBEVPN_VERSION="$(awk -F': ' '/^    Version:/ {print $2}' <<<"$PERF_VERSION_OUTPUT")"
 PERF_DAEMON_VERSION="$(awk -F': ' '/^    Daemon:/ {print $2}' <<<"$PERF_VERSION_OUTPUT")"
 PERF_KUBEVPN_REVISION="$(awk -F': ' '/^    Git commit:/ {print $2}' <<<"$PERF_VERSION_OUTPUT")"
 [[ "$PERF_KUBEVPN_REVISION" == "$PERF_CHECKOUT_REVISION" ]]
+[[ "$PERF_KUBEVPN_REVISION" =~ ^[0-9a-f]{40}$ ]]
 [[ -n "$PERF_KUBEVPN_VERSION" && "$PERF_KUBEVPN_VERSION" != unknown ]]
 [[ "$PERF_DAEMON_VERSION" == "$PERF_KUBEVPN_VERSION" ]]
 PERF_MACHINE="$(sysctl -n hw.model)"
@@ -800,6 +454,31 @@ PERF_HARDWARE="$(sysctl -n machdep.cpu.brand_string)"
 export MACHINE="$PERF_MACHINE" HARDWARE="$PERF_HARDWARE"
 export KUBEVPN_VERSION="$PERF_KUBEVPN_VERSION" KUBEVPN_REVISION="$PERF_KUBEVPN_REVISION"
 unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+
+record_scenario_provenance() {
+  local label="$1"
+  local pid
+  local current_sha
+  local current_revision
+  local perf_pids=()
+  current_sha="$(shasum -a 256 "$PERF_MEASURED_BINARY" | awk '{print $1}')"
+  current_revision="$(git rev-parse HEAD)"
+  [[ "$current_sha" == "$PERF_BINARY_SHA256" ]]
+  [[ "$current_revision" == "$PERF_CHECKOUT_REVISION" ]]
+  [[ "$PERF_KUBEVPN_REVISION" == "$current_revision" ]]
+  IFS=',' read -r -a perf_pids <<< "$PERF_KUBEVPN_PROCESS_PIDS"
+  ((${#perf_pids[@]} >= 2))
+  {
+    printf 'scenario=%s recorded_at_utc=%s\n' "$label" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'binary=%s\nbinary_sha256=%s\ncheckout_revision=%s\nbinary_revision=%s\n' \
+      "$PERF_MEASURED_BINARY" "$current_sha" "$current_revision" "$PERF_KUBEVPN_REVISION"
+    printf 'kubevpn_version=%s\ndaemon_version=%s\n' "$PERF_KUBEVPN_VERSION" "$PERF_DAEMON_VERSION"
+  } >>"$PERF_PROVENANCE_LOG"
+  for pid in "${perf_pids[@]}"; do
+    [[ "$pid" =~ ^[0-9]+$ ]]
+    ps -p "$pid" -o pid=,ppid=,lstart=,command= >>"$PERF_PROVENANCE_LOG"
+  done
+}
 
 refresh_path_metadata() {
   local label="$1"
@@ -822,14 +501,14 @@ refresh_path_metadata() {
   fi
   local rtt_seconds
   rtt_seconds="$("${curl_args[@]}" "$url")"
-  PERF_RTT_MS="$(python3 - "$rtt_seconds" <<'PY'
+  PERF_RTT_MS="$(python3 - "$rtt_seconds" <<'PY2'
 import math
 import sys
 value = float(sys.argv[1]) * 1000
 if not math.isfinite(value) or value <= 0:
     raise SystemExit('measured path RTT must be finite and positive')
 print(f'{value:.6f}')
-PY
+PY2
 )"
   PERF_PATH_LABEL="$label"
   PERF_TLS_STATE="$OBSERVED_TLS_STATE"
@@ -838,22 +517,26 @@ PY
   printf 'path=%s rtt_ms=%s tls=%s obfuscation=%s\n' \
     "$PERF_PATH_LABEL" "$PERF_RTT_MS" "$PERF_TLS_STATE" "$PERF_OBFUSCATION_STATE"
 }
+```
 
-# Inspect the new Service/port-forward connection before assigning these values.
+Expected: the already running binary/daemon identity matches the clean full `HEAD`; no ignored or untracked Go source exists; the provenance log is outside the checkout. No daemon, listener, or cluster lifecycle action is performed.
+
+- [ ] **Step 2: Measure macOS to Service through the already active port-forward transport**
+
+Inspect the active Service/port-forward connection and refresh RTT/TLS/obfuscation metadata. Record fresh binary and process evidence separately before each of the two scenarios, even though they share the same path:
+
+```bash
 OBSERVED_TLS_STATE="$SERVICE_PORT_FORWARD_TLS"
 OBSERVED_OBFUSCATION_STATE="$SERVICE_PORT_FORWARD_OBFUSCATION"
 refresh_path_metadata service-port-forward "$SERVICE_URL"
-```
-
-Each invocation inherits the measured machine, hardware, and binary identity exported above and records the freshly bound `PATH_LABEL`:
-
-```bash
+record_scenario_provenance service-port-forward-flows-1
 SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
 PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 TARGET_URL="$SERVICE_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-1.jsonl \
   hack/perf/real-matrix.sh
+record_scenario_provenance service-port-forward-flows-8
 SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=8 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
 PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
@@ -862,33 +545,28 @@ OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-8.jsonl \
   hack/perf/real-matrix.sh
 ```
 
-Expected: each new JSONL contains five successful runs. A failed DNS, connection, timeout, or HTTP result is an environment failure to diagnose, not a passing performance sample. Both flow counts share one refresh because the path and outer transport do not change between them.
+Expected: each new JSONL contains five successful runs. A failed DNS, connection, timeout, or HTTP result is an environment failure to diagnose, not a passing performance sample.
 
-- [ ] **Step 3: Measure macOS to Pod IP and client-to-client paths**
+- [ ] **Step 3: Measure the already running Pod and client-to-client targets**
 
-Get the target Pod IP, inspect the active path again, and refresh metadata before the direct Pod URL run:
+The operator supplies the target Pod URL directly; this runbook performs no Kubernetes lookup or mutation. Inspect each newly active path and refresh metadata. If client B is unavailable, skip its block and record `crossclient: NOT VERIFIED (second client unavailable)`; do not substitute the cluster result.
 
 ```bash
-POD_IP="$(kubectl --context "$KUBE_CONTEXT" -n "$PERF_NAMESPACE" \
-  --request-timeout=15s get pod -l "kubevpn.dev/perf-run-id=$PERF_RUN_ID" -o jsonpath='{.items[0].status.podIP}')"
-POD_URL="http://$POD_IP/payload"
 OBSERVED_TLS_STATE="$POD_PORT_FORWARD_TLS"
 OBSERVED_OBFUSCATION_STATE="$POD_PORT_FORWARD_OBFUSCATION"
 refresh_path_metadata pod-port-forward "$POD_URL"
+record_scenario_provenance pod-port-forward
 SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
 PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 TARGET_URL="$POD_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-pod-port-forward-1.jsonl \
   hack/perf/real-matrix.sh
-```
 
-For client-to-client, start the same fixed-size HTTP payload on client B and set `CLIENT_B_PAYLOAD_URL` to client B's KubeVPN TUN IP and actual HTTP port. Inspect the newly selected client-to-client path, assign fresh observed values, and refresh again:
-
-```bash
 OBSERVED_TLS_STATE="$CLIENT_B_PORT_FORWARD_TLS"
 OBSERVED_OBFUSCATION_STATE="$CLIENT_B_PORT_FORWARD_OBFUSCATION"
 refresh_path_metadata client-b-port-forward "$CLIENT_B_PAYLOAD_URL"
+record_scenario_provenance client-b-port-forward
 SCENARIO=crossclient TRANSPORT=port-forward RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
 PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
@@ -897,49 +575,47 @@ OUTPUT=docs/superpowers/specs/2026-12-12-real-crossclient-port-forward-1.jsonl \
   hack/perf/real-matrix.sh
 ```
 
-Expected: five successful runs when client B is available. If no second client is available, record `crossclient: NOT VERIFIED (second client unavailable)`; do not substitute the cluster result.
+Expected: five successful runs for each available target. Missing targets remain `NOT VERIFIED` and produce no empty evidence file.
 
-- [ ] **Step 4: Measure both proxy-out connector modes**
+- [ ] **Step 4: Measure both already running proxy-out connector modes**
 
-Use only the owned listener helpers from Step 1. Each helper refuses a pre-occupied port, records exactly one background PID, performs bounded readiness, and is stopped through the same function used by the `EXIT` trap. Refresh metadata after every connector-mode change:
+For each mode, the operator has already started the listener from the measured binary and added its PID to `PERF_KUBEVPN_PROCESS_PIDS`. This runbook never starts, stops, or reaps that listener. Set `PROXY_URL` to the active listener, inspect its path, refresh metadata, and record process evidence before each scenario:
 
 ```bash
-PROXY_URL=socks5h://127.0.0.1:1081
-start_proxy_listener cluster
 OBSERVED_TLS_STATE="$PROXY_CLUSTER_TLS"
 OBSERVED_OBFUSCATION_STATE="$PROXY_CLUSTER_OBFUSCATION"
 refresh_path_metadata proxy-cluster-connector "$SERVICE_URL" "$PROXY_URL"
+record_scenario_provenance proxy-cluster-connector
 SCENARIO=proxy-out TRANSPORT=cluster-connector RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
 PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 PROXY_URL="$PROXY_URL" TARGET_URL="$SERVICE_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-cluster-connector-1.jsonl \
   hack/perf/real-matrix.sh
-stop_proxy_listener
 
-start_proxy_listener host-egress
 OBSERVED_TLS_STATE="$PROXY_HOST_TLS"
 OBSERVED_OBFUSCATION_STATE="$PROXY_HOST_OBFUSCATION"
 refresh_path_metadata proxy-host-egress "$SERVICE_URL" "$PROXY_URL"
+record_scenario_provenance proxy-host-egress
 SCENARIO=proxy-out TRANSPORT=host-egress RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
 PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
 PROXY_URL="$PROXY_URL" TARGET_URL="$SERVICE_URL" \
 OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-host-egress-1.jsonl \
   hack/perf/real-matrix.sh
-stop_proxy_listener
 ```
 
-Expected: each mode produces five successful runs and is compared only with its own baseline. Any failure triggers the same PID cleanup as normal completion; no prose-only stop step is required.
+Expected: each available mode produces five successful runs and is compared only with its own baseline. An unavailable listener remains `NOT VERIFIED`.
 
-- [ ] **Step 5: Measure the SSH outer transport**
+- [ ] **Step 5: Measure an already active SSH outer transport**
 
-Reconnect with `./bin/kubevpn` using the user's existing SSH jump configuration, verify the active data path is SSH, inspect its newly active TLS/obfuscation settings, and refresh rather than reusing the port-forward metadata:
+The operator must establish and inspect the SSH data path before this step; no reconnect command belongs to the measurement runbook. Refresh rather than reusing port-forward metadata. If the SSH path is unavailable, record `ssh: NOT VERIFIED (SSH data path unavailable)` and skip the invocation.
 
 ```bash
 OBSERVED_TLS_STATE="$SERVICE_SSH_TLS"
 OBSERVED_OBFUSCATION_STATE="$SERVICE_SSH_OBFUSCATION"
 refresh_path_metadata service-ssh "$SERVICE_URL"
+record_scenario_provenance service-ssh
 SCENARIO=cluster TRANSPORT=ssh RUNS=5 FLOWS=1 \
 EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
 PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
@@ -948,7 +624,7 @@ OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-ssh-1.jsonl \
   hack/perf/real-matrix.sh
 ```
 
-Expected: five successful runs only when SSH credentials and a reachable SSH data path are available. Otherwise record `ssh: NOT VERIFIED (SSH data path unavailable)` and do not compare port-forward output as though it were SSH.
+Expected: five successful runs only when SSH credentials and a reachable, already active SSH data path are available. Port-forward output is never relabeled as SSH.
 
 - [ ] **Step 6: Validate and commit only successfully generated real results**
 
@@ -1089,17 +765,6 @@ fi
 
 Expected: only complete five-run files in the explicit current batch with sequential run numbers, scenario-specific path labels, 64 MiB per-flow payloads, finite numeric metadata, exact sanitized commands, and elapsed-wall-time aggregate throughput are committed. New, deleted/recreated, and modified tracked files must match current `HEAD` in both checkout and measured-binary revisions; only tracked files byte-identical to their `HEAD` blob receive the historical stale-revision exemption, with the same schema/scenario checks in both cases. Empty batches skip commits based only on the batch list, unrelated staged paths reject nonempty batches, and unknown filenames are rejected. Unavailable scenarios remain not verified instead of creating empty evidence.
 
-- [ ] **Step 7: Close the ownership-aware cleanup path**
-
-The `EXIT` trap is the cleanup path after both successful and failed scenarios. On normal completion, invoke the same guarded function and then disarm the trap; on any failure, let the trap run instead of issuing separate unconditional deletes:
-
-```bash
-cleanup_perf_target
-trap - EXIT
-```
-
-Expected: only the test Service and deployment UIDs actually captured by Step 1 are deleted with server-side preconditions. Pre-existing names abort Step 1 with both ownership flags at zero; same-name replacements fail the UID precondition rather than being deleted. No path removes the traffic manager, a pre-existing workload, or an unrelated listener/process.
-
 ---
 
 ### Task 6: Verification and Single-Hot-Spot Gate
@@ -1139,9 +804,10 @@ Expected: all commands exit 0, with the same benchmark sub-test counts as Task 1
 - [ ] **Step 3: Check documentation and working-tree scope**
 
 ```bash
-git diff --check f8ec08787
-python3 - <<'PY'
+git diff --check f8ec08787 || exit 1
+if ! python3 - <<'PY'
 import subprocess
+import sys
 
 measurement_paths = {
     'docs/superpowers/plans/2026-12-12-kubevpn-transport-performance-baseline.md',
@@ -1153,24 +819,41 @@ measurement_paths = {
     'hack/perf/real_matrix_regression.py',
     'pkg/localproxy/relay_bench_test.go',
 }
+real_result_paths = {
+    'docs/superpowers/specs/2026-12-12-real-cluster-port-forward-1.jsonl',
+    'docs/superpowers/specs/2026-12-12-real-cluster-port-forward-8.jsonl',
+    'docs/superpowers/specs/2026-12-12-real-cluster-pod-port-forward-1.jsonl',
+    'docs/superpowers/specs/2026-12-12-real-crossclient-port-forward-1.jsonl',
+    'docs/superpowers/specs/2026-12-12-real-proxy-out-cluster-connector-1.jsonl',
+    'docs/superpowers/specs/2026-12-12-real-proxy-out-host-egress-1.jsonl',
+    'docs/superpowers/specs/2026-12-12-real-cluster-ssh-1.jsonl',
+}
 authorized_cancellation_paths = {
     'pkg/localproxy/socks5.go',
     'pkg/localproxy/httpconnect.go',
     'docs/21-local-proxy.md',
 }
-allowed = measurement_paths | authorized_cancellation_paths
-changed = set(subprocess.check_output(
+allowed = measurement_paths | real_result_paths | authorized_cancellation_paths
+changed = {path for path in subprocess.check_output(
     ['git', 'diff', '--name-only', 'f8ec08787'], text=True,
-).splitlines())
-unexpected = sorted(changed - allowed)
+).splitlines() if path}
+untracked = {path for path in subprocess.check_output(
+    ['git', 'ls-files', '--others', '--exclude-standard'], text=True,
+).splitlines() if path}
+unexpected = sorted((changed | untracked) - allowed)
 if unexpected:
-    raise ValueError(f'unauthorized paths in measurement branch: {unexpected}')
+    print(f'unauthorized paths in measurement branch: {unexpected}', file=sys.stderr)
+    raise SystemExit(1)
 PY
+then
+  echo 'measurement scope validation failed' >&2
+  exit 1
+fi
 git status --short
 git diff --name-only f8ec08787
 ```
 
-Expected: no whitespace errors; only this implementation plan, benchmark, runner, performance evidence, and the separately authorized `pkg/localproxy/socks5.go`, `pkg/localproxy/httpconnect.go`, and `docs/21-local-proxy.md` cancellation changes appear. Every other production source, `cmd/`, tunnel, generated protobuf, and generated Syncthing asset change is rejected.
+Expected: no whitespace errors; only this implementation plan, benchmark, runner, performance evidence, the seven planned real JSONL paths, and the separately authorized `pkg/localproxy/socks5.go`, `pkg/localproxy/httpconnect.go`, and `docs/21-local-proxy.md` cancellation changes appear. Every other tracked or untracked production source, `cmd/`, tunnel, generated protobuf, and generated Syncthing asset change is rejected. The shell exits nonzero on validation failure even when the caller did not enable `errexit`.
 
 - [ ] **Step 4: Deliver the evidence decision**
 

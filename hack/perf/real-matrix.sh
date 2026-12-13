@@ -75,6 +75,15 @@ forward_to_python() {
   if [[ -n "$python_pid" ]]; then
     kill -s "$signal_name" "$python_pid" 2>/dev/null || true
   else
+    local job_pid
+    local job_pids
+    job_pids="$(jobs -pr)"
+    for job_pid in $job_pids; do
+      kill -s "$signal_name" "$job_pid" 2>/dev/null || true
+    done
+    for job_pid in $job_pids; do
+      wait "$job_pid" 2>/dev/null || true
+    done
     exit "$status"
   fi
 }
@@ -124,14 +133,19 @@ signal.signal(signal.SIGTERM, exit_on_signal)
 signal.signal(signal.SIGINT, exit_on_signal)
 
 processes = []
+launch_signals = {signal.SIGTERM, signal.SIGINT}
 try:
     started_ns = time.monotonic_ns()
     for flow in range(1, flows + 1):
         with (workdir / str(flow)).open("w") as output:
-            process = subprocess.Popen(
-                command, stdout=output, stderr=subprocess.DEVNULL, env=curl_env,
-            )
-        processes.append(process)
+            signal.pthread_sigmask(signal.SIG_BLOCK, launch_signals)
+            try:
+                process = subprocess.Popen(
+                    command, stdout=output, stderr=subprocess.DEVNULL, env=curl_env,
+                )
+                processes.append(process)
+            finally:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, launch_signals)
     status = 0
     for flow, process in enumerate(processes, start=1):
         returncode = process.wait()

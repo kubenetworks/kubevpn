@@ -52,10 +52,6 @@ def extract_task_bash_step(task_number, step_number):
     return match.group(1)
 
 
-def extract_bash_step(step_number):
-    return extract_task_bash_step(5, step_number)
-
-
 class PayloadHandler(http.server.BaseHTTPRequestHandler):
     payload = b"k" * 1024
     requests = []
@@ -162,7 +158,8 @@ class RealMatrixRegressionTest(unittest.TestCase):
             'MACHINE', 'HARDWARE', 'KUBEVPN_VERSION', 'KUBEVPN_REVISION', 'PATH_LABEL',
             'FAKE_CURL_RECORD_DIR', 'FAKE_CURL_SLEEP', 'FAKE_CURL_SECONDS',
             'FAKE_CURL_BYTES', 'FAKE_CURL_IGNORE_SIGTERM', 'PYTHONPATH',
-            'MATRIX_WORKER_RECORD', 'REAL_PYTHON3',
+            'MATRIX_WORKER_RECORD', 'REAL_PYTHON3', 'MATRIX_BASH_LAUNCH_WINDOW',
+            'UNREGISTERED_CURL_PID', 'BASH_ENV',
         ):
             env.pop(name, None)
         env.update({
@@ -529,6 +526,90 @@ class RealMatrixRegressionTest(unittest.TestCase):
     def test_sigint_to_bash_pid_is_forwarded_and_reaps_all_curls(self):
         self.assert_pid_only_signal_cleans_worker_and_curls('bash', signal.SIGINT)
 
+    def test_sigterm_before_bash_worker_pid_assignment_reaps_active_job(self):
+        worker_record = self.root / 'python-worker.pid'
+        launch_window = self.root / 'before-worker-pid'
+        worker = self.fakebin / 'python3'
+        worker.write_text(textwrap.dedent('''\
+            #!/usr/bin/env bash
+            if [[ "${1:-}" == '-' && "$#" == 4 ]]; then
+              exec "$REAL_PYTHON3" -c \
+                'import os, signal; from pathlib import Path; Path(os.environ["MATRIX_WORKER_RECORD"]).write_text(str(os.getpid())); signal.pause()'
+            fi
+            exec "$REAL_PYTHON3" "$@"
+        '''))
+        worker.chmod(0o755)
+        bash_env = self.root / 'bash-env'
+        bash_env.write_text(textwrap.dedent('''\
+            trap '
+            if [[ "$BASH_COMMAND" == "python_pid=\\$!" && -n "${MATRIX_BASH_LAUNCH_WINDOW:-}" ]]; then
+              : >"$MATRIX_BASH_LAUNCH_WINDOW"
+              while [[ ! -e "$MATRIX_BASH_LAUNCH_WINDOW.continue" ]]; do sleep 0.01; done
+            fi
+            ' DEBUG
+        '''))
+        output = self.root / 'signal-before-worker-pid.jsonl'
+        env = self.environment(
+            output, MATRIX_WORKER_RECORD=worker_record,
+            MATRIX_BASH_LAUNCH_WINDOW=launch_window,
+            REAL_PYTHON3=shutil.which('python3'), BASH_ENV=bash_env,
+        )
+        process = subprocess.Popen(
+            [str(RUNNER)], cwd=REPO, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while (not launch_window.exists() or not worker_record.exists()) and time.monotonic() < deadline:
+                if process.poll() is not None:
+                    self.fail(f'runner exited before the launch window: {process.returncode}')
+                time.sleep(0.01)
+            self.assertTrue(launch_window.exists(), 'Bash did not stop before worker_pid assignment')
+            worker_pid = int(worker_record.read_text())
+            os.kill(process.pid, signal.SIGTERM)
+            returncode = process.wait(timeout=6)
+            self.assertNotEqual(returncode, 0)
+            self.assert_pid_gone(worker_pid)
+            self.assertEqual(output.read_text(), '')
+        finally:
+            Path(str(launch_window) + '.continue').touch()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    def test_sigterm_between_popen_and_registration_uses_bounded_cleanup(self):
+        self.install_fake_curl()
+        record_dir = self.root / 'curl-records'
+        record_dir.mkdir()
+        unregistered_pid = self.root / 'unregistered-curl.pid'
+        injection = self.root / 'signal-injection'
+        injection.mkdir()
+        (injection / 'sitecustomize.py').write_text(textwrap.dedent('''\
+            import os
+            from pathlib import Path
+            import signal
+            import subprocess
+            original_popen = subprocess.Popen
+            def signal_before_registration(*args, **kwargs):
+                if args and isinstance(args[0], list) and args[0] and args[0][0].endswith('curl'):
+                    process = original_popen(*args, **kwargs)
+                    Path(os.environ['UNREGISTERED_CURL_PID']).write_text(str(process.pid))
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return process
+                return original_popen(*args, **kwargs)
+            subprocess.Popen = signal_before_registration
+        '''))
+        output = self.root / 'signal-before-registration.jsonl'
+        result = self.run_runner(
+            output, FAKE_CURL_RECORD_DIR=record_dir, FAKE_CURL_SLEEP=30,
+            FAKE_CURL_IGNORE_SIGTERM=1, PYTHONPATH=injection,
+            UNREGISTERED_CURL_PID=unregistered_pid,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(unregistered_pid.exists(), 'curl launch window was not reached')
+        self.assert_pid_gone(int(unregistered_pid.read_text()))
+        self.assertEqual(output.read_text(), '')
+
     def test_non_finite_rtt_is_rejected_before_curl_or_json_output(self):
         self.install_fake_curl()
         record_dir = self.root / 'curl-records'
@@ -563,7 +644,7 @@ class RealEvidenceCommitRegressionTest(unittest.TestCase):
         (self.repo / 'README').write_text('measurement test\n')
         self.git('add', 'README')
         self.git('commit', '-qm', 'initial')
-        self.script = extract_bash_step(6)
+        self.script = extract_task_bash_step(5, 6)
 
     def tearDown(self):
         self.tempdir.cleanup()
@@ -744,138 +825,55 @@ class RealEvidenceCommitRegressionTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
 
 
-class PlanProvenanceRegressionTest(unittest.TestCase):
+class Task5RealScenarioRegressionTest(unittest.TestCase):
     def setUp(self):
-        self.tempdir = tempfile.TemporaryDirectory(prefix='kp-', dir='/tmp')
-        self.root = Path(self.tempdir.name)
-        self.repo = self.root / 'repo'
-        self.repo.mkdir()
-        (self.repo / 'bin').mkdir()
-        self.fakebin = self.root / 'fakebin'
-        self.fakebin.mkdir()
-        self.log = self.root / 'actions.log'
-        self.git('init', '-q')
-        self.git('config', 'user.email', 'perf-test@example.invalid')
-        self.git('config', 'user.name', 'Performance Test')
-        (self.repo / 'README').write_text('measurement test\n')
-        self.git('add', 'README')
-        self.git('commit', '-qm', 'initial')
-        self.install_fake_measured_tools()
-        self.git('add', '--', 'bin/kubevpn')
-        self.git('commit', '-qm', 'install measured CLI double')
-        self.script = extract_task_bash_step(5, 2).split('PERF_MACHINE=', 1)[0]
+        self.task5 = PLAN.read_text().split('### Task 5:', 1)[1].split('### Task 6:', 1)[0]
+        self.scenarios = self.task5.split('- [ ] **Step 2:', 1)[1].split('- [ ] **Step 6:', 1)[0]
 
-    def tearDown(self):
-        self.tempdir.cleanup()
-
-    def git(self, *args):
-        return subprocess.run(
-            ['git', *args], cwd=self.repo, check=True, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ).stdout.strip()
-
-    def install_fake_measured_tools(self):
-        kubevpn = self.repo / 'bin/kubevpn'
-        kubevpn.write_text(textwrap.dedent('''\
-            #!/usr/bin/env python3
-            import os
-            from pathlib import Path
-            import subprocess
-            import sys
-            with Path(os.environ['ACTION_LOG']).open('a') as log:
-                log.write('kubevpn ' + ' '.join(sys.argv[1:]) + '\\n')
-            if sys.argv[1:] == ['quit']:
-                print(os.environ.get('QUIT_OUTPUT', 'Exited'))
-                sys.exit(int(os.environ.get('QUIT_RC', '0')))
-            if sys.argv[1:] == ['version']:
-                revision = subprocess.check_output(
-                    ['git', 'rev-parse', 'HEAD'], text=True,
-                ).strip()
-                print('KubeVPN: CLI')
-                cli_version = os.environ.get('CLI_VERSION', 'v2.test')
-                daemon_version = os.environ.get('DAEMON_VERSION', 'unknown')
-                if daemon_version == 'unknown' and Path(os.environ['DAEMON_STARTED_FILE']).exists():
-                    daemon_version = cli_version
-                print('    Version: ' + cli_version)
-                print('    Daemon: ' + daemon_version)
-                print('    Git commit: ' + revision)
-                sys.exit(0)
-            sys.exit(2)
-        '''))
-        kubevpn.chmod(0o755)
-        make = self.fakebin / 'make'
-        make.write_text(textwrap.dedent('''\
-            #!/usr/bin/env bash
-            printf 'make %s\\n' "$*" >>"$ACTION_LOG"
-            : >"$DAEMON_STARTED_FILE"
-        '''))
-        make.chmod(0o755)
-
-    def run_build(self, **overrides):
-        env = os.environ.copy()
-        env['PATH'] = str(self.fakebin) + os.pathsep + env['PATH']
-        env['ACTION_LOG'] = str(self.log)
-        env['DAEMON_STARTED_FILE'] = str(self.root / 'daemon-started')
-        env['HOME'] = str(self.root)
-        for name in (
-            'QUIT_RC', 'QUIT_OUTPUT', 'CLI_VERSION', 'DAEMON_VERSION',
-            'PERF_DAEMON_STOP_SECONDS',
+    def test_clean_checkout_and_binary_identity_are_explicit_prerequisites(self):
+        for required in (
+            'git status --porcelain --untracked-files=all',
+            "git ls-files --others --ignored --exclude-standard -- '*.go'",
+            'PERF_BINARY_SHA256',
+            'PERF_CHECKOUT_REVISION',
+            'PERF_KUBEVPN_PROCESS_PIDS',
+            'PERF_PROVENANCE_LOG',
+            'ps -p',
+            'shasum -a 256',
         ):
-            env.pop(name, None)
-        env.update({key: str(value) for key, value in overrides.items()})
-        return subprocess.run(
-            ['bash', '-euo', 'pipefail', '-c', self.script], cwd=self.repo, env=env,
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
-        )
+            self.assertIn(required, self.task5)
+        self.assertNotIn('make kubevpn', self.task5)
+        self.assertNotIn('kubevpn quit', self.task5)
 
-    def actions(self):
-        return self.log.read_text() if self.log.exists() else ''
+    def test_all_seven_real_scenarios_record_process_evidence_before_running(self):
+        expected_outputs = {
+            '2026-12-12-real-cluster-port-forward-1.jsonl',
+            '2026-12-12-real-cluster-port-forward-8.jsonl',
+            '2026-12-12-real-cluster-pod-port-forward-1.jsonl',
+            '2026-12-12-real-crossclient-port-forward-1.jsonl',
+            '2026-12-12-real-proxy-out-cluster-connector-1.jsonl',
+            '2026-12-12-real-proxy-out-host-egress-1.jsonl',
+            '2026-12-12-real-cluster-ssh-1.jsonl',
+        }
+        outputs = set(re.findall(r'OUTPUT=docs/superpowers/specs/([^\s]+)', self.scenarios))
+        self.assertEqual(outputs, expected_outputs)
+        self.assertEqual(len(re.findall(r'^\s+hack/perf/real-matrix\.sh$', self.scenarios, re.MULTILINE)), 7)
+        provenance_calls = re.findall(r'^record_scenario_provenance\s+\S+', self.scenarios, re.MULTILINE)
+        self.assertEqual(len(provenance_calls), 7)
+        for assignment in (
+            'RUNS=5', 'EXPECTED_PAYLOAD_BYTES=67108864', 'CLUSTER_CONTEXT="$KUBE_CONTEXT"',
+            'RTT_MS="$PERF_RTT_MS"', 'PATH_LABEL="$PERF_PATH_LABEL"',
+            'TLS="$PERF_TLS_STATE"', 'OBFUSCATION="$PERF_OBFUSCATION_STATE"',
+        ):
+            self.assertEqual(self.scenarios.count(assignment), 7, assignment)
 
-    def test_untracked_go_source_rejects_measured_build(self):
-        package = self.repo / 'pkg/localproxy'
-        package.mkdir(parents=True)
-        (package / 'untracked.go').write_text('package localproxy\n')
-        result = self.run_build()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('clean checkout', result.stderr)
-        self.assertNotIn('make ', self.actions())
-
-    def test_same_version_stale_daemon_blocks_build_before_revision_check(self):
-        daemon_dir = self.root / '.kubevpn/daemon'
-        daemon_dir.mkdir(parents=True)
-        listener = socket.socket(socket.AF_UNIX)
-        listener.bind(str(daemon_dir / 'user_daemon.sock'))
-        listener.listen()
-        self.addCleanup(listener.close)
-        result = self.run_build(
-            CLI_VERSION='v2.same', DAEMON_VERSION='v2.same',
-            PERF_DAEMON_STOP_SECONDS='0.1',
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('daemon', result.stderr.lower())
-        self.assertNotIn('make ', self.actions())
-
-    def test_unconfirmed_quit_failure_stops_build(self):
-        result = self.run_build(
-            QUIT_RC=17, QUIT_OUTPUT='cleanup refused', DAEMON_VERSION='unknown',
-        )
-        self.assertEqual(result.returncode, 17, result.stderr)
-        self.assertNotIn('make ', self.actions())
-
-    def test_mixed_not_running_and_cleanup_quit_failure_stops_build(self):
-        result = self.run_build(
-            QUIT_RC=18, QUIT_OUTPUT='daemon not running\ncleanup refused',
-            DAEMON_VERSION='unknown',
-        )
-        self.assertEqual(result.returncode, 18, result.stderr)
-        self.assertNotIn('make ', self.actions())
-
-    def test_explicit_daemon_not_running_quit_result_is_allowed(self):
-        result = self.run_build(
-            QUIT_RC=1, QUIT_OUTPUT='daemon not running', DAEMON_VERSION='unknown',
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.actions().count('make kubevpn'), 1)
+    def test_no_daemon_cluster_or_listener_lifecycle_automation_remains(self):
+        for forbidden in (
+            'kubectl', 'create_perf_deployment', 'create_perf_service',
+            'recover_created_resource', 'cleanup_perf_target', 'deleteByUID',
+            'start_proxy_listener', 'stop_proxy_listener', 'PERF_RUN_ID',
+        ):
+            self.assertNotIn(forbidden, self.task5)
 
 
 class BaselineFixtureGuardRegressionTest(unittest.TestCase):
@@ -913,6 +911,8 @@ class Task6ScopeRegressionTest(unittest.TestCase):
             import sys
             if '--name-only' in sys.argv:
                 print(os.environ.get('CHANGED_PATHS', ''))
+            if '--others' in sys.argv:
+                print(os.environ.get('UNTRACKED_PATHS', ''))
             sys.exit(0)
         '''))
         git.chmod(0o755)
@@ -921,12 +921,14 @@ class Task6ScopeRegressionTest(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
-    def run_scope(self, changed_paths):
+    def run_scope(self, changed_paths, untracked_paths=(), errexit=True):
         env = os.environ.copy()
         env['PATH'] = str(self.fakebin) + os.pathsep + env['PATH']
         env['CHANGED_PATHS'] = '\n'.join(changed_paths)
+        env['UNTRACKED_PATHS'] = '\n'.join(untracked_paths)
+        flags = '-euo' if errexit else '-uo'
         return subprocess.run(
-            ['bash', '-euo', 'pipefail', '-c', self.script], cwd=self.root, env=env,
+            ['bash', flags, 'pipefail', '-c', self.script], cwd=self.root, env=env,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
         )
 
@@ -939,6 +941,30 @@ class Task6ScopeRegressionTest(unittest.TestCase):
             'docs/21-local-proxy.md',
         ])
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_all_seven_real_jsonl_paths_are_allowed(self):
+        result = self.run_scope([
+            'docs/superpowers/specs/2026-12-12-real-cluster-port-forward-1.jsonl',
+            'docs/superpowers/specs/2026-12-12-real-cluster-port-forward-8.jsonl',
+            'docs/superpowers/specs/2026-12-12-real-cluster-pod-port-forward-1.jsonl',
+            'docs/superpowers/specs/2026-12-12-real-crossclient-port-forward-1.jsonl',
+            'docs/superpowers/specs/2026-12-12-real-proxy-out-cluster-connector-1.jsonl',
+            'docs/superpowers/specs/2026-12-12-real-proxy-out-host-egress-1.jsonl',
+            'docs/superpowers/specs/2026-12-12-real-cluster-ssh-1.jsonl',
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_untracked_unauthorized_path_is_rejected(self):
+        path = 'cmd/kubevpn/cmds/untracked.go'
+        result = self.run_scope([], untracked_paths=[path])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(path, result.stdout + result.stderr)
+
+    def test_validation_failure_exits_nonzero_without_caller_errexit(self):
+        path = 'pkg/tunnel/unauthorized.go'
+        result = self.run_scope([path], errexit=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(path, result.stdout + result.stderr)
 
     def test_every_other_production_cmd_tunnel_and_generated_path_is_rejected(self):
         for path in (
@@ -953,333 +979,6 @@ class Task6ScopeRegressionTest(unittest.TestCase):
                 result = self.run_scope([path])
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(path, result.stdout + result.stderr)
-
-
-class Task5LifecycleRegressionTest(unittest.TestCase):
-    def setUp(self):
-        self.tempdir = tempfile.TemporaryDirectory(prefix='task5-lifecycle-test-')
-        self.root = Path(self.tempdir.name)
-        self.fakebin = self.root / 'fakebin'
-        self.fakebin.mkdir()
-        (self.root / 'bin').mkdir()
-        self.log = self.root / 'actions.log'
-        self.install_fake_kubectl()
-        self.install_fake_go()
-        self.install_fake_kubevpn()
-        self.script = extract_bash_step(1)
-
-    def tearDown(self):
-        for line in self.log.read_text().splitlines() if self.log.exists() else []:
-            if line.startswith('kubevpn-pid '):
-                try:
-                    os.kill(int(line.split()[1]), 9)
-                except ProcessLookupError:
-                    pass
-        self.tempdir.cleanup()
-
-    def install_fake_kubectl(self):
-        path = self.fakebin / 'kubectl'
-        path.write_text(textwrap.dedent('''\
-            #!/usr/bin/env python3
-            import json
-            import os
-            from pathlib import Path
-            import sys
-            args = ' '.join(sys.argv[1:])
-            padded_args = ' ' + args + ' '
-            with Path(os.environ['ACTION_LOG']).open('a') as log:
-                log.write('kubectl ' + args + '\\n')
-            state_dir = Path(os.environ['ACTION_LOG']).parent / 'kube-state'
-            state_dir.mkdir(exist_ok=True)
-
-            def resource_document(kind):
-                state = state_dir / (kind + '.json')
-                if state.exists():
-                    print(state.read_text())
-                    sys.exit(0)
-                if ' --ignore-not-found ' in padded_args:
-                    sys.exit(0)
-                sys.exit(1)
-
-            if ' get deployment ' in padded_args:
-                if ' -o json ' in padded_args:
-                    resource_document('deployment')
-                if os.environ.get('EXISTING_DEPLOYMENT'):
-                    print('deployment.apps/kubevpn-perf-target')
-                sys.exit(0)
-            if ' get service ' in padded_args:
-                if ' -o json ' in padded_args:
-                    resource_document('service')
-                if os.environ.get('EXISTING_SERVICE'):
-                    print('service/kubevpn-perf-target')
-                sys.exit(0)
-            if ' create deployment ' in padded_args or ' create -f - ' in padded_args:
-                if ' create -f - ' in padded_args:
-                    (state_dir / 'deployment-spec.yaml').write_text(sys.stdin.read())
-                timeout = os.environ.get('CREATE_DEPLOYMENT_TIMEOUT')
-                if timeout:
-                    run_id = os.environ.get('PERF_RUN_ID', 'missing-run-id')
-                    if timeout == 'unrelated':
-                        run_id = 'another-run'
-                    (state_dir / 'deployment.json').write_text(json.dumps({
-                        'metadata': {
-                            'uid': 'recovered-deployment-uid',
-                            'labels': {'kubevpn.dev/perf-run-id': run_id},
-                        },
-                    }))
-                    sys.exit(124)
-                print('deployment-uid')
-                sys.exit(0)
-            if ' rollout status ' in padded_args:
-                sys.exit(int(os.environ.get('ROLLOUT_RC', '0')))
-            if ' expose deployment ' in padded_args:
-                timeout = os.environ.get('EXPOSE_SERVICE_TIMEOUT')
-                if timeout:
-                    run_id = os.environ.get('PERF_RUN_ID', 'missing-run-id')
-                    if timeout == 'unrelated':
-                        run_id = 'another-run'
-                    (state_dir / 'service.json').write_text(json.dumps({
-                        'metadata': {
-                            'uid': 'recovered-service-uid',
-                            'labels': {'kubevpn.dev/perf-run-id': run_id},
-                        },
-                    }))
-                    sys.exit(124)
-                print('service-uid')
-                sys.exit(0)
-            if ' delete service ' in padded_args:
-                sys.exit(int(os.environ.get('DELETE_SERVICE_RC', '0')))
-            sys.exit(0)
-        '''))
-        path.chmod(0o755)
-
-    def install_fake_go(self):
-        path = self.fakebin / 'go'
-        path.write_text(textwrap.dedent('''\
-            #!/usr/bin/env python3
-            import os
-            from pathlib import Path
-            import sys
-            args = ' '.join(sys.argv[1:])
-            with Path(os.environ['ACTION_LOG']).open('a') as log:
-                log.write('go ' + args + '\\n')
-            failure_kind = os.environ.get('FAIL_DELETE_KIND', '')
-            if args.startswith('run ') and failure_kind and failure_kind in args:
-                sys.exit(1)
-        '''))
-        path.chmod(0o755)
-
-    def install_fake_kubevpn(self):
-        path = self.root / 'bin/kubevpn'
-        path.write_text(textwrap.dedent('''\
-            #!/usr/bin/env python3
-            import os
-            from pathlib import Path
-            import socket
-            import sys
-            import time
-            with Path(os.environ['ACTION_LOG']).open('a') as log:
-                log.write(f'kubevpn-pid {os.getpid()}\\n')
-                log.write('kubevpn-args ' + ' '.join(sys.argv[1:]) + '\\n')
-            listener = socket.socket()
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind(('127.0.0.1', 1081))
-            listener.listen()
-            while True:
-                time.sleep(1)
-        '''))
-        path.chmod(0o755)
-
-    def run_step(self, suffix='', **overrides):
-        env = os.environ.copy()
-        env['PATH'] = str(self.fakebin) + os.pathsep + env['PATH']
-        env['ACTION_LOG'] = str(self.log)
-        for name in (
-            'EXISTING_DEPLOYMENT', 'EXISTING_SERVICE', 'ROLLOUT_RC',
-            'DELETE_SERVICE_RC', 'FAIL_DELETE_KIND', 'PERF_PROXY_READY_SECONDS',
-            'CREATE_DEPLOYMENT_TIMEOUT', 'EXPOSE_SERVICE_TIMEOUT', 'PERF_RUN_ID',
-        ):
-            env.pop(name, None)
-        env.update({key: str(value) for key, value in overrides.items()})
-        return subprocess.run(
-            ['bash', '-c', self.script + '\n' + suffix], cwd=self.root, env=env,
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
-        )
-
-    def actions(self):
-        return self.log.read_text() if self.log.exists() else ''
-
-    def test_cleanup_uses_server_side_uid_preconditions_and_bounded_waits(self):
-        for expected in (
-            'metav1.DeleteOptions', 'Preconditions', 'types.UID',
-            'context.WithTimeout', 'PollUntilContextTimeout', 'config.Timeout',
-        ):
-            self.assertIn(expected, self.script)
-        self.assertNotRegex(self.script, r'kubectl[^\n]+delete (service|deployment)')
-
-    def test_embedded_uid_delete_helper_compiles_without_running_it(self):
-        match = re.search(r"cat >[^\n]+ <<'GO'\n(.*?)\nGO\n", self.script, re.DOTALL)
-        self.assertIsNotNone(match)
-        source = self.root / 'delete.go'
-        source.write_text(match.group(1) + '\n')
-        binary = self.root / 'delete-helper'
-        subprocess.run(
-            ['go', 'build', '-o', binary, source], cwd=REPO,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120,
-            check=True,
-        )
-        self.assertTrue(binary.is_file())
-
-    def test_every_real_path_refreshes_and_records_metadata(self):
-        task5 = PLAN.read_text().split('### Task 5:', 1)[1].split('### Task 6:', 1)[0]
-        steps = task5.split('- [ ] **Step 2:', 1)[1].split('- [ ] **Step 6:', 1)[0]
-        self.assertEqual(steps.count('hack/perf/real-matrix.sh'), 7)
-        for assignment in (
-            'PATH_LABEL="$PERF_PATH_LABEL"', 'RTT_MS="$PERF_RTT_MS"',
-            'TLS="$PERF_TLS_STATE"', 'OBFUSCATION="$PERF_OBFUSCATION_STATE"',
-        ):
-            self.assertEqual(steps.count(assignment), 7, assignment)
-        transitions = (
-            'service-port-forward', 'pod-port-forward', 'client-b-port-forward',
-            'proxy-cluster-connector', 'proxy-host-egress', 'service-ssh',
-        )
-        positions = []
-        for label in transitions:
-            call = f'refresh_path_metadata {label}'
-            self.assertIn(call, steps)
-            positions.append(steps.index(call))
-        self.assertEqual(positions, sorted(positions))
-        for required in (
-            'GIT_COMMIT="$PERF_CHECKOUT_REVISION" make kubevpn',
-            'PERF_VERSION_OUTPUT="$(./bin/kubevpn version)"',
-            '[[ "$PERF_KUBEVPN_REVISION" == "$PERF_CHECKOUT_REVISION" ]]',
-            'PERF_MACHINE="$(sysctl -n hw.model)"',
-            'PERF_HARDWARE="$(sysctl -n machdep.cpu.brand_string)"',
-            'unset OBSERVED_TLS_STATE OBSERVED_OBFUSCATION_STATE',
-            'curl --disable --fail --silent --head',
-        ):
-            self.assertIn(required, steps)
-
-    def test_preexisting_resources_abort_without_create_or_delete(self):
-        for variable in ('EXISTING_DEPLOYMENT', 'EXISTING_SERVICE'):
-            with self.subTest(variable=variable):
-                self.log.write_text('')
-                result = self.run_step(**{variable: 1})
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertNotIn(' create ', self.actions())
-                self.assertNotIn('delete', self.actions())
-
-    def test_rollout_failure_deletes_only_created_deployment_by_uid(self):
-        result = self.run_step(ROLLOUT_RC=1)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('deployment default kubevpn-perf-target deployment-uid', self.actions())
-        delete_lines = [line for line in self.actions().splitlines() if line.startswith('go run ')]
-        self.assertEqual(len(delete_lines), 1, self.actions())
-        service_deletes = [
-            line for line in self.actions().splitlines()
-            if line.startswith('go run ') and ' service ' in line
-        ]
-        self.assertEqual(service_deletes, [])
-
-    def test_resource_specs_share_one_per_run_identity(self):
-        result = self.run_step()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        spec = (self.root / 'kube-state/deployment-spec.yaml').read_text()
-        run_ids = set(re.findall(r'kubevpn\.dev/perf-run-id: "([0-9a-f]{32})"', spec))
-        self.assertEqual(len(run_ids), 1, spec)
-        run_id = run_ids.pop()
-        self.assertGreaterEqual(spec.count(f'kubevpn.dev/perf-run-id: "{run_id}"'), 3)
-        expose = next(
-            line for line in self.actions().splitlines()
-            if line.startswith('kubectl ') and ' expose deployment ' in line
-        )
-        self.assertIn(f'--labels=kubevpn.dev/perf-run-id={run_id}', expose)
-        self.assertIn(f'--selector=kubevpn.dev/perf-run-id={run_id}', expose)
-
-    def test_deployment_create_timeout_recovers_and_deletes_only_run_uid(self):
-        result = self.run_step(CREATE_DEPLOYMENT_TIMEOUT='owned')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        deployment_deletes = [
-            line for line in self.actions().splitlines()
-            if line.startswith('go run ') and ' deployment ' in line
-        ]
-        self.assertEqual(len(deployment_deletes), 1, self.actions())
-        self.assertIn('recovered-deployment-uid', deployment_deletes[0])
-
-    def test_service_expose_timeout_recovers_and_deletes_only_run_uid(self):
-        result = self.run_step(EXPOSE_SERVICE_TIMEOUT='owned')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        service_deletes = [
-            line for line in self.actions().splitlines()
-            if line.startswith('go run ') and ' service ' in line
-        ]
-        self.assertEqual(len(service_deletes), 1, self.actions())
-        self.assertIn('recovered-service-uid', service_deletes[0])
-
-    def test_deployment_timeout_never_adopts_or_deletes_unrelated_resource(self):
-        result = self.run_step(CREATE_DEPLOYMENT_TIMEOUT='unrelated')
-        self.assertNotEqual(result.returncode, 0)
-        deployment_deletes = [
-            line for line in self.actions().splitlines()
-            if line.startswith('go run ') and ' deployment ' in line
-        ]
-        self.assertEqual(deployment_deletes, [], self.actions())
-
-    def test_service_timeout_never_adopts_or_deletes_unrelated_resource(self):
-        result = self.run_step(EXPOSE_SERVICE_TIMEOUT='unrelated')
-        self.assertNotEqual(result.returncode, 0)
-        service_deletes = [
-            line for line in self.actions().splitlines()
-            if line.startswith('go run ') and ' service ' in line
-        ]
-        self.assertEqual(service_deletes, [], self.actions())
-
-    def test_mid_scenario_failure_attempts_both_uid_deletes_and_preserves_status(self):
-        result = self.run_step('(exit 23)', FAIL_DELETE_KIND='service')
-        self.assertEqual(result.returncode, 23, result.stderr)
-        delete_lines = [line for line in self.actions().splitlines() if line.startswith('go run ')]
-        self.assertEqual(len(delete_lines), 2, self.actions())
-        self.assertIn(' service ', delete_lines[0])
-        self.assertIn(' service-uid', delete_lines[0])
-        self.assertIn(' deployment ', delete_lines[1])
-        self.assertIn(' deployment-uid', delete_lines[1])
-
-    def test_listener_rejects_preoccupied_1081(self):
-        listener = socket.socket()
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(('127.0.0.1', 1081))
-        listener.listen()
-        self.addCleanup(listener.close)
-        result = self.run_step('start_proxy_listener cluster')
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertNotIn('kubevpn-pid', self.actions())
-
-    def test_listener_failure_kills_and_reaps_only_owned_pid(self):
-        result = self.run_step(
-            'start_proxy_listener host-egress\n(exit 19)',
-            PERF_PROXY_READY_SECONDS=2,
-        )
-        self.assertEqual(result.returncode, 19, result.stderr)
-        pid_lines = [line for line in self.actions().splitlines() if line.startswith('kubevpn-pid ')]
-        self.assertEqual(len(pid_lines), 1, self.actions())
-        pid = int(pid_lines[0].split()[1])
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
-        self.assertNotIn('pkill', self.script)
-
-    def test_listener_success_uses_same_bounded_stop_path(self):
-        result = self.run_step(
-            'start_proxy_listener cluster\nstop_proxy_listener',
-            PERF_PROXY_READY_SECONDS=2,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        pid_lines = [line for line in self.actions().splitlines() if line.startswith('kubevpn-pid ')]
-        self.assertEqual(len(pid_lines), 1, self.actions())
-        pid = int(pid_lines[0].split()[1])
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
-        self.assertIn('kill -KILL', self.script)
-        self.assertIn('wait', self.script)
 
 
 if __name__ == '__main__':
