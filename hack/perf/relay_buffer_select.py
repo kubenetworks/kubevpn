@@ -94,6 +94,8 @@ def validate_rows(path, values):
         for key in required:
             if key not in values[name]:
                 raise ValueError(f"missing metric {key} for {name} in {path}")
+        if name in CONNECT_NAMES and values[name]["iterations"] != 200:
+            raise ValueError(f"expected 200 iterations for {name} in {path}")
 
 
 def cpu_seconds(path):
@@ -126,14 +128,20 @@ def median(values, key):
 
 
 def discover_pairs(directory):
-    numbered = {}
+    numbered = {"control": {}, "candidate": {}}
     for variant in ("control", "candidate"):
-        numbered[variant] = {
-            int(match.group(1))
-            for path in directory.iterdir()
-            if (match := re.fullmatch(rf"{variant}-(\d+)\.txt", path.name))
-        }
-    if numbered["control"] != numbered["candidate"]:
+        for path in directory.iterdir():
+            match = re.fullmatch(rf"{variant}-(\d+)\.txt", path.name)
+            if not match:
+                continue
+            pair = int(match.group(1))
+            if pair in numbered[variant]:
+                previous = numbered[variant][pair]
+                raise ValueError(
+                    f"duplicate pair alias {pair} in {directory}: {previous} and {path.name}"
+                )
+            numbered[variant][pair] = path.name
+    if numbered["control"].keys() != numbered["candidate"].keys():
         raise ValueError(f"expected matched pairs in {directory}: {numbered}")
     pairs = sorted(numbered["control"])
     if len(pairs) < 5:
@@ -154,12 +162,19 @@ def benchstat_p(directory, primary):
         text=True,
     )
     normalized_primary = primary.removeprefix("Benchmark")
+    table = None
+    primary_row = re.compile(rf"^\s*{re.escape(normalized_primary)}(?:-\d+)?\s")
     for line in output.splitlines():
-        if normalized_primary in line:
-            match = re.search(r"p=([0-9.]+)", line)
-            if match:
-                return float(match.group(1)), output
-    raise ValueError(f"benchstat p-value not found for {primary}:\n{output}")
+        if primary_row.match(line):
+            if table == "MB/s":
+                match = re.search(r"p=([0-9.]+)", line)
+                if match:
+                    return float(match.group(1)), output
+            continue
+        header = re.search(r"(?<!\S)(sec/op|MB/s|B/op|allocs/op)(?!\S)", line)
+        if header:
+            table = header.group(1)
+    raise ValueError(f"benchstat MB/s p-value not found for {primary}:\n{output}")
 
 
 def evaluate(root, size):
@@ -193,6 +208,8 @@ def evaluate(root, size):
     improvements = sum(candidate[primary]["MBps"] > control[primary]["MBps"] for control, candidate in pairs)
     control_primary = median([control[primary] for control, _ in pairs], "MBps")
     candidate_primary = median([candidate[primary] for _, candidate in pairs], "MBps")
+    if control_primary <= 0:
+        raise ValueError(f"primary control median MB/s must be positive, got {control_primary}")
     gain = (candidate_primary / control_primary - 1) * 100
     p_value, benchstat_output = benchstat_p(directory, primary)
     failures = []
@@ -212,6 +229,8 @@ def evaluate(root, size):
             before = median([control[name] for control, _ in pairs], key)
             after = median([candidate[name] for _, candidate in pairs], key)
             if before == 0:
+                if key != "MBps" and after > 0:
+                    failures.append(f"{name} {key} median regression from zero to positive")
                 continue
             delta = (after / before - 1) * 100
             if key == "MBps" and delta < limit and not math.isclose(delta, limit, abs_tol=1e-9):

@@ -17,7 +17,7 @@
 - Require at least five matched alternating pairs, improvement in at least 80% of pairs (4/5 for the initial block, rounded up for supplemental blocks), a primary median improvement of at least 10%, and `benchstat` `p < 0.05`.
 - Other affected median throughput, p99, and CPU-per-benchmark-byte metrics must not regress by more than 5%; short-connection `B/op`, `allocs/op`, and p99 use the same 5% budget.
 - If several candidates pass, select the smallest buffer whose absolute primary median throughput is at least 98% of the best passing median. If none passes, restore `io.Copy` and delete the experiment code.
-- Fail closed unless every result set contains all eight Throughput and four Connect sub-benchmarks, every required metric, per-scenario CPU timing, and consistent source/fixture provenance.
+- Fail closed unless every result set contains all eight Throughput and four Connect sub-benchmarks, every required metric, exactly 200 iterations on every Connect row, per-scenario CPU timing, and consistent source/fixture provenance.
 - Real cluster, cross-client, external proxy-out, and SSH scenarios remain NOT VERIFIED.
 - Run `go build ./...`, `go vet ./pkg/...`, `go test ./pkg/...`, and `make ut-compile` after every change and before every commit.
 
@@ -253,12 +253,12 @@ Expected: syntax check exits 0. Do not run the matrix in this task.
 
 Implement `hack/perf/relay_buffer_select.py` with these behaviors:
 
-- Discover every numbered `control-N.txt`/`candidate-N.txt` pair, require matching sets with at least five pairs, and include all supplemental pairs in medians, direction checks, regression gates, and benchstat.
-- Require exactly the eight Throughput and four Connect fixture rows in every arm of every pair. Throughput requires iterations, `ns/op`, `MB/s`, `B/op`, and `allocs/op`; Connect additionally requires p95 and p99. Missing, duplicate, or unexpected rows and missing metrics are fatal.
+- Discover every numbered `control-N.txt`/`candidate-N.txt` pair, reject zero-padded duplicate aliases instead of collapsing them, require matching sets with at least five pairs, and include all supplemental pairs in medians, direction checks, regression gates, and benchstat.
+- Require exactly the eight Throughput and four Connect fixture rows in every arm of every pair. Throughput requires iterations, `ns/op`, `MB/s`, `B/op`, and `allocs/op`; Connect additionally requires p95 and p99 and exactly 200 iterations. Missing, duplicate, or unexpected rows, missing metrics, and 10x Connect smoke evidence are fatal.
 - Parse both macOS (`<real> real <user> user <sys> sys`) and POSIX (`real`/`user`/`sys` on separate lines) time output. For each Throughput row compute `benchmark_bytes = iterations * ns/op * MB/s * 1e-3` and `CPU_per_byte = (user_seconds + sys_seconds) / benchmark_bytes`. Missing or invalid timing is fatal.
 - Rebuild `control.txt` and `candidate.txt` from the numbered pair files with truncating writes on every selector invocation. Never append to an existing aggregate.
-- Strip the `Benchmark` prefix for the benchstat primary-row lookup. Require at least 80% strictly improved pairs, primary median gain of at least 10%, and `p < 0.05`.
-- Enforce the 5% median regression budget on every Throughput `MB/s` and CPU/byte row and every Connect p99, `B/op`, and `allocs/op` row. Exactly 5% is allowed.
+- Strip the `Benchmark` prefix for the benchstat primary-row lookup, and read its p-value only from the exact primary row inside the `MB/s` table; never use a `sec/op`, `B/op`, or other table. Require at least 80% strictly improved pairs, primary median gain of at least 10%, and `p < 0.05`.
+- Enforce the 5% median regression budget on every Throughput `MB/s` and CPU/byte row and every Connect p99, `B/op`, and `allocs/op` row. Exactly 5% is allowed. A zero primary control median is invalid; a non-throughput zero-to-positive median is a rejected regression, while zero-to-zero is allowed.
 - Require identical source revision and accepted fixture blob provenance across every result set and candidate. Reject missing, malformed, incorrect, or mid-matrix provenance.
 - Select the smallest passing candidate whose absolute primary median is at least 98% of the best passing primary median. Emit zero if no candidate passes.
 
@@ -266,14 +266,16 @@ Implement `hack/perf/relay_buffer_select.py` with these behaviors:
 
 Create `hack/perf/relay_buffer_regression.py`. Use complete synthetic 12-row result sets and a fake benchstat that emits `RelayBufferThroughput/...` without the `Benchmark` prefix. Cover:
 
-- normalized primary p-value extraction;
-- complete evidence acceptance and every missing Throughput/Connect row or required metric;
+- normalized primary p-value extraction from only the exact `MB/s` table row, including multi-table cases where `sec/op` and `MB/s` significance are inverted;
+- complete evidence acceptance, every missing Throughput/Connect row or required metric, and rejection of 10x Connect smoke rows;
 - macOS and POSIX time parsing, missing CPU evidence, CPU/byte regression above 5%, and the exact 5% boundary;
+- invalid zero primary control evidence, rejected non-throughput zero-to-positive medians, and allowed zero-to-zero medians;
 - idempotent selector reruns with unchanged aggregates, p-values, and sample counts;
-- supplemental-pair medians, direction checks, and benchstat observations, plus fewer-than-five and unmatched pairs;
+- supplemental-pair medians, direction checks, and benchstat observations, plus fewer-than-five, unmatched, and zero-padded duplicate-alias pairs;
 - absolute-median smallest-near-best selection with different control baselines;
 - stale selection cleanup after an injected early runner failure;
-- phase separation, bounded pre-Connect polling, and per-scenario timing;
+- behavioral phase separation with 400 controlled Throughput workloads before 50 controlled Connect workloads, a fresh `TIME_WAIT <= 10` observation before every Connect, short bounded-poll retry/timeout cases, and eight matching time sidecars per Throughput result set;
+- execution of the Task 3 archive snippet against a synthetic tree, requiring `timewait.log` and arbitrary evidence sidecars while excluding only generated aggregate files and directories;
 - missing/incorrect provenance and mid-matrix source revision changes.
 
 Run:
@@ -338,15 +340,15 @@ from pathlib import Path
 root = Path('.superpowers/relay-buffer')
 out = Path('docs/superpowers/specs/2026-12-13-localproxy-relay-buffer-raw.txt')
 with out.open('w') as stream:
-    for path in sorted(root.rglob('*.txt')):
-        if path.name in {'control.txt', 'candidate.txt'}:
+    for path in sorted(root.rglob('*')):
+        if not path.is_file() or path.name in {'control.txt', 'candidate.txt'}:
             continue
         stream.write(f'===== {path.relative_to(root)} =====\n')
         stream.write(path.read_text())
 PY
 ```
 
-Expected: all 50 Throughput result sets (eight separately timed scenario invocations each) complete before any of the 50 fixed-200x Connect invocations. Every candidate has at least five matched control/candidate pairs, all time sidecars and `provenance.txt`/`timewait.log` appear in the raw archive, and exactly one selection line is produced. No benchmark failure is converted into a passing candidate.
+Expected: all 50 Throughput result sets (eight separately timed scenario invocations each) complete before any of the 50 fixed-200x Connect invocations. Every candidate has at least five matched control/candidate pairs. The raw archive includes every evidence file regardless of extension, including all time sidecars and `provenance.txt`/`timewait.log`; it excludes only generated `control.txt`/`candidate.txt` aggregates and directory entries. Exactly one selection line is produced, and no benchmark failure is converted into a passing candidate.
 
 - [ ] **Step 3: Check selection and fixture integrity**
 
