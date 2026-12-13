@@ -257,7 +257,7 @@ Implement `hack/perf/relay_buffer_select.py` with these behaviors:
 - Require exactly the eight Throughput and four Connect fixture rows in every arm of every pair. Throughput requires iterations, `ns/op`, `MB/s`, `B/op`, and `allocs/op`; Connect additionally requires p95 and p99 and exactly 200 iterations. Missing, duplicate, or unexpected rows, missing metrics, and 10x Connect smoke evidence are fatal.
 - Parse both macOS (`<real> real <user> user <sys> sys`) and POSIX (`real`/`user`/`sys` on separate lines) time output. For each Throughput row compute `benchmark_bytes = iterations * ns/op * MB/s * 1e-3` and `CPU_per_byte = (user_seconds + sys_seconds) / benchmark_bytes`. Missing or invalid timing is fatal.
 - Rebuild `control.txt` and `candidate.txt` from the numbered pair files with truncating writes on every selector invocation. Never append to an existing aggregate.
-- Strip the `Benchmark` prefix for the benchstat primary-row lookup, and read its p-value only from the exact primary row inside the `MB/s` table; never use a `sec/op`, `B/op`, or other table. Require at least 80% strictly improved pairs, primary median gain of at least 10%, and `p < 0.05`.
+- Strip the `Benchmark` prefix for the benchstat primary-row lookup, and read its p-value only from the exact primary row inside the `B/s` or `MB/s` table; never use a `sec/op`, `B/op`, `allocs/op`, or other table. Require at least 80% strictly improved pairs, primary median gain of at least 10%, and `p < 0.05`.
 - Enforce the 5% median regression budget on every Throughput `MB/s` and CPU/byte row and every Connect p99, `B/op`, and `allocs/op` row. Exactly 5% is allowed. A zero primary control median is invalid; a non-throughput zero-to-positive median is a rejected regression, while zero-to-zero is allowed.
 - Require identical source revision and accepted fixture blob provenance across every result set and candidate. Reject missing, malformed, incorrect, or mid-matrix provenance.
 - Select the smallest passing candidate whose absolute primary median is at least 98% of the best passing primary median. Emit zero if no candidate passes.
@@ -266,7 +266,7 @@ Implement `hack/perf/relay_buffer_select.py` with these behaviors:
 
 Create `hack/perf/relay_buffer_regression.py`. Use complete synthetic 12-row result sets and a fake benchstat that emits `RelayBufferThroughput/...` without the `Benchmark` prefix. Cover:
 
-- normalized primary p-value extraction from only the exact `MB/s` table row, including multi-table cases where `sec/op` and `MB/s` significance are inverted;
+- normalized primary p-value extraction from only the exact `B/s` or `MB/s` table row, including the real `B/s` header and multi-table cases where `sec/op` and throughput significance are inverted;
 - complete evidence acceptance, every missing Throughput/Connect row or required metric, and rejection of 10x Connect smoke rows;
 - macOS and POSIX time parsing, missing CPU evidence, CPU/byte regression above 5%, and the exact 5% boundary;
 - invalid zero primary control evidence, rejected non-throughput zero-to-positive medians, and allowed zero-to-zero medians;

@@ -166,15 +166,15 @@ def benchstat_p(directory, primary):
     primary_row = re.compile(rf"^\s*{re.escape(normalized_primary)}(?:-\d+)?\s")
     for line in output.splitlines():
         if primary_row.match(line):
-            if table == "MB/s":
+            if table in ("B/s", "MB/s"):
                 match = re.search(r"p=([0-9.]+)", line)
                 if match:
                     return float(match.group(1)), output
             continue
-        header = re.search(r"(?<!\S)(sec/op|MB/s|B/op|allocs/op)(?!\S)", line)
+        header = re.search(r"(?<!\S)(sec/op|B/s|MB/s|B/op|allocs/op)(?!\S)", line)
         if header:
             table = header.group(1)
-    raise ValueError(f"benchstat MB/s p-value not found for {primary}:\n{output}")
+    raise ValueError(f"benchstat B/s or MB/s p-value not found for {primary}:\n{output}")
 
 
 def evaluate(root, size):

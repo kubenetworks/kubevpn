@@ -1,0 +1,481 @@
+candidate=16KiB primary_gain=-35.03% primary_median=2063.870000MB/s
+goos: darwin
+goarch: arm64
+pkg: github.com/wencaiwulue/kubevpn/v2/pkg/localproxy
+cpu: Apple M1 Pro
+                                                                │ .superpowers/relay-buffer/16/control.txt │ .superpowers/relay-buffer/16/candidate.txt │
+                                                                │                  sec/op                  │       sec/op         vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                           10.32µ ± ∞ ¹          15.88µ ± ∞ ¹  +53.91% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                           11.26µ ± ∞ ¹          12.12µ ± ∞ ¹   +7.66% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                     10.23µ ± ∞ ¹          15.96µ ± ∞ ¹  +56.00% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                     11.20µ ± ∞ ¹          12.14µ ± ∞ ¹   +8.39% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                     10.09µ ± ∞ ¹          16.12µ ± ∞ ¹  +59.83% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                     11.24µ ± ∞ ¹          12.20µ ± ∞ ¹   +8.55% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                               10.17µ ± ∞ ¹          15.93µ ± ∞ ¹  +56.64% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                               11.40µ ± ∞ ¹          12.11µ ± ∞ ¹   +6.21% (p=0.008 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                      312.4µ ± ∞ ¹          321.5µ ± ∞ ¹        ~ (p=0.310 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                234.4µ ± ∞ ¹          232.3µ ± ∞ ¹        ~ (p=0.841 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                256.8µ ± ∞ ¹          254.0µ ± ∞ ¹        ~ (p=0.151 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                          228.3µ ± ∞ ¹          227.4µ ± ∞ ¹        ~ (p=0.690 n=5)
+geomean                                                                                       30.88µ                36.77µ        +19.08%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/16/control.txt │ .superpowers/relay-buffer/16/candidate.txt │
+                                                                │                   B/s                    │         B/s          vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                          2.958Gi ± ∞ ¹         1.922Gi ± ∞ ¹  -35.03% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                          2.710Gi ± ∞ ¹         2.517Gi ± ∞ ¹   -7.12% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                    2.982Gi ± ∞ ¹         1.912Gi ± ∞ ¹  -35.89% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                    2.726Gi ± ∞ ¹         2.515Gi ± ∞ ¹   -7.74% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                    3.026Gi ± ∞ ¹         1.893Gi ± ∞ ¹  -37.43% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                    2.715Gi ± ∞ ¹         2.501Gi ± ∞ ¹   -7.87% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                              3.001Gi ± ∞ ¹         1.916Gi ± ∞ ¹  -36.16% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                              2.676Gi ± ∞ ¹         2.520Gi ± ∞ ¹   -5.84% (p=0.008 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                     195.3Ki ± ∞ ¹         195.3Ki ± ∞ ¹        ~ (p=0.444 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                               263.7Ki ± ∞ ¹         273.4Ki ± ∞ ¹        ~ (p=0.524 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                               244.1Ki ± ∞ ¹         244.1Ki ± ∞ ¹        ~ (p=0.722 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                         273.4Ki ± ∞ ¹         273.4Ki ± ∞ ¹        ~ (p=0.635 n=5)
+geomean                                                                                      126.2Mi               106.3Mi        -15.73%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/16/control.txt │ .superpowers/relay-buffer/16/candidate.txt │
+                                                                │                   B/op                   │       B/op         vs base                 │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                            0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                            0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                      0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                      0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                      0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                      0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferConnect/host-egress/socks5-10                                                    104.99Ki ± ∞ ¹       72.99Ki ± ∞ ¹  -30.48% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                              110.23Ki ± ∞ ¹       78.17Ki ± ∞ ¹  -29.09% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                              104.40Ki ± ∞ ¹       72.35Ki ± ∞ ¹  -30.70% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                        109.66Ki ± ∞ ¹       77.59Ki ± ∞ ¹  -29.25% (p=0.008 n=5)
+geomean                                                                                                  ³                      -11.16%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                                │ .superpowers/relay-buffer/16/control.txt │ .superpowers/relay-buffer/16/candidate.txt │
+                                                                │                allocs/op                 │     allocs/op       vs base                │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                            0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                            0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                      0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                      0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                      0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                      0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/host-egress/socks5-10                                                       103.0 ± ∞ ¹          103.0 ± ∞ ¹       ~ (p=1.000 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                 104.0 ± ∞ ¹          104.0 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/cluster-connector/socks5-10                                                 96.00 ± ∞ ¹          96.00 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/cluster-connector/http-connect-10                                           95.00 ± ∞ ¹          95.00 ± ∞ ¹       ~ (p=1.000 n=5) ²
+geomean                                                                                                  ³                       +0.00%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                     │ .superpowers/relay-buffer/16/control.txt │ .superpowers/relay-buffer/16/candidate.txt │
+                                                     │              request-p95-us              │   request-p95-us     vs base               │
+RelayBufferConnect/host-egress/socks5-10                                            609.9 ± ∞ ¹           621.5 ± ∞ ¹        ~ (p=0.548 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                      367.2 ± ∞ ¹           322.5 ± ∞ ¹  -12.17% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                      368.2 ± ∞ ¹           346.6 ± ∞ ¹   -5.87% (p=0.016 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                344.8 ± ∞ ¹           324.2 ± ∞ ¹        ~ (p=0.056 n=5)
+geomean                                                                             410.6                 387.4         -5.66%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                     │ .superpowers/relay-buffer/16/control.txt │ .superpowers/relay-buffer/16/candidate.txt │
+                                                     │              request-p99-us              │    request-p99-us     vs base              │
+RelayBufferConnect/host-egress/socks5-10                                            691.3 ± ∞ ¹            684.5 ± ∞ ¹       ~ (p=0.690 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                      438.5 ± ∞ ¹            420.8 ± ∞ ¹       ~ (p=0.548 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                      436.1 ± ∞ ¹            452.3 ± ∞ ¹       ~ (p=0.548 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                391.7 ± ∞ ¹            394.6 ± ∞ ¹       ~ (p=1.000 n=5)
+geomean                                                                             477.0                  476.2        -0.18%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+REJECT only 0/5 pairs improved; primary median gain -35.03% < 10%; BenchmarkRelayBufferThroughput/host-egress/socks5/flows=1 MBps median -35.03%; BenchmarkRelayBufferThroughput/host-egress/socks5/flows=1 CPUByte median 41.87%; BenchmarkRelayBufferThroughput/host-egress/socks5/flows=8 MBps median -7.12%; BenchmarkRelayBufferThroughput/host-egress/socks5/flows=8 CPUByte median 11.91%; BenchmarkRelayBufferThroughput/host-egress/http-connect/flows=1 MBps median -35.89%; BenchmarkRelayBufferThroughput/host-egress/http-connect/flows=1 CPUByte median 48.18%; BenchmarkRelayBufferThroughput/host-egress/http-connect/flows=8 MBps median -7.74%; BenchmarkRelayBufferThroughput/host-egress/http-connect/flows=8 CPUByte median 10.76%; BenchmarkRelayBufferThroughput/cluster-connector/socks5/flows=1 MBps median -37.43%; BenchmarkRelayBufferThroughput/cluster-connector/socks5/flows=1 CPUByte median 50.97%; BenchmarkRelayBufferThroughput/cluster-connector/socks5/flows=8 MBps median -7.87%; BenchmarkRelayBufferThroughput/cluster-connector/socks5/flows=8 CPUByte median 11.37%; BenchmarkRelayBufferThroughput/cluster-connector/http-connect/flows=1 MBps median -36.16%; BenchmarkRelayBufferThroughput/cluster-connector/http-connect/flows=1 CPUByte median 53.00%; BenchmarkRelayBufferThroughput/cluster-connector/http-connect/flows=8 MBps median -5.84%; BenchmarkRelayBufferThroughput/cluster-connector/http-connect/flows=8 CPUByte median 14.10%
+candidate=64KiB primary_gain=32.33% primary_median=4326.820000MB/s
+goos: darwin
+goarch: arm64
+pkg: github.com/wencaiwulue/kubevpn/v2/pkg/localproxy
+cpu: Apple M1 Pro
+                                                                │ .superpowers/relay-buffer/64/control.txt │ .superpowers/relay-buffer/64/candidate.txt │
+                                                                │                  sec/op                  │       sec/op         vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                          10.022µ ± ∞ ¹          7.573µ ± ∞ ¹  -24.44% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                           10.93µ ± ∞ ¹          11.23µ ± ∞ ¹        ~ (p=0.095 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                    10.179µ ± ∞ ¹          7.463µ ± ∞ ¹  -26.68% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                     10.92µ ± ∞ ¹          11.18µ ± ∞ ¹        ~ (p=0.056 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                     9.956µ ± ∞ ¹          7.321µ ± ∞ ¹  -26.47% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                     10.94µ ± ∞ ¹          11.36µ ± ∞ ¹   +3.76% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                              10.175µ ± ∞ ¹          7.519µ ± ∞ ¹  -26.10% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                               10.97µ ± ∞ ¹          11.20µ ± ∞ ¹        ~ (p=0.151 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                      323.4µ ± ∞ ¹          329.0µ ± ∞ ¹        ~ (p=0.151 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                234.6µ ± ∞ ¹          246.9µ ± ∞ ¹   +5.28% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                256.9µ ± ∞ ¹          264.7µ ± ∞ ¹   +3.03% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                          231.9µ ± ∞ ¹          241.1µ ± ∞ ¹   +3.95% (p=0.016 n=5)
+geomean                                                                                       30.58µ                28.24µ         -7.66%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/64/control.txt │ .superpowers/relay-buffer/64/candidate.txt │
+                                                                │                   B/s                    │         B/s          vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                          3.045Gi ± ∞ ¹         4.030Gi ± ∞ ¹  +32.33% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                          2.793Gi ± ∞ ¹         2.718Gi ± ∞ ¹        ~ (p=0.095 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                    2.998Gi ± ∞ ¹         4.089Gi ± ∞ ¹  +36.41% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                    2.794Gi ± ∞ ¹         2.731Gi ± ∞ ¹        ~ (p=0.056 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                    3.065Gi ± ∞ ¹         4.168Gi ± ∞ ¹  +35.99% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                    2.789Gi ± ∞ ¹         2.688Gi ± ∞ ¹   -3.62% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                              2.999Gi ± ∞ ¹         4.059Gi ± ∞ ¹  +35.32% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                              2.782Gi ± ∞ ¹         2.726Gi ± ∞ ¹        ~ (p=0.151 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                     195.3Ki ± ∞ ¹         185.5Ki ± ∞ ¹        ~ (p=0.365 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                               263.7Ki ± ∞ ¹         253.9Ki ± ∞ ¹   -3.70% (p=0.040 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                               244.1Ki ± ∞ ¹         234.4Ki ± ∞ ¹   -4.00% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                         273.4Ki ± ∞ ¹         263.7Ki ± ∞ ¹        ~ (p=0.119 n=5)
+geomean                                                                                      127.9Mi               138.2Mi         +8.03%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/64/control.txt │ .superpowers/relay-buffer/64/candidate.txt │
+                                                                │                   B/op                   │       B/op         vs base                 │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                            0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                            0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                      0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                      0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                      0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                      0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                0.000 ± ∞ ¹         0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²
+RelayBufferConnect/host-egress/socks5-10                                                     105.0Ki ± ∞ ¹       169.0Ki ± ∞ ¹  +61.00% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                               110.3Ki ± ∞ ¹       174.4Ki ± ∞ ¹  +58.12% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                               104.3Ki ± ∞ ¹       168.4Ki ± ∞ ¹  +61.36% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                         109.7Ki ± ∞ ¹       173.7Ki ± ∞ ¹  +58.42% (p=0.008 n=5)
+geomean                                                                                                  ³                      +16.89%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                                │ .superpowers/relay-buffer/64/control.txt │ .superpowers/relay-buffer/64/candidate.txt │
+                                                                │                allocs/op                 │     allocs/op       vs base                │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                            0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                            0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                      0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                      0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                      0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                      0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                0.000 ± ∞ ¹          0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/host-egress/socks5-10                                                       103.0 ± ∞ ¹          103.0 ± ∞ ¹       ~ (p=1.000 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                 104.0 ± ∞ ¹          105.0 ± ∞ ¹  +0.96% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                 96.00 ± ∞ ¹          96.00 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/cluster-connector/http-connect-10                                           95.00 ± ∞ ¹          96.00 ± ∞ ¹  +1.05% (p=0.048 n=5)
+geomean                                                                                                  ³                       +0.17%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                     │ .superpowers/relay-buffer/64/control.txt │ .superpowers/relay-buffer/64/candidate.txt │
+                                                     │              request-p95-us              │   request-p95-us     vs base               │
+RelayBufferConnect/host-egress/socks5-10                                            641.4 ± ∞ ¹           600.0 ± ∞ ¹        ~ (p=0.056 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                      354.7 ± ∞ ¹           381.2 ± ∞ ¹   +7.47% (p=0.032 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                      360.7 ± ∞ ¹           404.9 ± ∞ ¹  +12.25% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                359.0 ± ∞ ¹           380.0 ± ∞ ¹   +5.85% (p=0.032 n=5)
+geomean                                                                             414.3                 433.1         +4.54%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                     │ .superpowers/relay-buffer/64/control.txt │ .superpowers/relay-buffer/64/candidate.txt │
+                                                     │              request-p99-us              │    request-p99-us     vs base              │
+RelayBufferConnect/host-egress/socks5-10                                            733.3 ± ∞ ¹            726.6 ± ∞ ¹       ~ (p=0.548 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                      425.4 ± ∞ ¹            450.9 ± ∞ ¹       ~ (p=0.095 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                      448.5 ± ∞ ¹            497.1 ± ∞ ¹       ~ (p=0.548 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                414.5 ± ∞ ¹            427.0 ± ∞ ¹       ~ (p=0.421 n=5)
+geomean                                                                             490.7                  513.5        +4.65%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+REJECT BenchmarkRelayBufferConnect/host-egress/socks5 B median 61.00%; BenchmarkRelayBufferConnect/host-egress/http-connect p99 median 5.99%; BenchmarkRelayBufferConnect/host-egress/http-connect B median 58.12%; BenchmarkRelayBufferConnect/cluster-connector/socks5 p99 median 10.84%; BenchmarkRelayBufferConnect/cluster-connector/socks5 B median 61.36%; BenchmarkRelayBufferConnect/cluster-connector/http-connect B median 58.42%
+candidate=128KiB primary_gain=58.78% primary_median=5116.410000MB/s
+goos: darwin
+goarch: arm64
+pkg: github.com/wencaiwulue/kubevpn/v2/pkg/localproxy
+cpu: Apple M1 Pro
+                                                                │ .superpowers/relay-buffer/128/control.txt │ .superpowers/relay-buffer/128/candidate.txt │
+                                                                │                  sec/op                   │        sec/op         vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                           10.169µ ± ∞ ¹           6.404µ ± ∞ ¹  -37.02% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                            11.06µ ± ∞ ¹           11.73µ ± ∞ ¹   +6.07% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                     10.170µ ± ∞ ¹           6.331µ ± ∞ ¹  -37.75% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                      11.00µ ± ∞ ¹           11.77µ ± ∞ ¹   +6.95% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                      9.954µ ± ∞ ¹           6.266µ ± ∞ ¹  -37.05% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                      11.04µ ± ∞ ¹           11.81µ ± ∞ ¹   +7.02% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                               10.088µ ± ∞ ¹           6.303µ ± ∞ ¹  -37.52% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                11.05µ ± ∞ ¹           11.69µ ± ∞ ¹   +5.86% (p=0.008 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                       312.0µ ± ∞ ¹           351.7µ ± ∞ ¹  +12.73% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                 227.9µ ± ∞ ¹           258.2µ ± ∞ ¹  +13.33% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                 257.6µ ± ∞ ¹           274.6µ ± ∞ ¹   +6.59% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                           234.1µ ± ∞ ¹           255.2µ ± ∞ ¹   +9.04% (p=0.008 n=5)
+geomean                                                                                        30.55µ                 27.59µ         -9.69%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/128/control.txt │ .superpowers/relay-buffer/128/candidate.txt │
+                                                                │                    B/s                    │         B/s           vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                           3.001Gi ± ∞ ¹          4.765Gi ± ∞ ¹  +58.78% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                           2.760Gi ± ∞ ¹          2.602Gi ± ∞ ¹   -5.72% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                     3.001Gi ± ∞ ¹          4.821Gi ± ∞ ¹  +60.64% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                     2.774Gi ± ∞ ¹          2.594Gi ± ∞ ¹   -6.50% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                     3.066Gi ± ∞ ¹          4.870Gi ± ∞ ¹  +58.85% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                     2.766Gi ± ∞ ¹          2.584Gi ± ∞ ¹   -6.57% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                               3.025Gi ± ∞ ¹          4.842Gi ± ∞ ¹  +60.05% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                               2.763Gi ± ∞ ¹          2.610Gi ± ∞ ¹   -5.53% (p=0.008 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                      205.1Ki ± ∞ ¹          175.8Ki ± ∞ ¹  -14.29% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                273.4Ki ± ∞ ¹          244.1Ki ± ∞ ¹  -10.71% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                244.1Ki ± ∞ ¹          224.6Ki ± ∞ ¹   -8.00% (p=0.032 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                          263.7Ki ± ∞ ¹          244.1Ki ± ∞ ¹   -7.41% (p=0.008 n=5)
+geomean                                                                                       128.0Mi                141.4Mi        +10.43%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/128/control.txt │ .superpowers/relay-buffer/128/candidate.txt │
+                                                                │                   B/op                    │       B/op         vs base                  │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                             0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                             0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                 0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                 0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferConnect/host-egress/socks5-10                                                      105.0Ki ± ∞ ¹       297.0Ki ± ∞ ¹  +182.91% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                110.2Ki ± ∞ ¹       302.5Ki ± ∞ ¹  +174.39% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                104.4Ki ± ∞ ¹       296.4Ki ± ∞ ¹  +183.98% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                          109.7Ki ± ∞ ¹       302.0Ki ± ∞ ¹  +175.33% (p=0.008 n=5)
+geomean                                                                                                   ³                       +40.80%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                                │ .superpowers/relay-buffer/128/control.txt │ .superpowers/relay-buffer/128/candidate.txt │
+                                                                │                 allocs/op                 │      allocs/op       vs base                │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                             0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                             0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                 0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                 0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/host-egress/socks5-10                                                        103.0 ± ∞ ¹           103.0 ± ∞ ¹       ~ (p=1.000 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                  104.0 ± ∞ ¹           105.0 ± ∞ ¹  +0.96% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                  96.00 ± ∞ ¹           96.00 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/cluster-connector/http-connect-10                                            95.00 ± ∞ ¹           97.00 ± ∞ ¹  +2.11% (p=0.008 n=5)
+geomean                                                                                                   ³                        +0.25%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                     │ .superpowers/relay-buffer/128/control.txt │ .superpowers/relay-buffer/128/candidate.txt │
+                                                     │              request-p95-us               │    request-p95-us     vs base               │
+RelayBufferConnect/host-egress/socks5-10                                             603.2 ± ∞ ¹            639.9 ± ∞ ¹   +6.08% (p=0.032 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                       352.5 ± ∞ ¹            414.2 ± ∞ ¹  +17.50% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                       366.8 ± ∞ ¹            420.5 ± ∞ ¹  +14.64% (p=0.016 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                 345.5 ± ∞ ¹            395.7 ± ∞ ¹  +14.53% (p=0.016 n=5)
+geomean                                                                              405.2                  458.3        +13.11%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                     │ .superpowers/relay-buffer/128/control.txt │ .superpowers/relay-buffer/128/candidate.txt │
+                                                     │              request-p99-us               │    request-p99-us      vs base              │
+RelayBufferConnect/host-egress/socks5-10                                             686.5 ± ∞ ¹             772.0 ± ∞ ¹       ~ (p=0.095 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                       437.4 ± ∞ ¹             472.2 ± ∞ ¹  +7.96% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                       452.8 ± ∞ ¹             508.1 ± ∞ ¹       ~ (p=0.095 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                 427.1 ± ∞ ¹             447.4 ± ∞ ¹       ~ (p=0.095 n=5)
+geomean                                                                              490.9                   536.5        +9.30%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+REJECT BenchmarkRelayBufferThroughput/host-egress/socks5/flows=8 MBps median -5.72%; BenchmarkRelayBufferThroughput/host-egress/http-connect/flows=8 MBps median -6.50%; BenchmarkRelayBufferThroughput/cluster-connector/socks5/flows=8 MBps median -6.57%; BenchmarkRelayBufferThroughput/cluster-connector/http-connect/flows=8 MBps median -5.53%; BenchmarkRelayBufferConnect/host-egress/socks5 MBps median -14.29%; BenchmarkRelayBufferConnect/host-egress/socks5 p99 median 12.45%; BenchmarkRelayBufferConnect/host-egress/socks5 B median 182.91%; BenchmarkRelayBufferConnect/host-egress/http-connect MBps median -10.71%; BenchmarkRelayBufferConnect/host-egress/http-connect p99 median 7.96%; BenchmarkRelayBufferConnect/host-egress/http-connect B median 174.39%; BenchmarkRelayBufferConnect/cluster-connector/socks5 MBps median -8.00%; BenchmarkRelayBufferConnect/cluster-connector/socks5 p99 median 12.21%; BenchmarkRelayBufferConnect/cluster-connector/socks5 B median 183.98%; BenchmarkRelayBufferConnect/cluster-connector/http-connect MBps median -7.41%; BenchmarkRelayBufferConnect/cluster-connector/http-connect B median 175.33%
+candidate=256KiB primary_gain=70.95% primary_median=5799.580000MB/s
+goos: darwin
+goarch: arm64
+pkg: github.com/wencaiwulue/kubevpn/v2/pkg/localproxy
+cpu: Apple M1 Pro
+                                                                │ .superpowers/relay-buffer/256/control.txt │ .superpowers/relay-buffer/256/candidate.txt │
+                                                                │                  sec/op                   │        sec/op         vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                            9.659µ ± ∞ ¹           5.650µ ± ∞ ¹  -41.51% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                            11.12µ ± ∞ ¹           11.89µ ± ∞ ¹   +6.97% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                      9.808µ ± ∞ ¹           5.635µ ± ∞ ¹  -42.55% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                      11.04µ ± ∞ ¹           11.75µ ± ∞ ¹   +6.46% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                      9.728µ ± ∞ ¹           5.582µ ± ∞ ¹  -42.62% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                      11.20µ ± ∞ ¹           11.97µ ± ∞ ¹   +6.89% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                9.636µ ± ∞ ¹           5.632µ ± ∞ ¹  -41.55% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                11.09µ ± ∞ ¹           11.75µ ± ∞ ¹   +5.91% (p=0.008 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                       308.8µ ± ∞ ¹           364.3µ ± ∞ ¹  +17.98% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                 229.1µ ± ∞ ¹           280.7µ ± ∞ ¹  +22.52% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                 253.4µ ± ∞ ¹           306.0µ ± ∞ ¹  +20.77% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                           234.6µ ± ∞ ¹           284.2µ ± ∞ ¹  +21.14% (p=0.008 n=5)
+geomean                                                                                        30.17µ                 27.35µ         -9.37%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/256/control.txt │ .superpowers/relay-buffer/256/candidate.txt │
+                                                                │                    B/s                    │         B/s           vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                           3.160Gi ± ∞ ¹          5.401Gi ± ∞ ¹  +70.95% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                           2.745Gi ± ∞ ¹          2.566Gi ± ∞ ¹   -6.52% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                     3.112Gi ± ∞ ¹          5.415Gi ± ∞ ¹  +74.04% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                     2.764Gi ± ∞ ¹          2.596Gi ± ∞ ¹   -6.07% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                     3.137Gi ± ∞ ¹          5.468Gi ± ∞ ¹  +74.29% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                     2.725Gi ± ∞ ¹          2.549Gi ± ∞ ¹   -6.45% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                               3.167Gi ± ∞ ¹          5.418Gi ± ∞ ¹  +71.08% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                               2.751Gi ± ∞ ¹          2.598Gi ± ∞ ¹   -5.58% (p=0.008 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                      205.1Ki ± ∞ ¹          175.8Ki ± ∞ ¹  -14.29% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                273.4Ki ± ∞ ¹          224.6Ki ± ∞ ¹  -17.86% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                244.1Ki ± ∞ ¹          205.1Ki ± ∞ ¹  -16.00% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                          263.7Ki ± ∞ ¹          224.6Ki ± ∞ ¹  -14.81% (p=0.008 n=5)
+geomean                                                                                       129.4Mi                143.5Mi        +10.92%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/256/control.txt │ .superpowers/relay-buffer/256/candidate.txt │
+                                                                │                   B/op                    │       B/op         vs base                  │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                             0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                             0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=0.444 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                 0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                 0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                      105.0Ki ± ∞ ¹       553.0Ki ± ∞ ¹  +426.82% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                110.2Ki ± ∞ ¹       558.8Ki ± ∞ ¹  +406.91% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                104.4Ki ± ∞ ¹       552.4Ki ± ∞ ¹  +429.14% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                          109.6Ki ± ∞ ¹       558.2Ki ± ∞ ¹  +409.30% (p=0.008 n=5)
+geomean                                                                                                   ³                       +73.02%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                                │ .superpowers/relay-buffer/256/control.txt │ .superpowers/relay-buffer/256/candidate.txt │
+                                                                │                 allocs/op                 │      allocs/op       vs base                │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                             0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                             0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                 0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                 0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/host-egress/socks5-10                                                        103.0 ± ∞ ¹           103.0 ± ∞ ¹       ~ (p=1.000 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                  104.0 ± ∞ ¹           107.0 ± ∞ ¹  +2.88% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                  96.00 ± ∞ ¹           96.00 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/cluster-connector/http-connect-10                                            95.00 ± ∞ ¹           98.00 ± ∞ ¹  +3.16% (p=0.008 n=5)
+geomean                                                                                                   ³                        +0.50%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                     │ .superpowers/relay-buffer/256/control.txt │ .superpowers/relay-buffer/256/candidate.txt │
+                                                     │              request-p95-us               │    request-p95-us     vs base               │
+RelayBufferConnect/host-egress/socks5-10                                             582.5 ± ∞ ¹            649.0 ± ∞ ¹        ~ (p=0.095 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                       355.2 ± ∞ ¹            417.0 ± ∞ ¹  +17.40% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                       372.1 ± ∞ ¹            457.1 ± ∞ ¹  +22.84% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                 352.1 ± ∞ ¹            424.0 ± ∞ ¹  +20.42% (p=0.008 n=5)
+geomean                                                                              405.8                  478.6        +17.94%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                     │ .superpowers/relay-buffer/256/control.txt │ .superpowers/relay-buffer/256/candidate.txt │
+                                                     │              request-p99-us               │    request-p99-us     vs base               │
+RelayBufferConnect/host-egress/socks5-10                                             746.3 ± ∞ ¹            978.4 ± ∞ ¹        ~ (p=0.222 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                       417.2 ± ∞ ¹            448.8 ± ∞ ¹   +7.57% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                       442.3 ± ∞ ¹            499.0 ± ∞ ¹  +12.82% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                 420.2 ± ∞ ¹            463.2 ± ∞ ¹  +10.23% (p=0.008 n=5)
+geomean                                                                              490.5                  564.4        +15.08%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+REJECT BenchmarkRelayBufferThroughput/host-egress/socks5/flows=8 MBps median -6.52%; BenchmarkRelayBufferThroughput/host-egress/http-connect/flows=8 MBps median -6.07%; BenchmarkRelayBufferThroughput/cluster-connector/socks5/flows=8 MBps median -6.45%; BenchmarkRelayBufferThroughput/cluster-connector/http-connect/flows=8 MBps median -5.58%; BenchmarkRelayBufferConnect/host-egress/socks5 MBps median -14.29%; BenchmarkRelayBufferConnect/host-egress/socks5 p99 median 31.10%; BenchmarkRelayBufferConnect/host-egress/socks5 B median 426.82%; BenchmarkRelayBufferConnect/host-egress/http-connect MBps median -17.86%; BenchmarkRelayBufferConnect/host-egress/http-connect p99 median 7.57%; BenchmarkRelayBufferConnect/host-egress/http-connect B median 406.91%; BenchmarkRelayBufferConnect/cluster-connector/socks5 MBps median -16.00%; BenchmarkRelayBufferConnect/cluster-connector/socks5 p99 median 12.82%; BenchmarkRelayBufferConnect/cluster-connector/socks5 B median 429.14%; BenchmarkRelayBufferConnect/cluster-connector/http-connect MBps median -14.81%; BenchmarkRelayBufferConnect/cluster-connector/http-connect p99 median 10.23%; BenchmarkRelayBufferConnect/cluster-connector/http-connect B median 409.30%
+candidate=512KiB primary_gain=75.37% primary_median=5906.240000MB/s
+goos: darwin
+goarch: arm64
+pkg: github.com/wencaiwulue/kubevpn/v2/pkg/localproxy
+cpu: Apple M1 Pro
+                                                                │ .superpowers/relay-buffer/512/control.txt │ .superpowers/relay-buffer/512/candidate.txt │
+                                                                │                  sec/op                   │        sec/op         vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                            9.730µ ± ∞ ¹           5.548µ ± ∞ ¹  -42.98% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                            10.90µ ± ∞ ¹           11.63µ ± ∞ ¹   +6.67% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                      9.728µ ± ∞ ¹           5.543µ ± ∞ ¹  -43.02% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                      11.09µ ± ∞ ¹           12.09µ ± ∞ ¹   +8.96% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                      9.703µ ± ∞ ¹           5.483µ ± ∞ ¹  -43.49% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                      11.14µ ± ∞ ¹           11.57µ ± ∞ ¹   +3.84% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                9.793µ ± ∞ ¹           5.512µ ± ∞ ¹  -43.71% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                11.20µ ± ∞ ¹           11.96µ ± ∞ ¹   +6.81% (p=0.008 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                       305.9µ ± ∞ ¹           395.6µ ± ∞ ¹  +29.33% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                 231.3µ ± ∞ ¹           309.4µ ± ∞ ¹  +33.74% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                 248.4µ ± ∞ ¹           331.4µ ± ∞ ¹  +33.41% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                           225.9µ ± ∞ ¹           306.4µ ± ∞ ¹  +35.65% (p=0.008 n=5)
+geomean                                                                                        30.03µ                 27.92µ         -7.03%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/512/control.txt │ .superpowers/relay-buffer/512/candidate.txt │
+                                                                │                    B/s                    │         B/s           vs base               │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                           3.137Gi ± ∞ ¹          5.501Gi ± ∞ ¹  +75.37% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                           2.799Gi ± ∞ ¹          2.624Gi ± ∞ ¹   -6.26% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                     3.137Gi ± ∞ ¹          5.506Gi ± ∞ ¹  +75.51% (p=0.008 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                     2.752Gi ± ∞ ¹          2.525Gi ± ∞ ¹   -8.23% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                     3.145Gi ± ∞ ¹          5.566Gi ± ∞ ¹  +76.96% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                     2.739Gi ± ∞ ¹          2.638Gi ± ∞ ¹   -3.70% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                               3.116Gi ± ∞ ¹          5.537Gi ± ∞ ¹  +77.67% (p=0.008 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                               2.726Gi ± ∞ ¹          2.552Gi ± ∞ ¹   -6.37% (p=0.008 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                      205.1Ki ± ∞ ¹          156.2Ki ± ∞ ¹  -23.81% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                273.4Ki ± ∞ ¹          205.1Ki ± ∞ ¹  -25.00% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                253.9Ki ± ∞ ¹          185.5Ki ± ∞ ¹  -26.92% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                          273.4Ki ± ∞ ¹          205.1Ki ± ∞ ¹  -25.00% (p=0.008 n=5)
+geomean                                                                                       130.2Mi                139.8Mi         +7.38%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                                │ .superpowers/relay-buffer/512/control.txt │ .superpowers/relay-buffer/512/candidate.txt │
+                                                                │                   B/op                    │       B/op         vs base                  │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                             0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5)
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                             0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=0.444 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5)
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5)
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                       0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5)
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                 0.000 ± ∞ ¹         0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                 0.000 ± ∞ ¹         2.000 ± ∞ ¹         ~ (p=0.167 n=5)
+RelayBufferConnect/host-egress/socks5-10                                                      105.0Ki ± ∞ ¹      1065.0Ki ± ∞ ¹  +914.60% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                110.3Ki ± ∞ ¹      1071.0Ki ± ∞ ¹  +871.35% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                104.4Ki ± ∞ ¹      1064.4Ki ± ∞ ¹  +919.91% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                          109.7Ki ± ∞ ¹      1070.4Ki ± ∞ ¹  +876.16% (p=0.008 n=5)
+geomean                                                                                                   ³                      ?                      ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                                │ .superpowers/relay-buffer/512/control.txt │ .superpowers/relay-buffer/512/candidate.txt │
+                                                                │                 allocs/op                 │      allocs/op       vs base                │
+RelayBufferThroughput/host-egress/socks5/flows=1-10                                             0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/socks5/flows=8-10                                             0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=1-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/host-egress/http-connect/flows=8-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=1-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/socks5/flows=8-10                                       0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=1-10                                 0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferThroughput/cluster-connector/http-connect/flows=8-10                                 0.000 ± ∞ ¹           0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/host-egress/socks5-10                                                        103.0 ± ∞ ¹           103.0 ± ∞ ¹       ~ (p=1.000 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                                  104.0 ± ∞ ¹           108.0 ± ∞ ¹  +3.85% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                                  96.00 ± ∞ ¹           96.00 ± ∞ ¹       ~ (p=1.000 n=5) ²
+RelayBufferConnect/cluster-connector/http-connect-10                                            95.00 ± ∞ ¹           99.00 ± ∞ ¹  +4.21% (p=0.008 n=5)
+geomean                                                                                                   ³                        +0.66%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                                     │ .superpowers/relay-buffer/512/control.txt │ .superpowers/relay-buffer/512/candidate.txt │
+                                                     │              request-p95-us               │    request-p95-us     vs base               │
+RelayBufferConnect/host-egress/socks5-10                                             588.2 ± ∞ ¹            664.0 ± ∞ ¹  +12.89% (p=0.008 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                       341.8 ± ∞ ¹            470.7 ± ∞ ¹  +37.71% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                       354.0 ± ∞ ¹            484.1 ± ∞ ¹  +36.75% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                 360.0 ± ∞ ¹            462.2 ± ∞ ¹  +28.39% (p=0.008 n=5)
+geomean                                                                              400.1                  514.2        +28.53%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                     │ .superpowers/relay-buffer/512/control.txt │ .superpowers/relay-buffer/512/candidate.txt │
+                                                     │              request-p99-us               │    request-p99-us     vs base               │
+RelayBufferConnect/host-egress/socks5-10                                             699.4 ± ∞ ¹            808.9 ± ∞ ¹  +15.66% (p=0.032 n=5)
+RelayBufferConnect/host-egress/http-connect-10                                       436.2 ± ∞ ¹            546.2 ± ∞ ¹  +25.22% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/socks5-10                                       424.5 ± ∞ ¹            520.3 ± ∞ ¹  +22.57% (p=0.008 n=5)
+RelayBufferConnect/cluster-connector/http-connect-10                                 421.8 ± ∞ ¹            501.5 ± ∞ ¹  +18.90% (p=0.008 n=5)
+geomean                                                                              483.4                  582.7        +20.53%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+REJECT BenchmarkRelayBufferThroughput/host-egress/socks5/flows=8 MBps median -6.26%; BenchmarkRelayBufferThroughput/host-egress/http-connect/flows=8 MBps median -8.23%; BenchmarkRelayBufferThroughput/cluster-connector/http-connect/flows=8 MBps median -6.37%; BenchmarkRelayBufferConnect/host-egress/socks5 MBps median -23.81%; BenchmarkRelayBufferConnect/host-egress/socks5 p99 median 15.66%; BenchmarkRelayBufferConnect/host-egress/socks5 B median 914.60%; BenchmarkRelayBufferConnect/host-egress/http-connect MBps median -25.00%; BenchmarkRelayBufferConnect/host-egress/http-connect p99 median 25.22%; BenchmarkRelayBufferConnect/host-egress/http-connect B median 871.35%; BenchmarkRelayBufferConnect/cluster-connector/socks5 MBps median -26.92%; BenchmarkRelayBufferConnect/cluster-connector/socks5 p99 median 22.57%; BenchmarkRelayBufferConnect/cluster-connector/socks5 B median 919.91%; BenchmarkRelayBufferConnect/cluster-connector/http-connect MBps median -25.00%; BenchmarkRelayBufferConnect/cluster-connector/http-connect p99 median 18.90%; BenchmarkRelayBufferConnect/cluster-connector/http-connect B median 876.16%
+SELECTED_BUFFER_KIB=0

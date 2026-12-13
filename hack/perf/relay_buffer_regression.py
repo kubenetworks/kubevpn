@@ -220,6 +220,45 @@ class RelayBufferSelectorRegressionTest(unittest.TestCase):
                 else:
                     self.assertIn("PASS candidate=16KiB", result.stdout)
 
+    def test_benchstat_significance_uses_primary_real_bps_table_row(self):
+        primary = "RelayBufferThroughput/host-egress/socks5/flows=1-10"
+        for label, sec_p, bps_p, other_p, expected in (
+            ("significant_bps_only", "0.200", "0.008", "0.200", "SELECTED_BUFFER_KIB=16"),
+            ("significant_other_tables_only", "0.001", "0.200", "0.001", "SELECTED_BUFFER_KIB=0"),
+        ):
+            with self.subTest(case=label):
+                if self.results.exists():
+                    shutil.rmtree(self.results)
+                self.results.mkdir()
+                write_matrix(self.results)
+                output = self.root / f"benchstat-{label}.txt"
+                output.write_text(textwrap.dedent(f'''\
+                                                                │ control.txt │ candidate.txt │
+                                                                │    sec/op     │ sec/op vs base │
+                    {primary}  10.32µ ± ∞ ¹  15.88µ ± ∞ ¹  +53.91% (p={sec_p} n=5)
+
+                                                                │ control.txt │ candidate.txt │
+                                                                │      B/s      │   B/s vs base  │
+                    {primary}  2.958Gi ± ∞ ¹  1.922Gi ± ∞ ¹  -35.03% (p={bps_p} n=5)
+
+                                                                │ control.txt │ candidate.txt │
+                                                                │     B/op      │  B/op vs base  │
+                    {primary}    0.000 ± ∞ ¹    0.000 ± ∞ ¹    ~ (p={other_p} n=5)
+
+                                                                │ control.txt │ candidate.txt │
+                                                                │  allocs/op    │ allocs/op vs base │
+                    {primary}    0.000 ± ∞ ¹    0.000 ± ∞ ¹    ~ (p={other_p} n=5)
+                '''))
+                os.environ["FAKE_BENCHSTAT_OUTPUT"] = str(output)
+                result = self.run_selector()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stdout)
+                if bps_p == "0.200":
+                    self.assertIn("benchstat p=0.2 >= 0.05", result.stdout)
+                    self.assertNotIn("PASS candidate=", result.stdout)
+                else:
+                    self.assertIn("PASS candidate=16KiB", result.stdout)
+
     def assert_incomplete_evidence(self, mutate, expected_error):
         if self.results.exists():
             shutil.rmtree(self.results)
