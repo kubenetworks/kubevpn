@@ -47,7 +47,7 @@ unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 [[ -n "$KUBEVPN_VERSION" ]] || { echo "KUBEVPN_VERSION must not be empty" >&2; exit 2; }
 [[ -n "$KUBEVPN_REVISION" ]] || { echo "KUBEVPN_REVISION must not be empty" >&2; exit 2; }
 [[ -n "$PATH_LABEL" ]] || { echo "PATH_LABEL must not be empty" >&2; exit 2; }
-for tool in curl python3 git go; do
+for tool in curl python3 git go pgrep; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
 
@@ -67,25 +67,57 @@ fi
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 python_pid=''
-forwarded_status=0
 forward_to_python() {
   local status="$1"
   local signal_name="$2"
-  forwarded_status="$status"
+  local worker child attempt job_pid
+  local workers=()
+  local children=()
+  trap '' TERM INT
   if [[ -n "$python_pid" ]]; then
-    kill -s "$signal_name" "$python_pid" 2>/dev/null || true
+    workers=("$python_pid")
   else
-    local job_pid
-    local job_pids
-    job_pids="$(jobs -pr)"
-    for job_pid in $job_pids; do
-      kill -s "$signal_name" "$job_pid" 2>/dev/null || true
+    for job_pid in $(jobs -pr); do
+      workers+=("$job_pid")
     done
-    for job_pid in $job_pids; do
-      wait "$job_pid" 2>/dev/null || true
-    done
+  fi
+  if ((${#workers[@]} == 0)); then
     exit "$status"
   fi
+
+  # An async worker can inherit SIGINT ignored until Python installs handlers.
+  # Retry briefly instead of losing the only forwarded signal in that window.
+  for ((attempt = 0; attempt < 40; attempt++)); do
+    local any_live=0
+    for worker in "${workers[@]}"; do
+      if kill -0 "$worker" 2>/dev/null; then
+        any_live=1
+        kill -s "$signal_name" "$worker" 2>/dev/null || true
+      fi
+    done
+    ((any_live)) || break
+    sleep 0.05
+  done
+
+  for worker in "${workers[@]}"; do
+    if kill -0 "$worker" 2>/dev/null; then
+      for child in $(pgrep -P "$worker" 2>/dev/null || true); do
+        children+=("$child")
+      done
+    fi
+  done
+  if ((${#children[@]})); then
+    for child in "${children[@]}"; do
+      kill -KILL "$child" 2>/dev/null || true
+    done
+  fi
+  for worker in "${workers[@]}"; do
+    kill -KILL "$worker" 2>/dev/null || true
+  done
+  for worker in "${workers[@]}"; do
+    wait "$worker" 2>/dev/null || true
+  done
+  exit "$status"
 }
 trap 'forward_to_python 143 TERM' TERM
 trap 'forward_to_python 130 INT' INT
@@ -126,7 +158,13 @@ curl_env = {
     if key.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
 }
 
+exiting_on_signal = False
+
 def exit_on_signal(signum, _frame):
+    global exiting_on_signal
+    if exiting_on_signal:
+        return
+    exiting_on_signal = True
     raise SystemExit(128 + signum)
 
 signal.signal(signal.SIGTERM, exit_on_signal)
@@ -239,9 +277,6 @@ PY
     break
   done
   python_pid=''
-  if ((forwarded_status != 0)); then
-    exit "$forwarded_status"
-  fi
   if ((worker_status != 0)); then
     exit "$worker_status"
   fi

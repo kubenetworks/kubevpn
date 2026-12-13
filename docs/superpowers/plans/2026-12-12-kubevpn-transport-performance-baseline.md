@@ -401,32 +401,42 @@ git commit -m "docs: record localproxy performance profile"
 
 **Interfaces:**
 - Consumes: an already running 64 MiB fixed-size HTTP target and an already established KubeVPN connection or proxy listener.
-- Every real runner invocation sets `EXPECTED_PAYLOAD_BYTES=67108864`, `CLUSTER_CONTEXT="$KUBE_CONTEXT"`, freshly measured `RTT_MS="$PERF_RTT_MS"`, exact `PATH_LABEL="$PERF_PATH_LABEL"`, and freshly observed non-secret `TLS="$PERF_TLS_STATE"` / `OBFUSCATION="$PERF_OBFUSCATION_STATE"` values. All invocations inherit measured machine/hardware identity and the exact KubeVPN binary version/full revision verified against the clean intended checkout.
-- Produces: raw JSONL measurements for every available scenario; unavailable scenarios are explicitly reported as not verified.
+- Every real runner invocation sets `EXPECTED_PAYLOAD_BYTES=67108864`, `CLUSTER_CONTEXT="$KUBE_CONTEXT"`, freshly measured `RTT_MS="$PERF_RTT_MS"`, exact `PATH_LABEL="$PERF_PATH_LABEL"`, and freshly observed non-secret `TLS="$PERF_TLS_STATE"` / `OBFUSCATION="$PERF_OBFUSCATION_STATE"` values. All invocations inherit measured machine/hardware identity and operator-attested CLI version/full build revision.
+- Produces: raw JSONL measurements for every available scenario; unavailable scenarios are independently reported as not verified.
 
-Run Steps 1–6 in the same Bash shell so the verified identity and freshly measured path metadata remain explicit. This runbook only observes operator-provided resources and processes: it never builds a binary, starts/stops/reconnects a daemon or listener, or creates/adopts/deletes Kubernetes resources.
+Run Steps 1–6 in the same Bash shell so the attested identity and freshly measured path metadata remain explicit. This runbook only observes operator-provided resources and processes: it never builds a binary, executes a KubeVPN inspection command, starts/stops/reconnects a daemon or listener, or creates/adopts/deletes Kubernetes resources.
 
 - [ ] **Step 1: Verify operator prerequisites and measurement provenance**
 
-Before starting, the operator must provide all of the following; an absent prerequisite means the affected scenario is `NOT VERIFIED`, not a reason to automate its setup:
+Before starting, the operator supplies shared identity evidence once and target prerequisites independently. An absent target or transport leaves only its own scenario `NOT VERIFIED`; it must not prevent a later available scenario from running:
 
-- A fixed-size 64 MiB HTTP payload already served at `SERVICE_URL` and `POD_URL`. For cross-client measurement, client B already serves the same payload at `CLIENT_B_PAYLOAD_URL`.
-- One measured KubeVPN binary already built outside this runbook from the intended full checkout revision. The user daemon, root daemon, active connection, and any proxy listener are already running from that measured binary. For proxy-out, `PROXY_URL` identifies the already running listener.
-- `PERF_KUBEVPN_PROCESS_PIDS`: a comma-delimited list containing the actual user/root daemon PIDs and, for proxy-out, the active listener PID. Update it whenever the operator changes the active listener. Every PID must name a running KubeVPN process; the recorded `ps` output is evidence, not a process-management hook.
-- `PERF_PROVENANCE_LOG`: an absolute writable path outside the checkout. Each scenario appends its timestamp, binary SHA-256, full checkout/binary revisions, CLI/daemon versions, and fresh `ps` evidence before any request.
+- Independent fixed-size 64 MiB HTTP targets: `SERVICE_URL` for Service/proxy-out/SSH, `POD_URL` for Pod, and `CLIENT_B_PAYLOAD_URL` for cross-client. Do not require or reference an unset variable belonging to another scenario.
+- One measured KubeVPN binary already built outside this runbook from the intended full checkout revision. The user daemon, root daemon, and active connection are already running. For each proxy-out mode, `PROXY_URL` and `PROXY_LISTENER_PID` identify an already running standalone `kubevpn proxy-out` listener.
+- `PERF_KUBEVPN_VERSION`, `PERF_USER_DAEMON_VERSION`, `PERF_ROOT_DAEMON_VERSION`, and `PERF_KUBEVPN_REVISION`: operator-supplied CLI/daemon versions and full build revision. These are **operator attestations, not cryptographically verified runtime revision evidence**. Never execute the binary or a daemon RPC to obtain them during measurement.
+- `PERF_KUBEVPN_PROCESS_PIDS`: a comma-delimited list containing the actual user/root daemon PIDs. Listener identity is recorded separately per proxy mode. Every PID must name a running KubeVPN process; `ps` proves observed liveness/arguments, not executable revision.
+- `PERF_PROVENANCE_LOG` and `PERF_BUILD_PROVENANCE_LOG`: distinct absolute paths outside the checkout. The first is writable and receives fresh scenario records. The second is a readable, build-time operator attestation with exactly the fields below. `empty` means the corresponding command produced no bytes **at build time**, before any source restoration:
+  - `format=kubevpn-build-operator-attestation-v1`, `attestation=operator-supplied-not-cryptographically-verified`, and `built_at_utc=<UTC timestamp>`.
+  - `build_checkout_revision=<full HEAD>`, `build_source_status_porcelain=empty`, `build_source_diff=empty`, `build_source_diff_cached=empty`, `build_source_untracked_files=empty`, and `build_source_ignored_go_files=empty`.
+  - `build_binary_path=<path>`, `build_binary_sha256=<SHA-256>`, `build_binary_revision=<full revision>`, and `build_cli_version=<CLI version>`.
 - The remote `KUBE_CONTEXT`, plus freshly inspected non-secret TLS/obfuscation values for each newly active path. Do not use the unreachable default `orbstack` context.
 
-Require a completely clean intended checkout before measurement. Ordinary untracked files are rejected by `git status`; ignored Go source is separately rejected because it can affect a binary without appearing in ordinary status. Do not build or replace the binary here. Record its SHA-256 and full revision, verify the running daemon reports the same version, and re-hash the binary before every scenario.
+The build log must be produced while the source is in its actual build state, including the outputs of `git status --porcelain --untracked-files=all`, `git diff`, `git diff --cached`, and `git ls-files --others --ignored --exclude-standard -- '*.go'`. A current clean checkout or a restored-source SHA alone does **not** prove a clean historical build; only the build-time log attests to that state. Measurement still rejects a currently dirty checkout and ignored Go source as defense in depth. Record the binary SHA-256/full revision and re-hash the binary before every scenario, but make no claim that these checks verify a running daemon's code.
 
 ```bash
 set -euo pipefail
 export KUBECONFIG=/data/.kube/config
 : "${KUBE_CONTEXT:?set the already selected remote cluster context}"
-: "${SERVICE_URL:?set the already running 64 MiB Service target URL}"
-: "${POD_URL:?set the already running 64 MiB Pod target URL}"
-: "${PERF_KUBEVPN_PROCESS_PIDS:?set actual user/root daemon PIDs and any active listener PID}"
-: "${PERF_PROVENANCE_LOG:?set an absolute provenance log path outside the checkout}"
+: "${PERF_KUBEVPN_PROCESS_PIDS:?set actual user/root daemon PIDs}"
+: "${PERF_PROVENANCE_LOG:?set an absolute scenario provenance log path outside the checkout}"
+: "${PERF_BUILD_PROVENANCE_LOG:?set an absolute build-time provenance log path outside the checkout}"
+: "${PERF_KUBEVPN_VERSION:?supply the operator-attested CLI version}"
+: "${PERF_USER_DAEMON_VERSION:?supply the operator-attested user daemon version}"
+: "${PERF_ROOT_DAEMON_VERSION:?supply the operator-attested root daemon version}"
+: "${PERF_KUBEVPN_REVISION:?supply the operator-attested full build revision}"
 [[ "$PERF_PROVENANCE_LOG" == /* && "$PERF_PROVENANCE_LOG" != "$PWD/"* ]]
+[[ "$PERF_BUILD_PROVENANCE_LOG" == /* && "$PERF_BUILD_PROVENANCE_LOG" != "$PWD/"* ]]
+[[ "$PERF_PROVENANCE_LOG" != "$PERF_BUILD_PROVENANCE_LOG" ]]
+[[ -f "$PERF_BUILD_PROVENANCE_LOG" ]]
 : >>"$PERF_PROVENANCE_LOG"
 PERF_MEASURED_BINARY=./bin/kubevpn
 [[ -x "$PERF_MEASURED_BINARY" ]]
@@ -439,16 +449,57 @@ if [[ -n "$(git ls-files --others --ignored --exclude-standard -- '*.go')" ]]; t
   echo 'real evidence rejects ignored Go source in the measured checkout' >&2
   exit 2
 fi
-PERF_BINARY_SHA256="$(shasum -a 256 "$PERF_MEASURED_BINARY" | awk '{print $1}')"
-[[ "$PERF_BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]]
-PERF_VERSION_OUTPUT="$("$PERF_MEASURED_BINARY" version)"
-PERF_KUBEVPN_VERSION="$(awk -F': ' '/^    Version:/ {print $2}' <<<"$PERF_VERSION_OUTPUT")"
-PERF_DAEMON_VERSION="$(awk -F': ' '/^    Daemon:/ {print $2}' <<<"$PERF_VERSION_OUTPUT")"
-PERF_KUBEVPN_REVISION="$(awk -F': ' '/^    Git commit:/ {print $2}' <<<"$PERF_VERSION_OUTPUT")"
 [[ "$PERF_KUBEVPN_REVISION" == "$PERF_CHECKOUT_REVISION" ]]
 [[ "$PERF_KUBEVPN_REVISION" =~ ^[0-9a-f]{40}$ ]]
-[[ -n "$PERF_KUBEVPN_VERSION" && "$PERF_KUBEVPN_VERSION" != unknown ]]
-[[ "$PERF_DAEMON_VERSION" == "$PERF_KUBEVPN_VERSION" ]]
+for attested_version in "$PERF_KUBEVPN_VERSION" "$PERF_USER_DAEMON_VERSION" "$PERF_ROOT_DAEMON_VERSION"; do
+  [[ -n "$attested_version" && "$attested_version" != unknown && "$attested_version" != not-applicable ]]
+done
+[[ "$PERF_USER_DAEMON_VERSION" == "$PERF_KUBEVPN_VERSION" ]]
+[[ "$PERF_ROOT_DAEMON_VERSION" == "$PERF_KUBEVPN_VERSION" ]]
+PERF_BINARY_SHA256="$(shasum -a 256 "$PERF_MEASURED_BINARY" | awk '{print $1}')"
+[[ "$PERF_BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+python3 - "$PERF_BUILD_PROVENANCE_LOG" "$PERF_MEASURED_BINARY" \
+  "$PERF_CHECKOUT_REVISION" "$PERF_BINARY_SHA256" "$PERF_KUBEVPN_VERSION" <<'PY'
+from datetime import datetime
+from pathlib import Path
+import re
+import sys
+
+log_name, binary_name, revision, binary_sha, cli_version = sys.argv[1:]
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+entries = {}
+for line in Path(log_name).read_text().splitlines():
+    require('=' in line, f'malformed build provenance line: {line!r}')
+    key, value = line.split('=', 1)
+    require(key and key not in entries, f'duplicate or empty build provenance key: {key}')
+    entries[key] = value
+required = {
+    'format', 'attestation', 'built_at_utc', 'build_checkout_revision',
+    'build_source_status_porcelain', 'build_source_diff', 'build_source_diff_cached',
+    'build_source_untracked_files', 'build_source_ignored_go_files',
+    'build_binary_path', 'build_binary_sha256', 'build_binary_revision', 'build_cli_version',
+}
+require(set(entries) == required, f'build provenance fields differ: {sorted(set(entries) ^ required)}')
+require(entries['format'] == 'kubevpn-build-operator-attestation-v1', 'unknown build attestation format')
+require(entries['attestation'] == 'operator-supplied-not-cryptographically-verified', 'invalid attestation label')
+datetime.strptime(entries['built_at_utc'], '%Y-%m-%dT%H:%M:%SZ')
+for field in (
+    'build_source_status_porcelain', 'build_source_diff', 'build_source_diff_cached',
+    'build_source_untracked_files', 'build_source_ignored_go_files',
+):
+    require(entries[field] == 'empty', f'build-time source was not clean: {field}={entries[field]}')
+require(entries['build_checkout_revision'] == revision, 'build checkout revision differs from current HEAD')
+require(entries['build_binary_revision'] == revision, 'build binary revision differs from current HEAD')
+require(re.fullmatch(r'[0-9a-f]{40}', entries['build_binary_revision']) is not None, 'invalid build revision')
+require(Path(entries['build_binary_path']).resolve() == Path(binary_name).resolve(), 'build binary path differs')
+require(entries['build_binary_sha256'] == binary_sha, 'build binary SHA-256 differs from measured binary')
+require(entries['build_cli_version'] == cli_version, 'build CLI version differs from operator attestation')
+print('build provenance: operator attestation validated; runtime revision is not cryptographically verified')
+PY
 PERF_MACHINE="$(sysctl -n hw.model)"
 PERF_HARDWARE="$(sysctl -n machdep.cpu.brand_string)"
 export MACHINE="$PERF_MACHINE" HARDWARE="$PERF_HARDWARE"
@@ -457,27 +508,105 @@ unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 
 record_scenario_provenance() {
   local label="$1"
-  local pid
-  local current_sha
-  local current_revision
+  local pid process_command current_listener_command
+  local current_sha current_revision
   local perf_pids=()
   current_sha="$(shasum -a 256 "$PERF_MEASURED_BINARY" | awk '{print $1}')"
   current_revision="$(git rev-parse HEAD)"
-  [[ "$current_sha" == "$PERF_BINARY_SHA256" ]]
-  [[ "$current_revision" == "$PERF_CHECKOUT_REVISION" ]]
-  [[ "$PERF_KUBEVPN_REVISION" == "$current_revision" ]]
+  [[ "$current_sha" == "$PERF_BINARY_SHA256" ]] || return 1
+  [[ "$current_revision" == "$PERF_CHECKOUT_REVISION" ]] || return 1
+  [[ "$PERF_KUBEVPN_REVISION" == "$current_revision" ]] || return 1
   IFS=',' read -r -a perf_pids <<< "$PERF_KUBEVPN_PROCESS_PIDS"
-  ((${#perf_pids[@]} >= 2))
+  ((${#perf_pids[@]} >= 2)) || return 1
   {
     printf 'scenario=%s recorded_at_utc=%s\n' "$label" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'identity_basis=operator-attestation-not-cryptographic-runtime-verification\n'
+    printf 'build_provenance_log=%s\n' "$PERF_BUILD_PROVENANCE_LOG"
     printf 'binary=%s\nbinary_sha256=%s\ncheckout_revision=%s\nbinary_revision=%s\n' \
       "$PERF_MEASURED_BINARY" "$current_sha" "$current_revision" "$PERF_KUBEVPN_REVISION"
-    printf 'kubevpn_version=%s\ndaemon_version=%s\n' "$PERF_KUBEVPN_VERSION" "$PERF_DAEMON_VERSION"
+    printf 'cli_version=%s\nuser_daemon_version=%s\nroot_daemon_version=%s\n' \
+      "$PERF_KUBEVPN_VERSION" "$PERF_USER_DAEMON_VERSION" "$PERF_ROOT_DAEMON_VERSION"
   } >>"$PERF_PROVENANCE_LOG"
   for pid in "${perf_pids[@]}"; do
-    [[ "$pid" =~ ^[0-9]+$ ]]
-    ps -p "$pid" -o pid=,ppid=,lstart=,command= >>"$PERF_PROVENANCE_LOG"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    process_command="$(ps -p "$pid" -o command=)" || return 1
+    printf 'process_pid=%s process_command=%s\n' "$pid" "$process_command" >>"$PERF_PROVENANCE_LOG"
   done
+  if [[ "$label" == proxy-* ]]; then
+    [[ "$label" == "${PERF_CONFIRMED_PROXY_LABEL:-}" ]] || return 1
+    kill -0 "$PROXY_LISTENER_PID" 2>/dev/null || return 1
+    current_listener_command="$(ps -p "$PROXY_LISTENER_PID" -o command=)" || return 1
+    [[ "$current_listener_command" == "${PERF_CONFIRMED_PROXY_COMMAND:-}" ]] || return 1
+    {
+      printf 'operator_confirmation=%s\n' "$PERF_CONFIRMED_PROXY_MODE"
+      printf 'listener_pid=%s\nlistener_mode=%s\nlistener_observed_live=true\n' \
+        "$PROXY_LISTENER_PID" "$PERF_CONFIRMED_PROXY_MODE"
+      printf 'listener_command=%s\n' "$current_listener_command"
+    } >>"$PERF_PROVENANCE_LOG"
+  fi
+  printf 'end_scenario=%s\n\n' "$label" >>"$PERF_PROVENANCE_LOG"
+}
+
+validate_proxy_provenance() {
+  python3 - "$PERF_PROVENANCE_LOG" "$1" "$2" "$3" "$PERF_BINARY_SHA256" \
+    "$PERF_CHECKOUT_REVISION" "$PERF_KUBEVPN_VERSION" "$PERF_USER_DAEMON_VERSION" \
+    "$PERF_ROOT_DAEMON_VERSION" "$PERF_BUILD_PROVENANCE_LOG" "${PERF_CONFIRMED_PROXY_COMMAND:-}" <<'PY2'
+from pathlib import Path
+import os
+import re
+import shlex
+import sys
+
+(log_name, label, mode, pid, binary_sha, revision, cli_version,
+ user_version, root_version, build_log, listener_command) = sys.argv[1:]
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+records = []
+current = {}
+for line in Path(log_name).read_text().splitlines():
+    if not line:
+        continue
+    require('=' in line, f'malformed scenario provenance line: {line!r}')
+    key, value = line.split('=', 1)
+    if key == 'end_scenario':
+        require(current.get('scenario') == value, 'incomplete or mismatched scenario record')
+        records.append(current)
+        current = {}
+    else:
+        require(key not in current or key == 'process_pid', f'duplicate scenario key: {key}')
+        current[key] = value
+require(not current, 'unterminated scenario provenance record')
+matching = [record for record in records if record.get('scenario') == label]
+require(matching, f'missing external provenance for {label}')
+record = matching[-1]
+expected = {
+    'identity_basis': 'operator-attestation-not-cryptographic-runtime-verification',
+    'build_provenance_log': build_log,
+    'binary_sha256': binary_sha,
+    'checkout_revision': revision,
+    'binary_revision': revision,
+    'cli_version': cli_version,
+    'user_daemon_version': user_version,
+    'root_daemon_version': root_version,
+    'operator_confirmation': mode,
+    'listener_pid': pid,
+    'listener_mode': mode,
+    'listener_observed_live': 'true',
+    'listener_command': listener_command,
+}
+for key, value in expected.items():
+    require(record.get(key) == value, f'{label}: invalid {key}')
+require(re.fullmatch(r'[1-9][0-9]*', record['listener_pid']) is not None, f'{label}: invalid listener PID')
+arguments = shlex.split(record['listener_command'])
+require('proxy-out' in arguments, f'{label}: listener is not proxy-out')
+proxy_index = arguments.index('proxy-out')
+require(proxy_index > 0 and os.path.basename(arguments[proxy_index - 1]) == 'kubevpn', f'{label}: invalid executable')
+require(('--egress' in arguments) == (mode == 'host-egress'), f'{label}: listener arguments do not prove {mode}')
+print(f'{label}: external listener provenance validated as operator attestation')
+PY2
 }
 
 refresh_path_metadata() {
@@ -488,10 +617,12 @@ refresh_path_metadata() {
   PERF_RTT_MS=''
   PERF_TLS_STATE=''
   PERF_OBFUSCATION_STATE=''
-  : "${OBSERVED_TLS_STATE:?reinspect the newly active path and set its TLS state}"
-  : "${OBSERVED_OBFUSCATION_STATE:?reinspect the newly active path and set its obfuscation state}"
-  [[ "$OBSERVED_TLS_STATE" != not-applicable ]]
-  [[ "$OBSERVED_OBFUSCATION_STATE" != not-applicable ]]
+  if [[ -z "${OBSERVED_TLS_STATE:-}" || -z "${OBSERVED_OBFUSCATION_STATE:-}" ]]; then
+    echo "$label: reinspect the active path and set non-empty TLS/obfuscation state" >&2
+    return 1
+  fi
+  [[ "$OBSERVED_TLS_STATE" != not-applicable ]] || return 1
+  [[ "$OBSERVED_OBFUSCATION_STATE" != not-applicable ]] || return 1
   local curl_args=(curl --disable --fail --silent --head --output /dev/null \
     --write-out '%{time_starttransfer}' --max-time 30)
   if [[ -n "$proxy" ]]; then
@@ -500,16 +631,16 @@ refresh_path_metadata() {
     curl_args+=(--proxy '' --noproxy '*')
   fi
   local rtt_seconds
-  rtt_seconds="$("${curl_args[@]}" "$url")"
-  PERF_RTT_MS="$(python3 - "$rtt_seconds" <<'PY2'
+  rtt_seconds="$("${curl_args[@]}" "$url")" || return 1
+  PERF_RTT_MS="$(python3 - "$rtt_seconds" <<'PY3'
 import math
 import sys
 value = float(sys.argv[1]) * 1000
 if not math.isfinite(value) or value <= 0:
     raise SystemExit('measured path RTT must be finite and positive')
 print(f'{value:.6f}')
-PY2
-)"
+PY3
+)" || return 1
   PERF_PATH_LABEL="$label"
   PERF_TLS_STATE="$OBSERVED_TLS_STATE"
   PERF_OBFUSCATION_STATE="$OBSERVED_OBFUSCATION_STATE"
@@ -519,116 +650,213 @@ PY2
 }
 ```
 
-Expected: the already running binary/daemon identity matches the clean full `HEAD`; no ignored or untracked Go source exists; the provenance log is outside the checkout. No daemon, listener, or cluster lifecycle action is performed.
+Expected: current source is clean, the build-time clean-source/ignored-Go attestation matches the unchanged binary SHA/full revision, and operator-supplied CLI/user/root daemon versions agree. This validates internal consistency only; no running daemon revision is cryptographically verified. No KubeVPN command, daemon/listener lifecycle action, or cluster lifecycle action is performed.
 
 - [ ] **Step 2: Measure macOS to Service through the already active port-forward transport**
 
-Inspect the active Service/port-forward connection and refresh RTT/TLS/obfuscation metadata. Record fresh binary and process evidence separately before each of the two scenarios, even though they share the same path:
+Inspect the active Service/port-forward connection and refresh RTT/TLS/obfuscation metadata. Record fresh binary and process evidence separately before each of the two scenarios, even though they share the same path. This block is gated only by Service availability:
 
 ```bash
-OBSERVED_TLS_STATE="$SERVICE_PORT_FORWARD_TLS"
-OBSERVED_OBFUSCATION_STATE="$SERVICE_PORT_FORWARD_OBFUSCATION"
-refresh_path_metadata service-port-forward "$SERVICE_URL"
-record_scenario_provenance service-port-forward-flows-1
-SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
-EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-TARGET_URL="$SERVICE_URL" \
-OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-1.jsonl \
-  hack/perf/real-matrix.sh
-record_scenario_provenance service-port-forward-flows-8
-SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=8 \
-EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-TARGET_URL="$SERVICE_URL" \
-OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-8.jsonl \
-  hack/perf/real-matrix.sh
+measure_service_port_forward() {
+  OBSERVED_TLS_STATE="${SERVICE_PORT_FORWARD_TLS:-}"
+  OBSERVED_OBFUSCATION_STATE="${SERVICE_PORT_FORWARD_OBFUSCATION:-}"
+  refresh_path_metadata service-port-forward "$SERVICE_URL" || return 1
+  record_scenario_provenance service-port-forward-flows-1 || return 1
+  SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
+  EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+  PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+  TARGET_URL="$SERVICE_URL" \
+  OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-1.jsonl \
+    hack/perf/real-matrix.sh || return 1
+  record_scenario_provenance service-port-forward-flows-8 || return 1
+  SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=8 \
+  EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+  PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+  TARGET_URL="$SERVICE_URL" \
+  OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-port-forward-8.jsonl \
+    hack/perf/real-matrix.sh
+}
+if [[ -z "${SERVICE_URL:-}" ]]; then
+  echo 'service: NOT VERIFIED (Service target unavailable)'
+elif ! measure_service_port_forward; then
+  echo 'service: NOT VERIFIED (Service/port-forward measurement failed)'
+fi
 ```
 
-Expected: each new JSONL contains five successful runs. A failed DNS, connection, timeout, or HTTP result is an environment failure to diagnose, not a passing performance sample.
+Expected: each new JSONL contains five successful runs when Service is available. A missing target skips only Service. A failed DNS, connection, timeout, or HTTP result is reported as a failed/not-verified Service measurement without suppressing later independent scenarios.
 
 - [ ] **Step 3: Measure the already running Pod and client-to-client targets**
 
-The operator supplies the target Pod URL directly; this runbook performs no Kubernetes lookup or mutation. Inspect each newly active path and refresh metadata. If client B is unavailable, skip its block and record `crossclient: NOT VERIFIED (second client unavailable)`; do not substitute the cluster result.
+The operator supplies the target Pod URL directly; this runbook performs no Kubernetes lookup or mutation. Pod and cross-client prerequisites are deliberately separate. If client B is unavailable, record `crossclient: NOT VERIFIED (second client unavailable)` after the Pod attempt; do not skip Pod or substitute the cluster result.
 
 ```bash
-OBSERVED_TLS_STATE="$POD_PORT_FORWARD_TLS"
-OBSERVED_OBFUSCATION_STATE="$POD_PORT_FORWARD_OBFUSCATION"
-refresh_path_metadata pod-port-forward "$POD_URL"
-record_scenario_provenance pod-port-forward
-SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
-EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-TARGET_URL="$POD_URL" \
-OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-pod-port-forward-1.jsonl \
-  hack/perf/real-matrix.sh
+measure_pod_port_forward() {
+  OBSERVED_TLS_STATE="${POD_PORT_FORWARD_TLS:-}"
+  OBSERVED_OBFUSCATION_STATE="${POD_PORT_FORWARD_OBFUSCATION:-}"
+  refresh_path_metadata pod-port-forward "$POD_URL" || return 1
+  record_scenario_provenance pod-port-forward || return 1
+  SCENARIO=cluster TRANSPORT=port-forward RUNS=5 FLOWS=1 \
+  EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+  PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+  TARGET_URL="$POD_URL" \
+  OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-pod-port-forward-1.jsonl \
+    hack/perf/real-matrix.sh
+}
+if [[ -z "${POD_URL:-}" ]]; then
+  echo 'pod: NOT VERIFIED (Pod target unavailable)'
+elif ! measure_pod_port_forward; then
+  echo 'pod: NOT VERIFIED (Pod/port-forward measurement failed)'
+fi
 
-OBSERVED_TLS_STATE="$CLIENT_B_PORT_FORWARD_TLS"
-OBSERVED_OBFUSCATION_STATE="$CLIENT_B_PORT_FORWARD_OBFUSCATION"
-refresh_path_metadata client-b-port-forward "$CLIENT_B_PAYLOAD_URL"
-record_scenario_provenance client-b-port-forward
-SCENARIO=crossclient TRANSPORT=port-forward RUNS=5 FLOWS=1 \
-EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-TARGET_URL="$CLIENT_B_PAYLOAD_URL" \
-OUTPUT=docs/superpowers/specs/2026-12-12-real-crossclient-port-forward-1.jsonl \
-  hack/perf/real-matrix.sh
+measure_client_b_port_forward() {
+  OBSERVED_TLS_STATE="${CLIENT_B_PORT_FORWARD_TLS:-}"
+  OBSERVED_OBFUSCATION_STATE="${CLIENT_B_PORT_FORWARD_OBFUSCATION:-}"
+  refresh_path_metadata client-b-port-forward "$CLIENT_B_PAYLOAD_URL" || return 1
+  record_scenario_provenance client-b-port-forward || return 1
+  SCENARIO=crossclient TRANSPORT=port-forward RUNS=5 FLOWS=1 \
+  EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+  PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+  TARGET_URL="$CLIENT_B_PAYLOAD_URL" \
+  OUTPUT=docs/superpowers/specs/2026-12-12-real-crossclient-port-forward-1.jsonl \
+    hack/perf/real-matrix.sh
+}
+if [[ -z "${CLIENT_B_PAYLOAD_URL:-}" ]]; then
+  echo 'crossclient: NOT VERIFIED (second client unavailable)'
+elif ! measure_client_b_port_forward; then
+  echo 'crossclient: NOT VERIFIED (client B measurement failed)'
+fi
 ```
 
-Expected: five successful runs for each available target. Missing targets remain `NOT VERIFIED` and produce no empty evidence file.
+Expected: five successful runs for each available target. Missing targets remain independently `NOT VERIFIED`, produce no empty evidence file, and never abort a later proxy-out or SSH scenario.
 
 - [ ] **Step 4: Measure both already running proxy-out connector modes**
 
-For each mode, the operator has already started the listener from the measured binary and added its PID to `PERF_KUBEVPN_PROCESS_PIDS`. This runbook never starts, stops, or reaps that listener. Set `PROXY_URL` to the active listener, inspect its path, refresh metadata, and record process evidence before each scenario:
+Each mode has its own operator confirmation, live listener PID, and process-argument proof. Only standalone `kubevpn proxy-out` is accepted: cluster-connector must not have `--egress`; host-egress must have the exact `--egress` argument. The second mode requires a new checkpoint and a different listener PID, so one listener cannot be silently relabeled. The runbook never starts, stops, or reaps either listener.
 
 ```bash
-OBSERVED_TLS_STATE="$PROXY_CLUSTER_TLS"
-OBSERVED_OBFUSCATION_STATE="$PROXY_CLUSTER_OBFUSCATION"
-refresh_path_metadata proxy-cluster-connector "$SERVICE_URL" "$PROXY_URL"
-record_scenario_provenance proxy-cluster-connector
-SCENARIO=proxy-out TRANSPORT=cluster-connector RUNS=5 FLOWS=1 \
-EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-PROXY_URL="$PROXY_URL" TARGET_URL="$SERVICE_URL" \
-OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-cluster-connector-1.jsonl \
-  hack/perf/real-matrix.sh
+PERF_LAST_PROXY_LISTENER_PID=''
+confirm_proxy_listener() {
+  local expected_mode="$1"
+  local confirmation listener_command
+  printf 'confirm active listener mode by typing %s: ' "$expected_mode"
+  read -r confirmation || return 1
+  [[ "$confirmation" == "$expected_mode" ]] || { echo 'proxy listener confirmation mismatch' >&2; return 1; }
+  [[ "$PROXY_LISTENER_PID" =~ ^[1-9][0-9]*$ ]] || return 1
+  if [[ -n "$PERF_LAST_PROXY_LISTENER_PID" && "$PROXY_LISTENER_PID" == "$PERF_LAST_PROXY_LISTENER_PID" ]]; then
+    echo 'proxy modes require a new listener PID; refusing to relabel the same listener' >&2
+    return 1
+  fi
+  kill -0 "$PROXY_LISTENER_PID" 2>/dev/null || { echo 'proxy listener PID is not live' >&2; return 1; }
+  listener_command="$(ps -p "$PROXY_LISTENER_PID" -o command=)" || return 1
+  [[ "$listener_command" =~ (^|[[:space:]/])kubevpn[[:space:]]+proxy-out([[:space:]]|$) ]] || {
+    echo 'proxy listener arguments do not prove kubevpn proxy-out' >&2
+    return 1
+  }
+  [[ ! "$listener_command" =~ [[:space:]]--egress= ]] || {
+    echo 'use the exact --egress argument so listener mode is unambiguous' >&2
+    return 1
+  }
+  if [[ "$expected_mode" == host-egress ]]; then
+    [[ " $listener_command " =~ [[:space:]]--egress([[:space:]]|$) ]] || {
+      echo 'host-egress listener arguments lack --egress' >&2
+      return 1
+    }
+  else
+    [[ ! " $listener_command " =~ [[:space:]]--egress([[:space:]]|$) ]] || {
+      echo 'cluster-connector listener unexpectedly has --egress' >&2
+      return 1
+    }
+  fi
+  PERF_CONFIRMED_PROXY_LABEL="$2"
+  PERF_CONFIRMED_PROXY_MODE="$expected_mode"
+  PERF_CONFIRMED_PROXY_COMMAND="$listener_command"
+  PERF_LAST_PROXY_LISTENER_PID="$PROXY_LISTENER_PID"
+}
 
-OBSERVED_TLS_STATE="$PROXY_HOST_TLS"
-OBSERVED_OBFUSCATION_STATE="$PROXY_HOST_OBFUSCATION"
-refresh_path_metadata proxy-host-egress "$SERVICE_URL" "$PROXY_URL"
-record_scenario_provenance proxy-host-egress
-SCENARIO=proxy-out TRANSPORT=host-egress RUNS=5 FLOWS=1 \
-EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-PROXY_URL="$PROXY_URL" TARGET_URL="$SERVICE_URL" \
-OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-host-egress-1.jsonl \
-  hack/perf/real-matrix.sh
+measure_proxy_cluster_connector() {
+  confirm_proxy_listener cluster-connector proxy-cluster-connector || return 1
+  OBSERVED_TLS_STATE="${PROXY_CLUSTER_TLS:-}"
+  OBSERVED_OBFUSCATION_STATE="${PROXY_CLUSTER_OBFUSCATION:-}"
+  refresh_path_metadata proxy-cluster-connector "$SERVICE_URL" "$PROXY_URL" || return 1
+  record_scenario_provenance proxy-cluster-connector || return 1
+  SCENARIO=proxy-out TRANSPORT=cluster-connector RUNS=5 FLOWS=1 \
+  EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+  PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+  PROXY_URL="$PROXY_URL" TARGET_URL="$SERVICE_URL" \
+  OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-cluster-connector-1.jsonl \
+    hack/perf/real-matrix.sh || return 1
+  validate_proxy_provenance proxy-cluster-connector cluster-connector "$PROXY_LISTENER_PID"
+}
+
+if [[ -z "${SERVICE_URL:-}" ]]; then
+  echo 'proxy-cluster-connector: NOT VERIFIED (Service target unavailable)'
+elif [[ -z "${PROXY_URL:-}" || -z "${PROXY_LISTENER_PID:-}" ]]; then
+  echo 'proxy-cluster-connector: NOT VERIFIED (cluster listener unavailable)'
+elif ! measure_proxy_cluster_connector; then
+  echo 'proxy-cluster-connector: NOT VERIFIED (confirmation, provenance, or measurement failed)'
+fi
+
+measure_proxy_host_egress() {
+  confirm_proxy_listener host-egress proxy-host-egress || return 1
+  OBSERVED_TLS_STATE="${PROXY_HOST_TLS:-}"
+  OBSERVED_OBFUSCATION_STATE="${PROXY_HOST_OBFUSCATION:-}"
+  refresh_path_metadata proxy-host-egress "$SERVICE_URL" "$PROXY_URL" || return 1
+  record_scenario_provenance proxy-host-egress || return 1
+  SCENARIO=proxy-out TRANSPORT=host-egress RUNS=5 FLOWS=1 \
+  EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+  PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+  PROXY_URL="$PROXY_URL" TARGET_URL="$SERVICE_URL" \
+  OUTPUT=docs/superpowers/specs/2026-12-12-real-proxy-out-host-egress-1.jsonl \
+    hack/perf/real-matrix.sh || return 1
+  validate_proxy_provenance proxy-host-egress host-egress "$PROXY_LISTENER_PID"
+}
+
+printf 'OPERATOR CHECKPOINT: activate host-egress with a different listener PID; enter the new PROXY_URL: '
+read -r PROXY_URL || PROXY_URL=''
+printf 'OPERATOR CHECKPOINT: enter the new live host-egress PROXY_LISTENER_PID: '
+read -r PROXY_LISTENER_PID || PROXY_LISTENER_PID=''
+if [[ -z "${SERVICE_URL:-}" ]]; then
+  echo 'proxy-host-egress: NOT VERIFIED (Service target unavailable)'
+elif [[ -z "$PROXY_URL" || -z "$PROXY_LISTENER_PID" ]]; then
+  echo 'proxy-host-egress: NOT VERIFIED (host-egress listener unavailable)'
+elif ! measure_proxy_host_egress; then
+  echo 'proxy-host-egress: NOT VERIFIED (checkpoint, provenance, or measurement failed)'
+fi
 ```
 
-Expected: each available mode produces five successful runs and is compared only with its own baseline. An unavailable listener remains `NOT VERIFIED`.
+Expected: each confirmed available mode produces five successful runs, followed by exact external-log validation. An unavailable or rejected listener leaves only that mode `NOT VERIFIED`; no result is accepted from a reused PID or arguments inconsistent with its mode.
 
 - [ ] **Step 5: Measure an already active SSH outer transport**
 
-The operator must establish and inspect the SSH data path before this step; no reconnect command belongs to the measurement runbook. Refresh rather than reusing port-forward metadata. If the SSH path is unavailable, record `ssh: NOT VERIFIED (SSH data path unavailable)` and skip the invocation.
+The operator must establish and inspect the SSH data path before this step and set `PERF_SSH_PATH_READY=yes`; no reconnect command belongs to the measurement runbook. Refresh rather than reusing port-forward metadata. SSH has no dependency on Pod, client B, or proxy-out availability, but it does require the Service target.
 
 ```bash
-OBSERVED_TLS_STATE="$SERVICE_SSH_TLS"
-OBSERVED_OBFUSCATION_STATE="$SERVICE_SSH_OBFUSCATION"
-refresh_path_metadata service-ssh "$SERVICE_URL"
-record_scenario_provenance service-ssh
-SCENARIO=cluster TRANSPORT=ssh RUNS=5 FLOWS=1 \
-EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
-PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
-TARGET_URL="$SERVICE_URL" \
-OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-ssh-1.jsonl \
-  hack/perf/real-matrix.sh
+measure_service_ssh() {
+  OBSERVED_TLS_STATE="${SERVICE_SSH_TLS:-}"
+  OBSERVED_OBFUSCATION_STATE="${SERVICE_SSH_OBFUSCATION:-}"
+  refresh_path_metadata service-ssh "$SERVICE_URL" || return 1
+  record_scenario_provenance service-ssh || return 1
+  SCENARIO=cluster TRANSPORT=ssh RUNS=5 FLOWS=1 \
+  EXPECTED_PAYLOAD_BYTES=67108864 CLUSTER_CONTEXT="$KUBE_CONTEXT" RTT_MS="$PERF_RTT_MS" \
+  PATH_LABEL="$PERF_PATH_LABEL" TLS="$PERF_TLS_STATE" OBFUSCATION="$PERF_OBFUSCATION_STATE" \
+  TARGET_URL="$SERVICE_URL" \
+  OUTPUT=docs/superpowers/specs/2026-12-12-real-cluster-ssh-1.jsonl \
+    hack/perf/real-matrix.sh
+}
+if [[ -z "${SERVICE_URL:-}" ]]; then
+  echo 'ssh: NOT VERIFIED (Service target unavailable)'
+elif [[ "${PERF_SSH_PATH_READY:-}" != yes ]]; then
+  echo 'ssh: NOT VERIFIED (SSH data path unavailable)'
+elif ! measure_service_ssh; then
+  echo 'ssh: NOT VERIFIED (SSH measurement failed)'
+fi
 ```
 
-Expected: five successful runs only when SSH credentials and a reachable, already active SSH data path are available. Port-forward output is never relabeled as SSH.
+Expected: five successful runs only when the operator confirms a reachable, already active SSH data path. Port-forward output is never relabeled as SSH; a missing SSH path does not affect earlier or later evidence validation.
 
 - [ ] **Step 6: Validate and commit only successfully generated real results**
 
-Set `PERF_EVIDENCE_BATCH` to a newline-delimited list of only the current batch's paths. Do not populate it from a glob: previously committed files may be included for schema validation, but only files byte-identical to their tracked `HEAD` blob are exempt from current-revision checks. Every new, deleted/recreated, or modified tracked file must match current `HEAD` in both checkout and measured-binary revisions. An empty batch skips validation and commits even if unrelated content is staged; a nonempty batch rejects unrelated staged paths.
+Set `PERF_EVIDENCE_BATCH` to a newline-delimited list of only the current batch's paths. Do not populate it from a glob: previously committed files may be included for schema validation, but only files byte-identical to their tracked `HEAD` blob are exempt from current-revision checks. Every new, deleted/recreated, or modified tracked file must match current `HEAD` in both checkout and operator-attested build revision. Before any new/modified proxy result is staged or committed, its external `PERF_PROVENANCE_LOG` record must contain the exact scenario/mode, live-observation marker, listener PID/arguments, operator confirmation, and matching attested identity; two proxy results in one batch must not share a listener PID. An empty batch skips validation and commits even if unrelated content is staged; a nonempty batch rejects unrelated staged paths.
 
 ```bash
 batch_paths=()
@@ -641,7 +869,10 @@ else
 python3 - "${batch_paths[@]}" <<'PY'
 import json
 import math
+import os
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import sys
 
@@ -691,10 +922,72 @@ def byte_identical_to_head(path):
     ).strip()
     return current_blob == head_blob
 
+def validate_proxy_provenance(path, label, mode, revision):
+    log_value = os.environ.get('PERF_PROVENANCE_LOG')
+    require(log_value, f'{path}: PERF_PROVENANCE_LOG is required for proxy evidence')
+    log_path = Path(log_value)
+    require(log_path.is_absolute() and log_path.is_file(), f'{path}: missing external provenance log')
+    require(
+        os.path.commonpath([str(log_path.resolve()), str(Path.cwd().resolve())])
+        != str(Path.cwd().resolve()),
+        f'{path}: provenance log must be outside the checkout',
+    )
+    records = []
+    current = {}
+    for line in log_path.read_text().splitlines():
+        if not line:
+            continue
+        require('=' in line, f'{path}: malformed provenance line')
+        key, value = line.split('=', 1)
+        if key == 'end_scenario':
+            require(current.get('scenario') == value, f'{path}: mismatched provenance record')
+            records.append(current)
+            current = {}
+        else:
+            require(key not in current or key == 'process_pid', f'{path}: duplicate {key}')
+            current[key] = value
+    require(not current, f'{path}: unterminated provenance record')
+    matching = [record for record in records if record.get('scenario') == label]
+    require(matching, f'{path}: missing external provenance for {label}')
+    record = matching[-1]
+    expected = {
+        'identity_basis': 'operator-attestation-not-cryptographic-runtime-verification',
+        'binary_sha256': r'[0-9a-f]{64}',
+        'checkout_revision': revision,
+        'binary_revision': revision,
+        'operator_confirmation': mode,
+        'listener_mode': mode,
+        'listener_observed_live': 'true',
+    }
+    for key, value in expected.items():
+        if key == 'binary_sha256':
+            require(re.fullmatch(value, record.get(key, '')) is not None, f'{path}: invalid {key}')
+        else:
+            require(record.get(key) == value, f'{path}: invalid {key}')
+    for key in ('build_provenance_log', 'cli_version', 'user_daemon_version', 'root_daemon_version'):
+        require(record.get(key), f'{path}: missing {key}')
+    require(record['cli_version'] == record['user_daemon_version'] == record['root_daemon_version'], f'{path}: daemon versions differ')
+    listener_pid = record.get('listener_pid', '')
+    require(re.fullmatch(r'[1-9][0-9]*', listener_pid) is not None, f'{path}: missing listener PID')
+    arguments = shlex.split(record.get('listener_command', ''))
+    require('proxy-out' in arguments, f'{path}: listener is not proxy-out')
+    proxy_index = arguments.index('proxy-out')
+    require(
+        proxy_index > 0 and os.path.basename(arguments[proxy_index - 1]) == 'kubevpn',
+        f'{path}: listener executable is not kubevpn',
+    )
+    require(
+        ('--egress' in arguments) == (mode == 'host-egress'),
+        f'{path}: listener arguments do not prove {mode}',
+    )
+    print(f'{path}: external {mode} listener provenance: PASS (operator attestation)')
+    return listener_pid
+
 paths = [Path(value) for value in sys.argv[1:]]
 require(paths, 'the current evidence batch must not be empty')
 require(len(set(paths)) == len(paths), 'duplicate evidence path in current batch')
 revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+proxy_listener_pids = {}
 for path in paths:
     require(not path.is_absolute() and '..' not in path.parts, (str(path), 'unsafe path'))
     require(path.parent == Path('docs/superpowers/specs'), (str(path), 'unexpected directory'))
@@ -702,6 +995,11 @@ for path in paths:
     require(path.name in expected_by_name, (str(path), 'missing scenario expectations'))
     requires_current_revision = not byte_identical_to_head(path)
     scenario, transport, flows, path_label = expected_by_name[path.name]
+    if scenario == 'proxy-out' and requires_current_revision:
+        listener_pid = validate_proxy_provenance(path, path_label, transport, revision)
+        for other_path, other_pid in proxy_listener_pids.items():
+            require(listener_pid != other_pid, f'{path}: same listener PID as {other_path}')
+        proxy_listener_pids[path] = listener_pid
     rows = [
         json.loads(line, parse_constant=reject_json_constant)
         for line in path.read_text().splitlines()
@@ -763,7 +1061,7 @@ fi
 fi
 ```
 
-Expected: only complete five-run files in the explicit current batch with sequential run numbers, scenario-specific path labels, 64 MiB per-flow payloads, finite numeric metadata, exact sanitized commands, and elapsed-wall-time aggregate throughput are committed. New, deleted/recreated, and modified tracked files must match current `HEAD` in both checkout and measured-binary revisions; only tracked files byte-identical to their `HEAD` blob receive the historical stale-revision exemption, with the same schema/scenario checks in both cases. Empty batches skip commits based only on the batch list, unrelated staged paths reject nonempty batches, and unknown filenames are rejected. Unavailable scenarios remain not verified instead of creating empty evidence.
+Expected: only complete five-run files in the explicit current batch with sequential run numbers, scenario-specific path labels, 64 MiB per-flow payloads, finite numeric metadata, exact sanitized commands, and elapsed-wall-time aggregate throughput are committed. New, deleted/recreated, and modified tracked files must match current `HEAD` in both checkout and operator-attested build revisions; only tracked files byte-identical to their `HEAD` blob receive the historical stale-revision exemption, with the same schema/scenario checks in both cases. New/modified proxy results additionally require validated external listener records and distinct PIDs within the batch. Empty batches skip commits based only on the batch list, unrelated staged paths reject nonempty batches, and unknown filenames are rejected. Unavailable scenarios remain not verified instead of creating empty evidence. Runtime daemon revisions remain operator attestations, not cryptographic identities.
 
 ---
 
@@ -840,7 +1138,10 @@ changed = {path for path in subprocess.check_output(
 untracked = {path for path in subprocess.check_output(
     ['git', 'ls-files', '--others', '--exclude-standard'], text=True,
 ).splitlines() if path}
-unexpected = sorted((changed | untracked) - allowed)
+ignored_untracked = {path for path in subprocess.check_output(
+    ['git', 'ls-files', '--others', '--ignored', '--exclude-standard'], text=True,
+).splitlines() if path}
+unexpected = sorted((changed | untracked | ignored_untracked) - allowed)
 if unexpected:
     print(f'unauthorized paths in measurement branch: {unexpected}', file=sys.stderr)
     raise SystemExit(1)
@@ -853,7 +1154,7 @@ git status --short
 git diff --name-only f8ec08787
 ```
 
-Expected: no whitespace errors; only this implementation plan, benchmark, runner, performance evidence, the seven planned real JSONL paths, and the separately authorized `pkg/localproxy/socks5.go`, `pkg/localproxy/httpconnect.go`, and `docs/21-local-proxy.md` cancellation changes appear. Every other tracked or untracked production source, `cmd/`, tunnel, generated protobuf, and generated Syncthing asset change is rejected. The shell exits nonzero on validation failure even when the caller did not enable `errexit`.
+Expected: no whitespace errors; only this implementation plan, benchmark, runner, performance evidence, the seven planned real JSONL paths, and the separately authorized `pkg/localproxy/socks5.go`, `pkg/localproxy/httpconnect.go`, and `docs/21-local-proxy.md` cancellation changes appear. Every other tracked, ordinary untracked, or ignored untracked production source, `cmd/`, tunnel, generated protobuf, and generated Syncthing asset change is rejected; the ignored query is exactly `git ls-files --others --ignored --exclude-standard`. The shell exits nonzero on validation failure even when the caller did not enable `errexit`.
 
 - [ ] **Step 4: Deliver the evidence decision**
 

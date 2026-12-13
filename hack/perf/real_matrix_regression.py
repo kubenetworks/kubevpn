@@ -159,7 +159,8 @@ class RealMatrixRegressionTest(unittest.TestCase):
             'FAKE_CURL_RECORD_DIR', 'FAKE_CURL_SLEEP', 'FAKE_CURL_SECONDS',
             'FAKE_CURL_BYTES', 'FAKE_CURL_IGNORE_SIGTERM', 'PYTHONPATH',
             'MATRIX_WORKER_RECORD', 'REAL_PYTHON3', 'MATRIX_BASH_LAUNCH_WINDOW',
-            'UNREGISTERED_CURL_PID', 'BASH_ENV',
+            'UNREGISTERED_CURL_PID', 'BASH_ENV', 'MATRIX_DELAY_BEFORE_PYTHON_HANDLERS',
+            'MATRIX_EARLY_SIGNAL_READY',
         ):
             env.pop(name, None)
         env.update({
@@ -577,6 +578,103 @@ class RealMatrixRegressionTest(unittest.TestCase):
                 process.kill()
                 process.wait()
 
+    def test_early_sigint_before_python_handlers_is_retried_and_reaped(self):
+        self.install_fake_curl()
+        ready = self.root / 'early-sigint-ready'
+        worker_record = self.root / 'python-worker.pid'
+        injection = self.root / 'early-signal-injection'
+        injection.mkdir()
+        (injection / 'sitecustomize.py').write_text(textwrap.dedent('''\
+            import os
+            from pathlib import Path
+            import sys
+            import time
+            if len(sys.argv) == 4 and sys.argv[0] == '-' and os.environ.get('MATRIX_DELAY_BEFORE_PYTHON_HANDLERS'):
+                Path(os.environ['MATRIX_EARLY_SIGNAL_READY']).write_text(str(os.getpid()))
+                Path(os.environ['MATRIX_WORKER_RECORD']).write_text(str(os.getpid()))
+                time.sleep(float(os.environ['MATRIX_DELAY_BEFORE_PYTHON_HANDLERS']))
+        '''))
+        output = self.root / 'early-sigint.jsonl'
+        env = self.environment(
+            output, FAKE_CURL_SLEEP=30, PYTHONPATH=injection,
+            MATRIX_DELAY_BEFORE_PYTHON_HANDLERS='0.4',
+            MATRIX_EARLY_SIGNAL_READY=ready, MATRIX_WORKER_RECORD=worker_record,
+        )
+        process = subprocess.Popen(
+            [str(RUNNER)], cwd=REPO, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and time.monotonic() < deadline:
+                if process.poll() is not None:
+                    self.fail(f'runner exited before early SIGINT: {process.returncode}')
+                time.sleep(0.01)
+            self.assertTrue(ready.exists(), 'Python handler delay was not reached')
+            os.kill(process.pid, signal.SIGINT)
+            started = time.monotonic()
+            deadline = started + 4
+            while process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if process.poll() is None:
+                self.fail('early SIGINT was lost; runner remained stuck in wait')
+            returncode = process.returncode
+            self.assertLess(time.monotonic() - started, 3)
+            self.assertNotEqual(returncode, 0)
+            self.assert_pid_gone(int(worker_record.read_text()))
+            self.assertEqual(output.read_text(), '')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    def test_bash_sigint_escalates_to_kill_for_ignoring_worker_and_child(self):
+        worker_record = self.root / 'python-worker.pid'
+        child_record = self.root / 'ignoring-curl.pid'
+        worker = self.fakebin / 'python3'
+        worker.write_text(textwrap.dedent('''\
+            #!/usr/bin/env bash
+            if [[ "${1:-}" == '-' && "$#" == 4 ]]; then
+              exec "$REAL_PYTHON3" -c \
+                'import os, signal, subprocess; from pathlib import Path; signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_IGN); child = subprocess.Popen(["sleep", "30"]); Path(os.environ["MATRIX_WORKER_RECORD"]).write_text(str(os.getpid())); Path(os.environ["UNREGISTERED_CURL_PID"]).write_text(str(child.pid)); signal.pause()'
+            fi
+            exec "$REAL_PYTHON3" "$@"
+        '''))
+        worker.chmod(0o755)
+        output = self.root / 'ignoring-worker.jsonl'
+        env = self.environment(
+            output, MATRIX_WORKER_RECORD=worker_record, UNREGISTERED_CURL_PID=child_record,
+            REAL_PYTHON3=shutil.which('python3'),
+        )
+        process = subprocess.Popen(
+            [str(RUNNER)], cwd=REPO, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while (not worker_record.exists() or not child_record.exists()) and time.monotonic() < deadline:
+                if process.poll() is not None:
+                    self.fail(f'runner exited before ignoring worker was ready: {process.returncode}')
+                time.sleep(0.01)
+            self.assertTrue(child_record.exists(), 'ignoring direct child was not launched')
+            os.kill(process.pid, signal.SIGINT)
+            started = time.monotonic()
+            deadline = started + 6
+            while process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if process.poll() is None:
+                self.fail('Bash did not escalate an ignored SIGINT to SIGKILL')
+            returncode = process.returncode
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertNotEqual(returncode, 0)
+            self.assert_pid_gone(int(worker_record.read_text()))
+            self.assert_pid_gone(int(child_record.read_text()))
+            self.assertEqual(output.read_text(), '')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
     def test_sigterm_between_popen_and_registration_uses_bounded_cleanup(self):
         self.install_fake_curl()
         record_dir = self.root / 'curl-records'
@@ -697,6 +795,31 @@ class RealEvidenceCommitRegressionTest(unittest.TestCase):
             rows.append(row)
         return rows
 
+    def proxy_provenance(self, label, mode, revision, pid='4101', command=None):
+        if command is None:
+            command = f'/tmp/kubevpn proxy-out --listen-socks 127.0.0.1:1080' + (
+                ' --egress' if mode == 'host-egress' else ''
+            )
+        return textwrap.dedent(f'''\
+            scenario={label}
+            recorded_at_utc=2026-12-13T00:00:00Z
+            identity_basis=operator-attestation-not-cryptographic-runtime-verification
+            build_provenance_log=/tmp/build-provenance.log
+            binary=./bin/kubevpn
+            binary_sha256={'a' * 64}
+            checkout_revision={revision}
+            binary_revision={revision}
+            cli_version=v2.test
+            user_daemon_version=v2.test
+            root_daemon_version=v2.test
+            operator_confirmation={mode}
+            listener_pid={pid}
+            listener_mode={mode}
+            listener_observed_live=true
+            listener_command={command}
+            end_scenario={label}
+        ''')
+
     def run_step(self, batch=(), extra_env=None):
         env = os.environ.copy()
         env['PATH'] = str(self.fakebin) + os.pathsep + env['PATH']
@@ -746,7 +869,14 @@ class RealEvidenceCommitRegressionTest(unittest.TestCase):
         self.assertNotEqual(current, historical_revision)
         incremental = '2026-12-12-real-proxy-out-host-egress-1.jsonl'
         self.write_evidence(incremental, self.complete_rows(incremental, current))
-        result = self.run_step(batch=[historical, incremental])
+        provenance = self.root / 'provenance.log'
+        provenance.write_text(self.proxy_provenance(
+            'proxy-host-egress', 'host-egress', current,
+        ))
+        result = self.run_step(
+            batch=[historical, incremental],
+            extra_env={'PERF_PROVENANCE_LOG': str(provenance)},
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         committed = self.git('show', '--stat', '--oneline', 'HEAD')
         self.assertIn(incremental, committed)
@@ -823,6 +953,171 @@ class RealEvidenceCommitRegressionTest(unittest.TestCase):
                     self.write_evidence(name, self.complete_rows(name, self.head(), **overrides))
                 result = self.run_step(batch=[name])
                 self.assertNotEqual(result.returncode, 0)
+    def test_proxy_commit_requires_external_listener_provenance(self):
+        name = '2026-12-12-real-proxy-out-host-egress-1.jsonl'
+        self.write_evidence(name, self.complete_rows(name, self.head()))
+        before = self.head()
+        result = self.run_step(batch=[name])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('PERF_PROVENANCE_LOG', result.stdout + result.stderr)
+        self.assertEqual(self.head(), before)
+
+    def test_proxy_commit_rejects_missing_or_relabelled_listener_provenance(self):
+        name = '2026-12-12-real-proxy-out-host-egress-1.jsonl'
+        for label, mutate in (
+            ('missing-pid', lambda text: text.replace('listener_pid=4101\n', '')),
+            ('relabelled-mode', lambda text: text.replace('listener_mode=host-egress', 'listener_mode=cluster-connector')),
+            ('missing-egress-argument', lambda text: text.replace(' --egress\n', '\n')),
+            ('same-pid-relabelled', lambda text: text.replace(
+                'listener_command=/tmp/kubevpn proxy-out --listen-socks 127.0.0.1:1080 --egress',
+                'listener_command=/tmp/kubevpn proxy-out --listen-socks 127.0.0.1:1080',
+            )),
+        ):
+            with self.subTest(label=label):
+                self.write_evidence(name, self.complete_rows(name, self.head()))
+                provenance = self.root / f'{label}.log'
+                provenance.write_text(mutate(self.proxy_provenance(
+                    'proxy-host-egress', 'host-egress', self.head(),
+                )))
+                before = self.head()
+                result = self.run_step(
+                    batch=[name], extra_env={'PERF_PROVENANCE_LOG': str(provenance)},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.head(), before)
+
+    def test_proxy_commit_accepts_exact_live_listener_attestation_record(self):
+        name = '2026-12-12-real-proxy-out-host-egress-1.jsonl'
+        self.write_evidence(name, self.complete_rows(name, self.head()))
+        provenance = self.root / 'valid-proxy.log'
+        provenance.write_text(self.proxy_provenance(
+            'proxy-host-egress', 'host-egress', self.head(),
+        ))
+        before = self.head()
+        result = self.run_step(
+            batch=[name], extra_env={'PERF_PROVENANCE_LOG': str(provenance)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.head(), before)
+
+
+class Task5PrerequisiteExecutionRegressionTest(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory(prefix='task5-prerequisite-test-')
+        self.root = Path(self.tempdir.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        self.git('init', '-q')
+        self.git('config', 'user.email', 'perf-test@example.invalid')
+        self.git('config', 'user.name', 'Performance Test')
+        (self.repo / '.gitignore').write_text('bin/\n')
+        self.binary = self.repo / 'bin/kubevpn'
+        self.binary.parent.mkdir()
+        self.binary.write_text(textwrap.dedent('''\
+            #!/usr/bin/env bash
+            touch "$PWD/version-was-executed"
+            printf '    Version: v2.test\\n    Daemon: v2.test\\n    Git commit: %s\\n' "$(git rev-parse HEAD)"
+        '''))
+        self.binary.chmod(0o755)
+        (self.repo / 'README').write_text('measurement test\n')
+        self.git('add', '.gitignore', 'README')
+        self.git('commit', '-qm', 'initial')
+        self.build_log = self.root / 'build-provenance.log'
+        self.provenance_log = self.root / 'scenario-provenance.log'
+        self.script = extract_task_bash_step(5, 1)
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def git(self, *args):
+        return subprocess.run(
+            ['git', *args], cwd=self.repo, check=True, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ).stdout.strip()
+
+    def write_build_log(self, **overrides):
+        revision = self.git('rev-parse', 'HEAD')
+        digest = subprocess.check_output(['shasum', '-a', '256', str(self.binary)], text=True).split()[0]
+        values = {
+            'format': 'kubevpn-build-operator-attestation-v1',
+            'attestation': 'operator-supplied-not-cryptographically-verified',
+            'built_at_utc': '2026-12-13T00:00:00Z',
+            'build_checkout_revision': revision,
+            'build_source_status_porcelain': 'empty',
+            'build_source_diff': 'empty',
+            'build_source_diff_cached': 'empty',
+            'build_source_untracked_files': 'empty',
+            'build_source_ignored_go_files': 'empty',
+            'build_binary_path': str(self.binary),
+            'build_binary_sha256': digest,
+            'build_binary_revision': revision,
+            'build_cli_version': 'v2.test',
+        }
+        values.update(overrides)
+        self.build_log.write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
+
+    def run_prerequisites(self, extra_script='', process_pids='101,102', **build_overrides):
+        self.write_build_log(**build_overrides)
+        env = os.environ.copy()
+        for name in ('SERVICE_URL', 'POD_URL', 'CLIENT_B_PAYLOAD_URL', 'PROXY_URL'):
+            env.pop(name, None)
+        env.update({
+            'SERVICE_URL': 'http://service.invalid/payload',
+            'POD_URL': 'http://pod.invalid/payload',
+            'KUBE_CONTEXT': 'context.test',
+            'PERF_KUBEVPN_PROCESS_PIDS': process_pids,
+            'PERF_PROVENANCE_LOG': str(self.provenance_log),
+            'PERF_BUILD_PROVENANCE_LOG': str(self.build_log),
+            'PERF_KUBEVPN_VERSION': 'v2.test',
+            'PERF_USER_DAEMON_VERSION': 'v2.test',
+            'PERF_ROOT_DAEMON_VERSION': 'v2.test',
+            'PERF_KUBEVPN_REVISION': self.git('rev-parse', 'HEAD'),
+        })
+        return subprocess.run(
+            ['bash', '-euo', 'pipefail', '-c', self.script + '\n' + extra_script], cwd=self.repo, env=env,
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+        )
+
+    def test_operator_build_attestation_replaces_binary_version_execution(self):
+        result = self.run_prerequisites()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.repo / 'version-was-executed').exists())
+
+    def test_build_time_ignored_go_attestation_is_mandatory_even_when_source_is_restored(self):
+        result = self.run_prerequisites(build_source_ignored_go_files='pkg/ignored.go')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ignored', result.stdout + result.stderr)
+
+    def test_build_time_binary_sha_and_revision_must_match_measured_binary(self):
+        for label, overrides in (
+            ('sha', {'build_binary_sha256': '0' * 64}),
+            ('revision', {'build_binary_revision': '0' * 40}),
+        ):
+            with self.subTest(label=label):
+                result = self.run_prerequisites(**overrides)
+                self.assertNotEqual(result.returncode, 0)
+    def test_scenario_provenance_rejects_binary_or_head_mutation_inside_conditional_caller(self):
+        listeners = [subprocess.Popen(['sleep', '30']) for _ in range(2)]
+        for listener in listeners:
+            self.addCleanup(listener.wait)
+            self.addCleanup(listener.kill)
+        for label, mutation in (
+            ('binary-sha', "printf '\\n# mutated after build attestation\\n' >>\"$PERF_MEASURED_BINARY\""),
+            ('head-revision', "git commit --allow-empty -qm 'move HEAD after attestation'"),
+        ):
+            with self.subTest(label=label):
+                self.provenance_log.unlink(missing_ok=True)
+                result = self.run_prerequisites(
+                    process_pids=','.join(str(listener.pid) for listener in listeners),
+                    extra_script=(
+                        mutation + "\nif ! record_scenario_provenance stability-test; then exit 1; fi\n"
+                    ),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(
+                    'end_scenario=stability-test',
+                    self.provenance_log.read_text() if self.provenance_log.exists() else '',
+                )
 
 
 class Task5RealScenarioRegressionTest(unittest.TestCase):
@@ -830,7 +1125,7 @@ class Task5RealScenarioRegressionTest(unittest.TestCase):
         self.task5 = PLAN.read_text().split('### Task 5:', 1)[1].split('### Task 6:', 1)[0]
         self.scenarios = self.task5.split('- [ ] **Step 2:', 1)[1].split('- [ ] **Step 6:', 1)[0]
 
-    def test_clean_checkout_and_binary_identity_are_explicit_prerequisites(self):
+    def test_clean_checkout_and_operator_attested_build_identity_are_prerequisites(self):
         for required in (
             'git status --porcelain --untracked-files=all',
             "git ls-files --others --ignored --exclude-standard -- '*.go'",
@@ -838,12 +1133,24 @@ class Task5RealScenarioRegressionTest(unittest.TestCase):
             'PERF_CHECKOUT_REVISION',
             'PERF_KUBEVPN_PROCESS_PIDS',
             'PERF_PROVENANCE_LOG',
+            'PERF_BUILD_PROVENANCE_LOG',
+            'PERF_USER_DAEMON_VERSION',
+            'PERF_ROOT_DAEMON_VERSION',
+            'build_source_ignored_go_files',
+            'build_binary_sha256',
+            'build_binary_revision',
+            'operator-attestation',
             'ps -p',
             'shasum -a 256',
         ):
             self.assertIn(required, self.task5)
-        self.assertNotIn('make kubevpn', self.task5)
-        self.assertNotIn('kubevpn quit', self.task5)
+        for forbidden in (
+            'make kubevpn', 'kubevpn quit', 'kubevpn version', 'PERF_VERSION_OUTPUT',
+            '"$PERF_MEASURED_BINARY" version',
+        ):
+            self.assertNotIn(forbidden, self.task5)
+        self.assertIn('not cryptographically verified', self.task5)
+        self.assertIn('restored-source', self.task5)
 
     def test_all_seven_real_scenarios_record_process_evidence_before_running(self):
         expected_outputs = {
@@ -857,8 +1164,8 @@ class Task5RealScenarioRegressionTest(unittest.TestCase):
         }
         outputs = set(re.findall(r'OUTPUT=docs/superpowers/specs/([^\s]+)', self.scenarios))
         self.assertEqual(outputs, expected_outputs)
-        self.assertEqual(len(re.findall(r'^\s+hack/perf/real-matrix\.sh$', self.scenarios, re.MULTILINE)), 7)
-        provenance_calls = re.findall(r'^record_scenario_provenance\s+\S+', self.scenarios, re.MULTILINE)
+        self.assertEqual(len(re.findall(r'^\s+hack/perf/real-matrix\.sh(?: \|\| return 1)?$', self.scenarios, re.MULTILINE)), 7)
+        provenance_calls = re.findall(r'^\s*record_scenario_provenance\s+\S+', self.scenarios, re.MULTILINE)
         self.assertEqual(len(provenance_calls), 7)
         for assignment in (
             'RUNS=5', 'EXPECTED_PAYLOAD_BYTES=67108864', 'CLUSTER_CONTEXT="$KUBE_CONTEXT"',
@@ -866,6 +1173,147 @@ class Task5RealScenarioRegressionTest(unittest.TestCase):
             'TLS="$PERF_TLS_STATE"', 'OBFUSCATION="$PERF_OBFUSCATION_STATE"',
         ):
             self.assertEqual(self.scenarios.count(assignment), 7, assignment)
+
+    def run_scenario_steps(self, steps, extra_env=None, input_text='', fake_ps_commands=None):
+        tempdir = tempfile.TemporaryDirectory(prefix='task5-scenario-test-')
+        self.addCleanup(tempdir.cleanup)
+        root = Path(tempdir.name)
+        runner = root / 'hack/perf/real-matrix.sh'
+        runner.parent.mkdir(parents=True)
+        runner.write_text(textwrap.dedent('''\
+            #!/usr/bin/env bash
+            printf '%s|%s|%s\\n' "$SCENARIO" "$TRANSPORT" "$PATH_LABEL" >>"$RUNNER_CALLS"
+        '''))
+        runner.chmod(0o755)
+        calls = root / 'calls'
+        prefix = textwrap.dedent('''\
+            refresh_path_metadata() {
+              PERF_PATH_LABEL="$1"
+              PERF_RTT_MS=1
+              PERF_TLS_STATE="$OBSERVED_TLS_STATE"
+              PERF_OBFUSCATION_STATE="$OBSERVED_OBFUSCATION_STATE"
+              unset OBSERVED_TLS_STATE OBSERVED_OBFUSCATION_STATE
+            }
+            record_scenario_provenance() { :; }
+            validate_proxy_provenance() { :; }
+        ''')
+        script = prefix + '\n' + '\n'.join(
+            extract_task_bash_step(5, step) for step in steps
+        ) + '\nprintf \'later-scenarios-reached\\n\'\n'
+        env = os.environ.copy()
+        if fake_ps_commands is not None:
+            fakebin = root / 'bin'
+            fakebin.mkdir()
+            ps = fakebin / 'ps'
+            ps.write_text(textwrap.dedent('''\
+                #!/usr/bin/env bash
+                count=0
+                if [[ -f "$FAKE_PS_COUNT" ]]; then read -r count <"$FAKE_PS_COUNT"; fi
+                count=$((count + 1))
+                printf '%s\\n' "$count" >"$FAKE_PS_COUNT"
+                if ((count == 1)); then printf '%s\\n' "$FAKE_PS_FIRST"; else printf '%s\\n' "$FAKE_PS_SECOND"; fi
+            '''))
+            ps.chmod(0o755)
+            env['PATH'] = str(fakebin) + os.pathsep + env['PATH']
+            env['FAKE_PS_COUNT'] = str(root / 'ps-count')
+            env['FAKE_PS_FIRST'], env['FAKE_PS_SECOND'] = fake_ps_commands
+        for name in (
+            'SERVICE_URL', 'POD_URL', 'CLIENT_B_PAYLOAD_URL', 'PROXY_URL',
+            'PROXY_LISTENER_PID', 'PERF_SSH_PATH_READY',
+        ):
+            env.pop(name, None)
+        env.update({'KUBE_CONTEXT': 'context.test', 'RUNNER_CALLS': str(calls)})
+        if extra_env:
+            env.update(extra_env)
+        result = subprocess.run(
+            ['bash', '-euo', 'pipefail', '-c', script], cwd=root, env=env,
+            input=input_text, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+        )
+        return result, calls
+
+    def test_missing_targets_skip_only_their_own_scenarios(self):
+        result, calls = self.run_scenario_steps([2, 3, 4, 5])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('later-scenarios-reached', result.stdout)
+        for scenario in ('service', 'pod', 'crossclient', 'proxy', 'ssh'):
+            self.assertIn(scenario, result.stdout.lower())
+        self.assertFalse(calls.exists() and calls.read_text())
+
+    def test_pod_runs_and_later_steps_survive_unset_client_b(self):
+        result, calls = self.run_scenario_steps([3, 4, 5], {
+            'POD_URL': 'http://pod.invalid/payload',
+            'POD_PORT_FORWARD_TLS': 'enabled',
+            'POD_PORT_FORWARD_OBFUSCATION': 'disabled',
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('later-scenarios-reached', result.stdout)
+        self.assertIn('crossclient: NOT VERIFIED', result.stdout)
+        self.assertEqual(
+            calls.read_text().splitlines(),
+            ['cluster|port-forward|pod-port-forward'],
+        )
+
+    def test_proxy_modes_require_checkpoint_distinct_live_pid_and_mode_arguments(self):
+        proxy_step = self.task5.split('- [ ] **Step 4:', 1)[1].split('- [ ] **Step 5:', 1)[0]
+        for required in (
+            'OPERATOR CHECKPOINT', 'operator_confirmation', 'listener_observed_live',
+            'PROXY_LISTENER_PID', 'kill -0', 'ps -p', 'proxy-out', '--egress',
+            'PERF_LAST_PROXY_LISTENER_PID',
+        ):
+            self.assertIn(required, proxy_step + self.task5.split('- [ ] **Step 1:', 1)[1].split('- [ ] **Step 2:', 1)[0])
+        self.assertIn('read -r', proxy_step)
+        self.assertIn('validate_proxy_provenance', proxy_step)
+        self.assertNotEqual(
+            proxy_step.find('proxy-cluster-connector'),
+            proxy_step.find('proxy-host-egress'),
+        )
+
+    def test_proxy_checkpoint_accepts_distinct_live_mode_proven_listeners(self):
+        listeners = [subprocess.Popen(['sleep', '30']) for _ in range(2)]
+        for listener in listeners:
+            self.addCleanup(listener.wait)
+            self.addCleanup(listener.kill)
+        result, calls = self.run_scenario_steps([4], {
+            'SERVICE_URL': 'http://service.invalid/payload',
+            'PROXY_URL': 'http://proxy.invalid:1080',
+            'PROXY_LISTENER_PID': str(listeners[0].pid),
+            'PROXY_CLUSTER_TLS': 'enabled', 'PROXY_CLUSTER_OBFUSCATION': 'disabled',
+            'PROXY_HOST_TLS': 'disabled', 'PROXY_HOST_OBFUSCATION': 'disabled',
+        }, input_text=(
+            f'cluster-connector\nhttp://proxy.invalid:1081\n{listeners[1].pid}\nhost-egress\n'
+        ), fake_ps_commands=(
+            '/tmp/kubevpn proxy-out --listen-socks 127.0.0.1:1080',
+            '/tmp/kubevpn proxy-out --listen-socks 127.0.0.1:1081 --egress',
+        ))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls.read_text().splitlines(), [
+            'proxy-out|cluster-connector|proxy-cluster-connector',
+            'proxy-out|host-egress|proxy-host-egress',
+        ])
+
+    def test_proxy_checkpoint_rejects_same_pid_relabelled_as_host_egress(self):
+        listener = subprocess.Popen(['sleep', '30'])
+        self.addCleanup(listener.wait)
+        self.addCleanup(listener.kill)
+        result, calls = self.run_scenario_steps([4], {
+            'SERVICE_URL': 'http://service.invalid/payload',
+            'PROXY_URL': 'http://proxy.invalid:1080',
+            'PROXY_LISTENER_PID': str(listener.pid),
+            'PROXY_CLUSTER_TLS': 'enabled', 'PROXY_CLUSTER_OBFUSCATION': 'disabled',
+            'PROXY_HOST_TLS': 'disabled', 'PROXY_HOST_OBFUSCATION': 'disabled',
+        }, input_text=(
+            f'cluster-connector\nhttp://proxy.invalid:1080\n{listener.pid}\nhost-egress\n'
+        ), fake_ps_commands=(
+            '/tmp/kubevpn proxy-out --listen-socks 127.0.0.1:1080',
+            '/tmp/kubevpn proxy-out --listen-socks 127.0.0.1:1080 --egress',
+        ))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('refusing to relabel the same listener', result.stderr)
+        self.assertIn('proxy-host-egress: NOT VERIFIED', result.stdout)
+        self.assertEqual(
+            calls.read_text().splitlines(),
+            ['proxy-out|cluster-connector|proxy-cluster-connector'],
+        )
 
     def test_no_daemon_cluster_or_listener_lifecycle_automation_remains(self):
         for forbidden in (
@@ -911,7 +1359,9 @@ class Task6ScopeRegressionTest(unittest.TestCase):
             import sys
             if '--name-only' in sys.argv:
                 print(os.environ.get('CHANGED_PATHS', ''))
-            if '--others' in sys.argv:
+            if '--others' in sys.argv and '--ignored' in sys.argv:
+                print(os.environ.get('IGNORED_UNTRACKED_PATHS', ''))
+            elif '--others' in sys.argv:
                 print(os.environ.get('UNTRACKED_PATHS', ''))
             sys.exit(0)
         '''))
@@ -921,11 +1371,12 @@ class Task6ScopeRegressionTest(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
-    def run_scope(self, changed_paths, untracked_paths=(), errexit=True):
+    def run_scope(self, changed_paths, untracked_paths=(), ignored_paths=(), errexit=True):
         env = os.environ.copy()
         env['PATH'] = str(self.fakebin) + os.pathsep + env['PATH']
         env['CHANGED_PATHS'] = '\n'.join(changed_paths)
         env['UNTRACKED_PATHS'] = '\n'.join(untracked_paths)
+        env['IGNORED_UNTRACKED_PATHS'] = '\n'.join(ignored_paths)
         flags = '-euo' if errexit else '-uo'
         return subprocess.run(
             ['bash', flags, 'pipefail', '-c', self.script], cwd=self.root, env=env,
@@ -957,6 +1408,12 @@ class Task6ScopeRegressionTest(unittest.TestCase):
     def test_untracked_unauthorized_path_is_rejected(self):
         path = 'cmd/kubevpn/cmds/untracked.go'
         result = self.run_scope([], untracked_paths=[path])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(path, result.stdout + result.stderr)
+
+    def test_ignored_untracked_unauthorized_path_is_rejected(self):
+        path = 'pkg/tunnel/ignored-unauthorized.go'
+        result = self.run_scope([], ignored_paths=[path])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(path, result.stdout + result.stderr)
 
