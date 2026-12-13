@@ -84,6 +84,12 @@ func LocalTCPForwarder(ctx context.Context, s *stack.Stack) func(stack.Transport
 // workloads won't hit it, without the unbounded memory exposure of the previous 100000.
 const tcpForwarderMaxInFlight = 8192
 
+const netstackCopyBufferSize = 64 * 1024
+
+var netstackCopyPool = sync.Pool{New: func() any {
+	return make([]byte, netstackCopyBufferSize)
+}}
+
 func newTCPForwarder(ctx context.Context, s *stack.Stack, resolve tcpAddrResolver, local bool) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
 	// role distinguishes the two forwarders in the logs: "local" is the reverse path
 	// (envoy/cluster -> this machine's 127.0.0.1 dev service), "cluster" is the forward
@@ -141,15 +147,15 @@ func newTCPForwarder(ctx context.Context, s *stack.Stack, resolve tcpAddrResolve
 		defer remote.Close()
 		errChan := make(chan error, 2)
 		go func() {
-			buf := config.LPool.Get().([]byte)[:]
-			defer config.LPool.Put(buf[:])
+			buf := netstackCopyPool.Get().([]byte)
+			defer netstackCopyPool.Put(buf)
 			written, err2 := io.CopyBuffer(remote, conn, buf)
 			plog.G(ctx).Debugf("[Gvisor-TCP][%s] Wrote %d bytes to %s", role, written, target)
 			errChan <- err2
 		}()
 		go func() {
-			buf := config.LPool.Get().([]byte)[:]
-			defer config.LPool.Put(buf[:])
+			buf := netstackCopyPool.Get().([]byte)
+			defer netstackCopyPool.Put(buf)
 			written, err2 := io.CopyBuffer(conn, remote, buf)
 			plog.G(ctx).Debugf("[Gvisor-TCP][%s] Read %d bytes from %s", role, written, target)
 			errChan <- err2
