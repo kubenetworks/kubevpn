@@ -61,7 +61,7 @@ Standard HTTP CONNECT proxy (RFC 7231):
 
 `relayConns(left, right)` — bidirectional `io.Copy` between two `net.Conn`s with `CloseWrite` on TCP connections for clean shutdown.
 
-Each SOCKS5 and HTTP CONNECT handler registers a `context.AfterFunc` callback for the accepted client connection on entry and for the destination connection after `Connector.Connect` succeeds. Context cancellation closes both active connections, unblocking both relay copy workers. Each callback is stopped when its handler returns; the existing deferred closes, protocol handshakes/replies, and TCP half-close behavior remain unchanged. `TestProxyOutRelayCancellationStopsWorkers` covers both protocols by canceling an active proxy and requiring its destination connection and relay workers to terminate.
+Each SOCKS5 and HTTP CONNECT handler registers a `context.AfterFunc` callback for the accepted client connection on entry and for the destination connection after `Connector.Connect` succeeds. Context cancellation closes both active connections, unblocking both relay copy workers. Each callback is stopped when its handler returns; the existing deferred closes, protocol handshakes/replies, and TCP half-close behavior remain unchanged. `TestProxyOutRelayCancellationStopsWorkers` covers both protocols by canceling an active proxy and requiring both its destination and accepted-client connection counts to reach zero before test cleanup can close either side.
 
 ### 3.5 Connector Interface
 

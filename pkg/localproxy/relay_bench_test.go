@@ -157,19 +157,104 @@ func (s *proxyBenchSink) connectionCount() int {
 	return len(s.connections)
 }
 
+type proxyBenchListener struct {
+	net.Listener
+	mu          sync.Mutex
+	connections map[*proxyBenchConn]struct{}
+	closed      bool
+}
+
+type proxyBenchConn struct {
+	net.Conn
+	listener  *proxyBenchListener
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newProxyBenchListener(listener net.Listener) *proxyBenchListener {
+	return &proxyBenchListener{
+		Listener:    listener,
+		connections: make(map[*proxyBenchConn]struct{}),
+	}
+}
+
+func (l *proxyBenchListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	tracked := &proxyBenchConn{Conn: conn, listener: l}
+	l.connections[tracked] = struct{}{}
+	l.mu.Unlock()
+	return tracked, nil
+}
+
+func (l *proxyBenchListener) Close() error {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	l.closed = true
+	l.mu.Unlock()
+	return l.Listener.Close()
+}
+
+func (l *proxyBenchListener) connectionCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.connections)
+}
+
+func (l *proxyBenchListener) closeConnections() {
+	l.mu.Lock()
+	connections := make([]*proxyBenchConn, 0, len(l.connections))
+	for conn := range l.connections {
+		connections = append(connections, conn)
+	}
+	l.mu.Unlock()
+	for _, conn := range connections {
+		_ = conn.Close()
+	}
+}
+
+func (c *proxyBenchConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.Conn.Close()
+		c.listener.mu.Lock()
+		delete(c.listener.connections, c)
+		c.listener.mu.Unlock()
+	})
+	return c.closeErr
+}
+
 type proxyBenchServer struct {
-	addr     string
-	listener net.Listener
-	cancel   context.CancelFunc
-	done     chan struct{}
-	stopOnce sync.Once
+	addr       string
+	listener   *proxyBenchListener
+	cancel     context.CancelFunc
+	done       chan struct{}
+	cancelOnce sync.Once
+	stopOnce   sync.Once
+}
+
+func (s *proxyBenchServer) Cancel() {
+	s.cancelOnce.Do(func() {
+		s.cancel()
+		_ = s.listener.Close()
+	})
+	<-s.done
 }
 
 func (s *proxyBenchServer) Stop() {
 	s.stopOnce.Do(func() {
-		s.cancel()
-		_ = s.listener.Close()
-		<-s.done
+		s.Cancel()
+		s.listener.closeConnections()
 	})
 }
 
@@ -179,17 +264,18 @@ func startProxyBenchServer(tb testing.TB, protocol string, connector Connector) 
 	if err != nil {
 		tb.Fatal(err)
 	}
+	listener := newProxyBenchListener(ln)
 	ctx, cancel := context.WithCancel(context.Background())
 	server := &proxyBenchServer{
-		addr: ln.Addr().String(), listener: ln, cancel: cancel, done: make(chan struct{}),
+		addr: listener.Addr().String(), listener: listener, cancel: cancel, done: make(chan struct{}),
 	}
 	go func() {
 		defer close(server.done)
 		switch protocol {
 		case "socks5":
-			_ = serveSOCKS5(ctx, ln, connector)
+			_ = serveSOCKS5(ctx, listener, connector)
 		case "http-connect":
-			_ = serveHTTPConnect(ctx, ln, connector)
+			_ = serveHTTPConnect(ctx, listener, connector)
 		default:
 			panic("unknown benchmark protocol " + protocol)
 		}
@@ -320,6 +406,17 @@ func waitProxyBenchSinkConnections(sink *proxyBenchSink, want int, timeout time.
 	return sink.connectionCount() == want
 }
 
+func waitProxyBenchRelayConnections(sink *proxyBenchSink, server *proxyBenchServer, want int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if sink.connectionCount() == want && server.listener.connectionCount() == want {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return sink.connectionCount() == want && server.listener.connectionCount() == want
+}
+
 func newProxyBenchActiveConnection(t *testing.T, protocol string) (net.Conn, *proxyBenchSink, *proxyBenchServer) {
 	t.Helper()
 	sink := newProxyBenchSink(t, false)
@@ -387,9 +484,9 @@ func TestProxyOutRelayCancellationStopsWorkers(t *testing.T) {
 	for _, protocol := range []string{"socks5", "http-connect"} {
 		t.Run(protocol, func(t *testing.T) {
 			_, sink, server := newProxyBenchActiveConnection(t, protocol)
-			server.Stop()
-			if !waitProxyBenchSinkConnections(sink, 0, 750*time.Millisecond) {
-				t.Fatalf("cancellation left %d destination connections and relay workers", sink.connectionCount())
+			server.Cancel()
+			if !waitProxyBenchRelayConnections(sink, server, 0, 750*time.Millisecond) {
+				t.Fatalf("cancellation left %d destination connections and %d accepted client connections", sink.connectionCount(), server.listener.connectionCount())
 			}
 		})
 	}
