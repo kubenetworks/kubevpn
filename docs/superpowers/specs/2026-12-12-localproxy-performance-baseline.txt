@@ -2,71 +2,71 @@ goos: darwin
 goarch: arm64
 pkg: github.com/wencaiwulue/kubevpn/v2/pkg/localproxy
 cpu: Apple M1 Pro
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  212726	     10061 ns/op	3257.05 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  206042	     10083 ns/op	3249.84 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  237596	     10044 ns/op	3262.28 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  245707	      9892 ns/op	3312.49 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  236061	      9836 ns/op	3331.30 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  281976	     10912 ns/op	3003.07 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  263191	     11103 ns/op	2951.40 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  273488	     11059 ns/op	2963.07 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  265932	     10860 ns/op	3017.29 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  261984	     11088 ns/op	2955.40 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  207220	      9963 ns/op	3288.86 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  230844	     10056 ns/op	3258.71 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  234892	      9914 ns/op	3305.12 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  239992	     10104 ns/op	3243.12 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  203026	     10162 ns/op	3224.66 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  265947	     11110 ns/op	2949.35 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  264992	     11066 ns/op	2961.01 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  269307	     10896 ns/op	3007.42 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  268012	     11127 ns/op	2944.79 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  259413	     10867 ns/op	3015.26 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  213946	      9969 ns/op	3287.01 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  232562	     10124 ns/op	3236.56 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  239016	      9726 ns/op	3369.25 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  230253	     10225 ns/op	3204.82 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  225657	     10075 ns/op	3252.28 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  262794	     11115 ns/op	2948.17 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  262215	     11073 ns/op	2959.31 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  268992	     11116 ns/op	2947.89 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  259854	     11111 ns/op	2949.03 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  258927	     11199 ns/op	2926.03 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  217886	      9930 ns/op	3299.77 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  203118	     10318 ns/op	3175.86 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  221818	     10133 ns/op	3233.95 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  219535	     10292 ns/op	3183.76 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  229806	     10057 ns/op	3258.23 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  260376	     10903 ns/op	3005.36 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  261666	     11171 ns/op	2933.32 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  252861	     11222 ns/op	2919.99 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  264704	     10855 ns/op	3018.79 MB/s	       0 B/op	       0 allocs/op
-BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  271856	     11176 ns/op	2932.04 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  199076	     10104 ns/op	3243.12 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  246292	     10252 ns/op	3196.30 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  210823	     10261 ns/op	3193.41 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  257366	      8759 ns/op	3740.93 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=1-10         	  291685	      8642 ns/op	3791.73 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  276438	     10944 ns/op	2994.02 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  258592	     11226 ns/op	2918.93 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  261588	     11064 ns/op	2961.79 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  263058	     11034 ns/op	2969.80 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/socks5/flows=8-10         	  270241	     10891 ns/op	3008.77 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  206710	     10030 ns/op	3266.90 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  220515	     10207 ns/op	3210.38 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  238810	     10020 ns/op	3270.13 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  230452	      9976 ns/op	3284.71 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=1-10   	  237074	     10005 ns/op	3275.04 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  264882	     10930 ns/op	2997.97 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  264043	     11002 ns/op	2978.26 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  269948	     11004 ns/op	2977.95 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  267370	     11053 ns/op	2964.72 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/host-egress/http-connect/flows=8-10   	  263571	     10970 ns/op	2987.05 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  223656	     10239 ns/op	3200.16 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  228080	     10144 ns/op	3230.39 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  245319	     10063 ns/op	3256.36 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  229292	     10353 ns/op	3164.94 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=1-10   	  231420	      9754 ns/op	3359.53 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  263085	     11027 ns/op	2971.69 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  254894	     11094 ns/op	2953.72 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  264232	     11078 ns/op	2957.94 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  260792	     11091 ns/op	2954.42 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/socks5/flows=8-10   	  262456	     10970 ns/op	2987.09 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  250512	      9853 ns/op	3325.57 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  254349	     10252 ns/op	3196.20 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  233919	     10257 ns/op	3194.64 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  220219	      9991 ns/op	3279.78 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=1-10         	  226747	     10035 ns/op	3265.46 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  266293	     11165 ns/op	2934.99 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  262669	     10937 ns/op	2996.14 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  266790	     11064 ns/op	2961.58 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  272425	     11116 ns/op	2947.87 MB/s	       0 B/op	       0 allocs/op
+BenchmarkProxyOutThroughput/cluster-connector/http-connect/flows=8-10         	  264854	     11096 ns/op	2953.23 MB/s	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/wencaiwulue/kubevpn/v2/pkg/localproxy	108.538s
+ok  	github.com/wencaiwulue/kubevpn/v2/pkg/localproxy	109.810s
 goos: darwin
 goarch: arm64
 pkg: github.com/wencaiwulue/kubevpn/v2/pkg/localproxy
 cpu: Apple M1 Pro
-BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    354582 ns/op	   0.18 MB/s	       524.7 request-p95-us	       602.0 request-p99-us	  107569 B/op	     108 allocs/op
-BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    251851 ns/op	   0.25 MB/s	       357.2 request-p95-us	       439.5 request-p99-us	  107447 B/op	     108 allocs/op
-BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    257794 ns/op	   0.25 MB/s	       376.2 request-p95-us	       457.6 request-p99-us	  107414 B/op	     108 allocs/op
-BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    270147 ns/op	   0.24 MB/s	       380.9 request-p95-us	       448.3 request-p99-us	  107358 B/op	     108 allocs/op
-BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    266140 ns/op	   0.24 MB/s	       373.8 request-p95-us	       502.5 request-p99-us	  107394 B/op	     108 allocs/op
-BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    247015 ns/op	   0.26 MB/s	       369.2 request-p95-us	       428.3 request-p99-us	  112906 B/op	     109 allocs/op
-BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    247265 ns/op	   0.26 MB/s	       351.0 request-p95-us	       487.9 request-p99-us	  112920 B/op	     109 allocs/op
-BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    237754 ns/op	   0.27 MB/s	       358.3 request-p95-us	       438.1 request-p99-us	  112876 B/op	     109 allocs/op
-BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    238448 ns/op	   0.27 MB/s	       340.5 request-p95-us	       378.4 request-p99-us	  112905 B/op	     109 allocs/op
-BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    242964 ns/op	   0.26 MB/s	       369.4 request-p95-us	       431.8 request-p99-us	  112897 B/op	     109 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    267205 ns/op	   0.24 MB/s	       373.5 request-p95-us	       450.4 request-p99-us	  106948 B/op	     101 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    262579 ns/op	   0.24 MB/s	       341.7 request-p95-us	       441.0 request-p99-us	  106962 B/op	     101 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    264278 ns/op	   0.24 MB/s	       360.4 request-p95-us	       474.7 request-p99-us	  106898 B/op	     101 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    265287 ns/op	   0.24 MB/s	       375.1 request-p95-us	       481.9 request-p99-us	  106885 B/op	     101 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    290964 ns/op	   0.22 MB/s	       417.2 request-p95-us	       476.5 request-p99-us	  106891 B/op	     101 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    239876 ns/op	   0.27 MB/s	       349.1 request-p95-us	       400.4 request-p99-us	  112339 B/op	     100 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    241319 ns/op	   0.27 MB/s	       360.0 request-p95-us	       480.1 request-p99-us	  112427 B/op	     100 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    228760 ns/op	   0.28 MB/s	       321.5 request-p95-us	       429.8 request-p99-us	  112311 B/op	     100 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    240967 ns/op	   0.27 MB/s	       368.6 request-p95-us	       416.2 request-p99-us	  112329 B/op	     100 allocs/op
-BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    241525 ns/op	   0.26 MB/s	       366.7 request-p95-us	       425.7 request-p99-us	  112331 B/op	     100 allocs/op
+BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    296889 ns/op	   0.22 MB/s	       584.5 request-p95-us	       742.1 request-p99-us	  107438 B/op	     100 allocs/op
+BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    249777 ns/op	   0.26 MB/s	       388.7 request-p95-us	       524.9 request-p99-us	  107250 B/op	     100 allocs/op
+BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    258761 ns/op	   0.25 MB/s	       396.5 request-p95-us	       580.6 request-p99-us	  107328 B/op	     100 allocs/op
+BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    246094 ns/op	   0.26 MB/s	       333.6 request-p95-us	       452.5 request-p99-us	  107270 B/op	     100 allocs/op
+BenchmarkProxyOutConnect/host-egress/socks5-10         	     200	    265872 ns/op	   0.24 MB/s	       416.1 request-p95-us	       529.1 request-p99-us	  107172 B/op	     100 allocs/op
+BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    234545 ns/op	   0.27 MB/s	       385.9 request-p95-us	       441.0 request-p99-us	  112722 B/op	     101 allocs/op
+BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    235738 ns/op	   0.27 MB/s	       354.5 request-p95-us	       406.8 request-p99-us	  112742 B/op	     101 allocs/op
+BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    231588 ns/op	   0.28 MB/s	       358.1 request-p95-us	       455.2 request-p99-us	  112763 B/op	     101 allocs/op
+BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    227996 ns/op	   0.28 MB/s	       334.0 request-p95-us	       450.2 request-p99-us	  112718 B/op	     101 allocs/op
+BenchmarkProxyOutConnect/host-egress/http-connect-10   	     200	    267117 ns/op	   0.24 MB/s	       401.6 request-p95-us	       493.7 request-p99-us	  112723 B/op	     101 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    255225 ns/op	   0.25 MB/s	       359.2 request-p95-us	       496.3 request-p99-us	  106743 B/op	      93 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    253064 ns/op	   0.25 MB/s	       360.7 request-p95-us	       449.3 request-p99-us	  106731 B/op	      93 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    257008 ns/op	   0.25 MB/s	       396.8 request-p95-us	       479.0 request-p99-us	  106737 B/op	      93 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    254564 ns/op	   0.25 MB/s	       385.2 request-p95-us	       468.5 request-p99-us	  106768 B/op	      93 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/socks5-10   	     200	    265140 ns/op	   0.24 MB/s	       373.2 request-p95-us	       465.6 request-p99-us	  106732 B/op	      93 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    250436 ns/op	   0.26 MB/s	       406.7 request-p95-us	       461.7 request-p99-us	  112184 B/op	      92 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    239706 ns/op	   0.27 MB/s	       354.5 request-p95-us	       473.8 request-p99-us	  112176 B/op	      92 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    231056 ns/op	   0.28 MB/s	       348.4 request-p95-us	       409.1 request-p99-us	  112175 B/op	      92 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    219338 ns/op	   0.29 MB/s	       324.2 request-p95-us	       385.9 request-p99-us	  112179 B/op	      92 allocs/op
+BenchmarkProxyOutConnect/cluster-connector/http-connect-10         	     200	    239108 ns/op	   0.27 MB/s	       358.2 request-p95-us	       437.0 request-p99-us	  112189 B/op	      92 allocs/op
 PASS
-ok  	github.com/wencaiwulue/kubevpn/v2/pkg/localproxy	1.596s
+ok  	github.com/wencaiwulue/kubevpn/v2/pkg/localproxy	1.551s
