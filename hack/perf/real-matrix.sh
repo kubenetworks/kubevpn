@@ -146,7 +146,7 @@ if not math.isfinite(rtt_ms) or rtt_ms < 0:
     raise SystemExit("RTT_MS must be finite and non-negative")
 command = [
     "curl", "--disable", "--fail", "--silent", "--output", "/dev/null",
-    "--write-out", "%{time_total} %{size_download}\n", "--max-time", "120",
+    "--write-out", "%{time_total} %{size_download}\n", "--max-time", "600",
 ]
 if os.environ["PROXY_URL"]:
     command.extend(["--noproxy", "", "--proxy", os.environ["PROXY_URL"]])
@@ -249,7 +249,7 @@ result = {
     "obfuscation": os.environ["OBFUSCATION"],
     "command": (
         'curl --disable --fail --silent --output /dev/null --write-out '
-        '"%{time_total} %{size_download}\\n" --max-time 120 '
+        '"%{time_total} %{size_download}\\n" --max-time 600 '
         '[direct: --proxy "" --noproxy "*"; explicit: --noproxy "" --proxy PROXY_URL] '
         'TARGET_URL; URL values omitted'
     ),

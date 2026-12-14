@@ -887,7 +887,7 @@ expected_by_name = {
 }
 sanitized_command = (
     'curl --disable --fail --silent --output /dev/null --write-out '
-    '"%{time_total} %{size_download}\\n" --max-time 120 '
+    '"%{time_total} %{size_download}\\n" --max-time 600 '
     '[direct: --proxy "" --noproxy "*"; explicit: --noproxy "" --proxy PROXY_URL] '
     'TARGET_URL; URL values omitted'
 )

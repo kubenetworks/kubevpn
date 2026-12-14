@@ -26,7 +26,7 @@ RUNNER = REPO / "hack/perf/real-matrix.sh"
 PLAN = REPO / "docs/superpowers/plans/2026-12-12-kubevpn-transport-performance-baseline.md"
 SANITIZED_COMMAND = (
     'curl --disable --fail --silent --output /dev/null --write-out '
-    '"%{time_total} %{size_download}\\n" --max-time 120 '
+    '"%{time_total} %{size_download}\\n" --max-time 600 '
     '[direct: --proxy "" --noproxy "*"; explicit: --noproxy "" --proxy PROXY_URL] '
     'TARGET_URL; URL values omitted'
 )
