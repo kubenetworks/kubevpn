@@ -30,10 +30,11 @@ Connect rows all have exactly 200 iterations; total fixed Connect iterations=240
 Throughput_path_invocations=60; Connect_path_invocations=60; Connect_arms_with_bounded_wait=30
 PASS_markers=120; FAIL=0; panic=0; missing_or_duplicate_scenarios=0
 time_sidecars=120 (throughput=60, connect=60); overlays=30; benchstat_reports=6
+ordering_csv=120 rows recording sidecar path, phase, and original UTC modification timestamp, sorted chronologically
 aggregate_files_verified=12 (byte-identical to their five numbered pair files)
 timewait_log_lines=1001; final_TIME_WAIT_max=10
-evidence_files_under_.superpowers/wire-read-buffer=230
-Every Throughput sidecar predates every Connect sidecar. Throughput and Connect arm order alternated by pair.
+evidence_files_under_.superpowers/wire-read-buffer=231 (includes ordering.csv)
+Every Throughput sidecar predates every Connect sidecar (last Throughput=2026-12-14T02:45:45.504415101Z; first Connect=2026-12-14T02:46:18.432652501Z). Throughput and Connect arm order alternated by pair. ordering.csv is included in the raw archive.
 
 2. Calculation and gate definitions
 -----------------------------------
@@ -44,6 +45,7 @@ Primary medians are medians of the five per-arm MB/s values. Gain=100*(candidate
 A qualifying path requires median gain >=10%, at least 4/5 improved pairs, and p<0.05. Each p-value below comes only from that exact primary row in the benchstat B/s table (n=5), never sec/op, B/op, allocs/op, bulk-B/s, or latency tables.
 A candidate requires at least one qualifying path. For each qualifying path, the other path must not regress >5% in primary throughput, Connect p99, or CPU/byte.
 Every flows=8 and MixedModes bulk-MB/s median must not regress >5%. Every Connect p99, B/op, and allocs/op median must not regress >5%. Exactly 5% is allowed. Connect p95 is reported but is not a retention gate. All control baselines were present and >0.
+Connect median gates: B/op+allocs/op=24/24 PASS (3 candidates*4 Connect scenarios*2 metrics); including p99, total Connect median gates=36 (3 candidates*4 Connect scenarios*3 metrics).
 Throughput/mixed benchmark_bytes=iterations*ns/op*MB/s*1e-3 (bulk-MB/s uses the same formula). Connect benchmark_bytes=200*64 per row from fixture b.SetBytes(64), avoiding its rounded MB/s display.
 For each path-specific result set, total CPU/byte=(throughput user+sys + Connect user+sys)/(all 10 Throughput/Mixed benchmark bytes + both Connect benchmark bytes), in seconds/byte (s/B).
 Reported CPU/byte medians are medians of the five per-result-set ratios. CPU regression=100*(candidate/control-1); positive is worse. CPU pair direction uses strictly lower candidate CPU/byte as improved.
