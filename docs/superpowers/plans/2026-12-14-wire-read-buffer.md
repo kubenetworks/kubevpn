@@ -17,7 +17,7 @@
 - Require at least five alternating pairs, improvement in at least 80%, primary median improvement of at least 10%, and B/s benchstat `p < 0.05`.
 - Multi-flow throughput, short-connection p99, CPU per benchmark byte, `B/op`, and `allocs/op` use a 5% regression budget. Missing or zero baselines fail closed.
 - All Throughput runs finish before Connect runs. Every fixed-200x Connect run starts only after a bounded poll reaches TIME_WAIT <= 10.
-- Run `go build ./...`, `go vet ./pkg/...`, `go test ./pkg/...`, and `make ut-compile` after every change and before every commit.
+- Verification is compile-first: `go build ./...` runs FIRST, before `go vet`, tests, or any other verification command. After every change and before every commit, run `go build ./...`, `go vet ./pkg/...`, `go test ./pkg/...`, and `make ut-compile` in that order.
 
 ---
 
@@ -53,7 +53,7 @@ func TestWireReaderPreservesBufferedFrameSequence(t *testing.T) {
 		stream.Write(header[:])
 		stream.Write(payload)
 	}
-	reader := newWireReader(&stream)
+	reader := newWireReaderSize(&stream, 64*1024)
 	for _, expected := range []string{"first", "second-frame"} {
 		header := make([]byte, 2)
 		if _, err := io.ReadFull(reader, header); err != nil {
@@ -84,7 +84,7 @@ Run:
 go test ./pkg/internal/wire -run '^(TestWireReaderPreservesBufferedFrameSequence|TestWireReaderControlUsesDirectConnection)$' -count=1
 ```
 
-Expected: compilation FAIL because `newWireReader` and `newWireReaderSize` are undefined.
+Expected: compilation FAIL because `newWireReaderSize` is undefined.
 
 - [ ] **Step 2: Add the minimal reader wrapper**
 
@@ -337,6 +337,7 @@ Expected: zero restores the original direct `c.Conn` read; nonzero retains one f
 - [x] **Step 2: Verify final framing and dual paths**
 
 ```bash
+go build ./...
 go test ./pkg/internal/wire -count=1
 go test ./pkg/tunnel -count=1
 go test ./pkg/tunnel -run '^$' \
@@ -368,7 +369,8 @@ go test ./pkg/...
 make ut-compile
 git add pkg/internal/wire/conn.go pkg/internal/wire/read_buffer_test.go \
   hack/perf/wire_buffer_ab.sh docs/01-network-architecture.md docs/18-gvisor-network-stack.md \
-  docs/superpowers/specs/2026-12-12-tunnel-performance-baseline-5.txt
+  docs/superpowers/specs/2026-12-12-tunnel-performance-baseline-5.txt \
+  docs/superpowers/plans/2026-12-14-wire-read-buffer.md
 git diff --cached --check
 if test "$selected" = 0; then
   git commit -m "test: reject wire read buffer experiment"
