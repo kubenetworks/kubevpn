@@ -19,15 +19,28 @@ const maxDatagramPayload = 1<<16 - 1
 
 const wireReadBufferSize = 64 * 1024
 
+type lazyWireReader struct {
+	reader io.Reader
+	size   int
+	once   sync.Once
+}
+
+func (r *lazyWireReader) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		r.reader = bufio.NewReaderSize(r.reader, r.size)
+	})
+	return r.reader.Read(p)
+}
+
 func newWireReaderSize(reader io.Reader, size int) io.Reader {
 	if size == 0 {
 		return reader
 	}
-	return bufio.NewReaderSize(reader, size)
+	return &lazyWireReader{reader: reader, size: size}
 }
 
-func newWireReader(reader io.Reader) io.Reader {
-	return newWireReaderSize(reader, wireReadBufferSize)
+func newWireReader(conn net.Conn) io.Reader {
+	return newWireReaderSize(conn, wireReadBufferSize)
 }
 
 var errDatagramPayloadSize = errors.New("datagram payload length must be between 0 and 65535")
