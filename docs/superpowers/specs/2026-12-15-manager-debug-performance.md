@@ -38,13 +38,9 @@ The default manager runs `server`, preserving the measured performance improveme
 Explicit CLI debug intent is **not globally disabled**: `ensureControlSession` derives
 `ConnectOptions.ManagerDebug` from `ConnectRequest.Level`, and both manager creation and
 `manager.Upgrade` pass it to deployment generation, so `kubevpn connect --debug` runs
-`server --debug` after creation and upgrade. Existing ready same-version managers are
-reconciled on both reuse fast paths as well: only the manager args are changed on mismatch,
-in either direction, and the caller waits for pod readiness. `UpgradeDeploy` can therefore
-keep skipping current-image work without preserving stale debug logging. Daemon replay
-preserves the intent in the persisted `RequestRaw.Level`; `ManagerDebug` itself has
-`json:"-"` and is reconstructed from that request rather than stored as a second source of
-truth. No command-line
+`server --debug` after creation and upgrade. Daemon replay preserves the intent in the
+persisted `RequestRaw.Level`; `ManagerDebug` itself has `json:"-"` and is reconstructed
+from that request rather than stored as a second source of truth. No command-line
 interface, local proxy, tunnel protocol, or other Kubernetes resource behavior is
 changed by this fix.
 
@@ -92,6 +88,5 @@ The evidence verifies this specific real kind, macOS, single-flow, port-forward,
 TLS/obfuscation-enabled configuration. **All other real environments remain
 unverified.** In particular, no SSH-transport, WAN, cloud-Kubernetes, Linux or
 Windows client, native-TUN, multi-flow, latency, or universal production speedup is
-claimed. The regression tests verify argument generation, args-only reuse reconciliation,
-and persisted debug replay through the real gRPC Connect path against fake Kubernetes
-components; they are not new throughput measurements.
+claimed. The regression tests verify argument generation; they are not new
+throughput measurements.

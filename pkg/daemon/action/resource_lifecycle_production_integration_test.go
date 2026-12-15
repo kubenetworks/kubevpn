@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
-	kubernetesscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/yaml"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
@@ -218,16 +217,7 @@ users:
 }
 
 func productionManagerDeployment(namespace string) *appsv1.Deployment {
-	return &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: config.ConfigMapPodTrafficManager},
-		Spec: appsv1.DeploymentSpec{
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": config.ConfigMapPodTrafficManager}},
-			Template: v1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": config.ConfigMapPodTrafficManager}},
-				Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "manager", Image: config.Image, Args: []string{"server"}}}},
-			},
-		},
-	}
+	return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: config.ConfigMapPodTrafficManager}, Spec: appsv1.DeploymentSpec{Template: v1.PodTemplateSpec{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "manager", Image: config.Image}}}}}}
 }
 
 func productionManagerPod(namespace string) *v1.Pod {
@@ -447,27 +437,10 @@ func startProductionAdmissionAPI(t *testing.T, clientset *fake.Clientset) string
 			return
 		}
 		if len(parts) >= 6 && parts[0] == "apis" && parts[1] == "apps" && parts[2] == "v1" && parts[3] == "namespaces" && parts[5] == "deployments" {
-			if len(parts) == 7 {
-				switch r.Method {
-				case http.MethodGet:
-					deployment, err := clientset.AppsV1().Deployments(parts[4]).Get(r.Context(), parts[6], metav1.GetOptions{})
-					writeProductionAPIResult(w, deployment, err)
-					return
-				case http.MethodPut:
-					body, err := io.ReadAll(r.Body)
-					if err != nil {
-						http.Error(w, err.Error(), http.StatusBadRequest)
-						return
-					}
-					var deployment appsv1.Deployment
-					if err = runtime.DecodeInto(kubernetesscheme.Codecs.UniversalDecoder(), body, &deployment); err != nil {
-						http.Error(w, err.Error(), http.StatusBadRequest)
-						return
-					}
-					updated, err := clientset.AppsV1().Deployments(parts[4]).Update(r.Context(), &deployment, metav1.UpdateOptions{})
-					writeProductionAPIResult(w, updated, err)
-					return
-				}
+			if r.Method == http.MethodGet && len(parts) == 7 {
+				deployment, err := clientset.AppsV1().Deployments(parts[4]).Get(r.Context(), parts[6], metav1.GetOptions{})
+				writeProductionAPIResult(w, deployment, err)
+				return
 			}
 		}
 		if len(parts) >= 6 && parts[0] == "apis" && parts[1] == "rbac.authorization.k8s.io" && parts[2] == "v1" && parts[3] == "namespaces" && r.Method == http.MethodPost {

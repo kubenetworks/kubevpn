@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -81,32 +79,6 @@ func waitForManagerPod(ctx context.Context, clientset kubernetes.Interface, name
 	})
 }
 
-// reconcileManagerDebugArgs aligns only the manager container's arguments with
-// the current request, leaving every other Deployment field untouched.
-func reconcileManagerDebugArgs(ctx context.Context, clientset kubernetes.Interface, deploy *appsv1.Deployment, debug bool) error {
-	args := []string{"server"}
-	if debug {
-		args = append(args, "--debug")
-	}
-	for i := range deploy.Spec.Template.Spec.Containers {
-		container := &deploy.Spec.Template.Spec.Containers[i]
-		if container.Name != config.ContainerTrafficManager || slices.Equal(container.Args, args) {
-			continue
-		}
-		container.Args = args
-		updated, err := clientset.AppsV1().Deployments(deploy.Namespace).Update(ctx, deploy, metav1.UpdateOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to reconcile manager debug arguments: %w", err)
-		}
-		_, selector, err := polymorphichelpers.SelectorsForObject(updated)
-		if err != nil {
-			return err
-		}
-		return workload.WaitPodReady(ctx, clientset.CoreV1(), deploy.Namespace, selector.String(), "traffic manager")
-	}
-	return nil
-}
-
 // createOutboundPod reports whether this call created the traffic manager, rather
 // than reusing a running manager with an existing Deployment.
 func createOutboundPod(ctx context.Context, clientset kubernetes.Interface, namespace, image, imagePullSecretName string, debug bool) (created bool, err error) {
@@ -123,11 +95,8 @@ func createOutboundPod(ctx context.Context, clientset kubernetes.Interface, name
 		// deletionTimestamp, so DetectPodExists returns true. Skipping creation
 		// here would then make the next step (UpgradeDeploy → Deployment Get)
 		// fail with NotFound. Re-create from scratch when the Deployment is gone.
-		deploy, derr := clientset.AppsV1().Deployments(namespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+		_, derr := clientset.AppsV1().Deployments(namespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
 		if derr == nil {
-			if err = reconcileManagerDebugArgs(ctx, clientset, deploy, debug); err != nil {
-				return false, err
-			}
 			plog.StepDone(ctx, "Using traffic manager in namespace %q", namespace)
 			return false, nil
 		}
@@ -141,11 +110,8 @@ func createOutboundPod(ctx context.Context, clientset kubernetes.Interface, name
 	// period before deleting everything — recreating clobbers any pre-connect
 	// customization of the manager before its first connect.
 	if werr := waitForManagerPod(ctx, clientset, namespace, managerRecreateGrace); werr == nil {
-		deploy, derr := clientset.AppsV1().Deployments(namespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+		_, derr := clientset.AppsV1().Deployments(namespace).Get(ctx, config.ConfigMapPodTrafficManager, metav1.GetOptions{})
 		if derr == nil {
-			if err = reconcileManagerDebugArgs(ctx, clientset, deploy, debug); err != nil {
-				return false, err
-			}
 			plog.StepDone(ctx, "Using traffic manager in namespace %q", namespace)
 			return false, nil
 		}

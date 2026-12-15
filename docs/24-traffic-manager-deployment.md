@@ -111,11 +111,9 @@ UpgradeDeploy:
 The value originates at `ConnectRequest.Level`; daemon replay restores it from the
 persisted `RequestRaw` instead of reading the user daemon's global `config.Debug`.
 
-## 6. Reuse and Debug Reconciliation
+## 6. Existence Check
 
-Before creating, `createOutboundPod` calls `util.DetectPodExists` to check if a traffic manager pod already exists. If a ready pod and its Deployment exist, creation is skipped. The post-wait path that finds an existing Deployment also reuses it; a missing Deployment still follows the existing recreation behavior.
-
-Both reuse paths compare the manager container args with the request's explicit debug intent. If they differ, only the args are updated to `server` or `server --debug`, followed by a pod-readiness wait. Images, pull secrets, namespace, manager identity, and all other Deployment fields are preserved. Because this reconciliation runs before `UpgradeDeploy`, a same-version image upgrade may still be skipped without leaving stale debug args.
+Before creating, `createOutboundPod` calls `util.DetectPodExists` to check if a traffic manager pod already exists. If it does, creation is skipped with "Use exist traffic manager" message.
 
 ## 7. Cleanup
 
