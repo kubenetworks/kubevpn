@@ -69,6 +69,20 @@ response), so no latency improvement is inferred from that set. The earlier
 Service and Pod samples averaged 21.843 ms and 21.013 ms; inter-client averaged
 41.505 ms.
 
+## Public-path and alternate-route checks
+
+A public Cloudflare download of 50,000,000 bytes completed in 6.392668 seconds at
+7,821,460 bytes/s (7.82 MB/s), approximately 20 times the node-to-Mac SCP rate.
+The bottleneck is therefore specific to the node path, not a blanket limit on all
+outbound traffic from this machine.
+
+Two existing alternate SSH routes were checked without changing the active VPN:
+
+- `prod` (`120.76.96.23:22`) timed out before a ProxyJump measurement could start.
+- `jump` (`jumpecs-hl.byted.org`) could not be resolved by the local resolver.
+
+No usable alternate underlay was available in the tested configuration.
+
 ## Decision
 
 Do not retain further buffer, framing, or protocol changes based on this
