@@ -31,18 +31,34 @@ func TestGrpcProbes(t *testing.T) {
 	}
 }
 
-func TestGenDeploySpec_ManagerDefaultsToDebug(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "")
-	containers := deploy.Spec.Template.Spec.Containers
-	if len(containers) != 1 {
-		t.Fatalf("expected one manager container, got %d", len(containers))
+func TestGenDeploySpec_ManagerDebugArgs(t *testing.T) {
+	originalDebug := config.Debug
+	t.Cleanup(func() { config.Debug = originalDebug })
+
+	tests := []struct {
+		name  string
+		debug bool
+		want  []string
+	}{
+		{name: "default non-debug", debug: false, want: []string{"server"}},
+		{name: "explicit debug", debug: true, want: []string{"server", "--debug"}},
 	}
-	manager := containers[0]
-	if manager.Name != config.ContainerTrafficManager {
-		t.Fatalf("expected manager container, got %q", manager.Name)
-	}
-	if !slices.Contains(manager.Args, "--debug") {
-		t.Errorf("manager args should contain --debug, got %v", manager.Args)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config.Debug = tt.debug
+			deploy := genDeploySpec("ns", "img:latest", "")
+			containers := deploy.Spec.Template.Spec.Containers
+			if len(containers) != 1 {
+				t.Fatalf("expected one manager container, got %d", len(containers))
+			}
+			manager := containers[0]
+			if manager.Name != config.ContainerTrafficManager {
+				t.Fatalf("expected manager container, got %q", manager.Name)
+			}
+			if !slices.Equal(manager.Args, tt.want) {
+				t.Errorf("manager args = %v, want %v", manager.Args, tt.want)
+			}
+		})
 	}
 }
 

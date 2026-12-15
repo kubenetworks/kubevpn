@@ -118,7 +118,7 @@ func assertSingleProcessManager(t *testing.T, u *sshUt) {
 		t.Fatalf("expected one manager container, got %d", len(containers))
 	}
 	manager := containers[0]
-	if manager.Name != "manager" || !slices.Equal(manager.Args, []string{"server", "--debug"}) {
+	if manager.Name != "manager" || !slices.Equal(manager.Args, []string{"server"}) {
 		t.Fatalf("unexpected manager container: %+v", manager)
 	}
 	for name, probe := range map[string]*corev1.Probe{"startup": manager.StartupProbe, "readiness": manager.ReadinessProbe, "liveness": manager.LivenessProbe} {

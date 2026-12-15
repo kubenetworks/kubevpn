@@ -54,7 +54,7 @@ If any step fails, `cleanupTrafficManagerResources` deletes all resources (best-
 
 | Container | Command | Ports | Resources | Security |
 |-----------|---------|-------|-----------|----------|
-| `manager` | `kubevpn server --debug` | 10801/TCP, 10802/TCP, 9002/TCP, 53/UDP | requests 500m/512Mi; limits 2 CPU/2Gi | `privileged: false` |
+| `manager` | `kubevpn server` (`--debug` only when `config.Debug` is true) | 10801/TCP, 10802/TCP, 9002/TCP, 53/UDP | requests 500m/512Mi; limits 2 CPU/2Gi | `privileged: false` |
 
 `trafficmanager.Run` starts VPN, xDS/DHCP, and DNS in one Go process. The original
 standalone listener command is now `kubevpn tunnel`, which node-agent uses for its

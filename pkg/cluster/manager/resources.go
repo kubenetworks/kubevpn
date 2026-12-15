@@ -270,6 +270,11 @@ func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deploym
 		},
 	}
 
+	args := []string{"server"}
+	if config.Debug {
+		args = append(args, "--debug")
+	}
+
 	deploy := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      config.ConfigMapPodTrafficManager,
@@ -298,7 +303,7 @@ func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deploym
 						Name:    config.ContainerTrafficManager,
 						Image:   image,
 						Command: []string{"kubevpn"},
-						Args:    []string{"server", "--debug"},
+						Args:    args,
 						EnvFrom: []v1.EnvFromSource{{
 							SecretRef: &v1.SecretEnvSource{LocalObjectReference: v1.LocalObjectReference{
 								Name: config.ConfigMapPodTrafficManager,

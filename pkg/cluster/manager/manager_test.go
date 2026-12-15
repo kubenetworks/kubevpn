@@ -216,7 +216,7 @@ func TestGenDeploySpec(t *testing.T) {
 	if manager.Name != config.ContainerTrafficManager || manager.Image != "docker.io/naison/kubevpn:test" {
 		t.Fatalf("unexpected manager container: %+v", manager)
 	}
-	if !slices.Equal(manager.Args, []string{"server", "--debug"}) {
+	if !slices.Equal(manager.Args, []string{"server"}) {
 		t.Fatalf("unexpected manager args: %v", manager.Args)
 	}
 	if len(manager.Ports) != 4 {
