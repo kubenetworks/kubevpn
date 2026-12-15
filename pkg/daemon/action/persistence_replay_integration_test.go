@@ -9,7 +9,9 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/proto"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
@@ -32,6 +34,44 @@ const legacyConnectionJSON = `{
  "OriginKubeconfigPath":"/sync/config","LocalDir":"/local","RemoteDir":"/remote"},
  "SocksListenAddr":"127.0.0.1:1080","SocksEgress":true
 }`
+
+func TestPersistence_ManagerDebugRealGRPCReplay(t *testing.T) {
+	env := newProductionAdmissionEnv(t)
+	defer env.rootRPC.Close()
+	saveRestoreDB(t)
+
+	raw := mustMarshalConnectRequest(&rpc.ConnectRequest{
+		Namespace: "work-a", ManagerNamespace: "manager-a", KubeconfigBytes: env.kubeconfig,
+		Image: config.Image, Level: int32(logrus.DebugLevel),
+	})
+	encoded, err := json.Marshal(&Config{SchemaVersion: currentConfigSchemaVersion, SecondaryConnect: []*connectionRecord{{
+		RequestRaw: raw, ConnectionID: "aaaaaaaaaaaa", OwnerID: "debug-owner",
+		ManagerNamespace: "manager-a", WorkloadNamespace: "work-a",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeDBFile(t, encoded)
+
+	if err = env.svr.LoadFromConfig(context.Background()); err != nil {
+		t.Fatalf("real Connect replay failed: %v", err)
+	}
+	connection, _ := env.svr.registry.find("aaaaaaaaaaaa")
+	control, ok := connection.(*handler.ConnectOptions)
+	if !ok {
+		t.Fatalf("replayed connection = %T, want *handler.ConnectOptions", connection)
+	}
+	if !control.ManagerDebug {
+		t.Fatal("persisted debug request did not reconstruct ManagerDebug")
+	}
+	deployment, err := env.clientset.AppsV1().Deployments("manager-a").Get(context.Background(), config.ConfigMapPodTrafficManager, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := deployment.Spec.Template.Spec.Containers[0].Args; !reflect.DeepEqual(got, []string{"server", "--debug"}) {
+		t.Fatalf("replayed manager args = %v, want [server --debug]", got)
+	}
+}
 
 func TestPersistence_LegacyJSONRealGRPCReplay(t *testing.T) {
 	saveRestoreDB(t)
