@@ -32,9 +32,6 @@ func TestGrpcProbes(t *testing.T) {
 }
 
 func TestGenDeploySpec_ManagerDebugArgs(t *testing.T) {
-	originalDebug := config.Debug
-	t.Cleanup(func() { config.Debug = originalDebug })
-
 	tests := []struct {
 		name  string
 		debug bool
@@ -45,8 +42,7 @@ func TestGenDeploySpec_ManagerDebugArgs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			config.Debug = tt.debug
-			deploy := genDeploySpec("ns", "img:latest", "")
+			deploy := genDeploySpec("ns", "img:latest", "", tt.debug)
 			containers := deploy.Spec.Template.Spec.Containers
 			if len(containers) != 1 {
 				t.Fatalf("expected one manager container, got %d", len(containers))
@@ -63,7 +59,7 @@ func TestGenDeploySpec_ManagerDebugArgs(t *testing.T) {
 }
 
 func TestGenDeploySpec_ImagePullSecret(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "my-secret")
+	deploy := genDeploySpec("ns", "img:latest", "my-secret", false)
 	secrets := deploy.Spec.Template.Spec.ImagePullSecrets
 	if len(secrets) != 1 || secrets[0].Name != "my-secret" {
 		t.Errorf("expected imagePullSecret 'my-secret', got %v", secrets)
@@ -71,21 +67,21 @@ func TestGenDeploySpec_ImagePullSecret(t *testing.T) {
 }
 
 func TestGenDeploySpec_RecreateStrategy(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "")
+	deploy := genDeploySpec("ns", "img:latest", "", false)
 	if deploy.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
 		t.Errorf("expected Recreate strategy, got %q", deploy.Spec.Strategy.Type)
 	}
 }
 
 func TestGenDeploySpec_NoImagePullSecret(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "")
+	deploy := genDeploySpec("ns", "img:latest", "", false)
 	if len(deploy.Spec.Template.Spec.ImagePullSecrets) != 0 {
 		t.Errorf("expected no imagePullSecrets, got %v", deploy.Spec.Template.Spec.ImagePullSecrets)
 	}
 }
 
 func TestGenDeploySpec_ProbesSet(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "")
+	deploy := genDeploySpec("ns", "img:latest", "", false)
 	containers := deploy.Spec.Template.Spec.Containers
 	if len(containers) != 1 {
 		t.Fatalf("expected one manager container, got %d", len(containers))

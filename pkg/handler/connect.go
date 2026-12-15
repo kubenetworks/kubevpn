@@ -39,6 +39,7 @@ type ConnectOptions struct {
 	OriginKubeconfigPath string
 	Image                string
 	ImagePullSecretName  string
+	ManagerDebug         bool   `json:"-"` // Debug intent is persisted in RequestRaw.Level.
 	OwnerID              string `json:"OwnerID,omitempty"`
 	ConnectionID         string
 
@@ -298,6 +299,7 @@ func (c *ConnectOptions) CreateOutboundPod(ctx context.Context) error {
 	return manager.Ensure(ctx, manager.Config{
 		Clientset: c.clientset, ManagerNamespace: c.ManagerNamespace,
 		WorkloadNamespace: c.WorkloadNamespace, Image: c.Image, ImagePullSecretName: c.ImagePullSecretName,
+		Debug: c.ManagerDebug,
 	})
 }
 

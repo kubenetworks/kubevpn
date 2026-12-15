@@ -198,7 +198,7 @@ func TestGenSecret(t *testing.T) {
 }
 
 func TestGenDeploySpec(t *testing.T) {
-	deploy := genDeploySpec("test-ns", "docker.io/naison/kubevpn:test", "my-pull-secret")
+	deploy := genDeploySpec("test-ns", "docker.io/naison/kubevpn:test", "my-pull-secret", false)
 	if deploy.Name != config.ConfigMapPodTrafficManager || deploy.Namespace != "test-ns" {
 		t.Fatalf("unexpected manager identity: %s/%s", deploy.Namespace, deploy.Name)
 	}
@@ -243,14 +243,14 @@ func TestGenDeploySpec(t *testing.T) {
 }
 
 func TestGenDeploySpecNoImagePullSecret(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "")
+	deploy := genDeploySpec("ns", "img:latest", "", false)
 	if len(deploy.Spec.Template.Spec.ImagePullSecrets) != 0 {
 		t.Fatalf("expected no imagePullSecrets, got %v", deploy.Spec.Template.Spec.ImagePullSecrets)
 	}
 }
 
 func TestGenDeploySpec_ContainerPorts(t *testing.T) {
-	deploy := genDeploySpec("test-ns", "img:latest", "")
+	deploy := genDeploySpec("test-ns", "img:latest", "", false)
 	ports := deploy.Spec.Template.Spec.Containers[0].Ports
 	expected := []struct {
 		name     string
@@ -270,7 +270,7 @@ func TestGenDeploySpec_ContainerPorts(t *testing.T) {
 }
 
 func TestGenDeploySpec_SecurityContext(t *testing.T) {
-	deploy := genDeploySpec("test-ns", "img:latest", "")
+	deploy := genDeploySpec("test-ns", "img:latest", "", false)
 	manager := deploy.Spec.Template.Spec.Containers[0]
 	if manager.SecurityContext == nil || manager.SecurityContext.Privileged == nil || *manager.SecurityContext.Privileged {
 		t.Fatalf("manager must be explicitly unprivileged: %+v", manager.SecurityContext)
@@ -284,7 +284,7 @@ func TestGenDeploySpec_SecurityContext(t *testing.T) {
 var _ *v1.ServiceAccount = genServiceAccount("x")
 var _ *v1.Service = genService("x")
 var _ *v1.Secret = genSecret("x", nil, nil, nil)
-var _ *appsv1.Deployment = genDeploySpec("x", "", "")
+var _ *appsv1.Deployment = genDeploySpec("x", "", "", false)
 
 func TestWaitPodReady_Timeout(t *testing.T) {
 	namespace := "test-ns"
@@ -435,7 +435,7 @@ func TestCreateOutboundPod_RecreatesWhenDeploymentMissing(t *testing.T) {
 	// immediately; the timeout only guards against a regression hanging CI.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if created, err := createOutboundPod(ctx, clientset, ns, "ghcr.io/test/kubevpn:latest", ""); err != nil {
+	if created, err := createOutboundPod(ctx, clientset, ns, "ghcr.io/test/kubevpn:latest", "", false); err != nil {
 		t.Fatalf("createOutboundPod returned error: %v", err)
 	} else if !created {
 		t.Fatal("expected manager to be recreated")
@@ -453,7 +453,7 @@ func TestCreateOutboundPod_RecreatesWhenDeploymentMissing(t *testing.T) {
 // of mesh traffic disruption in CI (TestFunctions 03/05).
 func TestWaitForManagerPod_ReturnsOnceRunning(t *testing.T) {
 	ctx := context.Background()
-	deploy := genDeploySpec("kubevpn", "img:1", "")
+	deploy := genDeploySpec("kubevpn", "img:1", "", false)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Name: "kubevpn-traffic-manager-x", Namespace: "kubevpn",
 		Labels: map[string]string{"app": config.ConfigMapPodTrafficManager},

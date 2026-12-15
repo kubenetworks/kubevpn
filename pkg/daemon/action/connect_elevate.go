@@ -122,6 +122,7 @@ func (svr *Server) ensureControlSession(req *rpc.ConnectRequest, resp rpc.Daemon
 		OwnerID:              ownerID,
 		Image:                req.Image,
 		ImagePullSecretName:  req.ImagePullSecretName,
+		ManagerDebug:         req.Level == int32(log.DebugLevel),
 	}
 	connect.AddRollbackFunc(func() error {
 		session.Teardown()

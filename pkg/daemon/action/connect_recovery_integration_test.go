@@ -96,6 +96,37 @@ users:
 	return svr, old, req
 }
 
+func TestEnsureControlSession_ManagerDebugIntent(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		level logrus.Level
+		want  bool
+	}{
+		{name: "default non-debug", level: logrus.InfoLevel, want: false},
+		{name: "explicit debug", level: logrus.DebugLevel, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svr, _, req := recoveryUserFixture(t, recoveryGRPCClient(t, &recoveryPeer{state: StatusOk}))
+			req.Level = int32(tt.level)
+			operation, err := svr.ensureControlSession(req, &fakeConnectServer{ctx: context.Background()}, logrus.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer operation.session.Teardown()
+			if operation.connect.ManagerDebug != tt.want {
+				t.Fatalf("ManagerDebug = %t, want %t", operation.connect.ManagerDebug, tt.want)
+			}
+			replay := &rpc.ConnectRequest{}
+			if err = proto.Unmarshal(operation.connect.GetRequestRaw(), replay); err != nil {
+				t.Fatal(err)
+			}
+			if replay.Level != req.Level {
+				t.Fatalf("persisted request level = %d, want %d", replay.Level, req.Level)
+			}
+		})
+	}
+}
+
 type recoveryPeer struct {
 	rpc.UnimplementedDaemonServer
 	mu              sync.Mutex

@@ -258,7 +258,7 @@ func grpcProbes(port int32) (*v1.Probe, *v1.Probe, *v1.Probe) {
 		&v1.Probe{ProbeHandler: handler, InitialDelaySeconds: 1, PeriodSeconds: 2, FailureThreshold: 15}
 }
 
-func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deployment {
+func genDeploySpec(namespace, image, imagePullSecretName string, debug bool) *appsv1.Deployment {
 	resources := v1.ResourceRequirements{
 		Requests: map[v1.ResourceName]resource.Quantity{
 			v1.ResourceCPU:    resource.MustParse("500m"),
@@ -271,7 +271,7 @@ func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deploym
 	}
 
 	args := []string{"server"}
-	if config.Debug {
+	if debug {
 		args = append(args, "--debug")
 	}
 

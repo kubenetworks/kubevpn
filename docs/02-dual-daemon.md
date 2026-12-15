@@ -85,6 +85,7 @@ connect := &handler.ConnectOptions{
     OwnerID:              ownerID,                 // preserved across reconnect/replay
     Image:                req.Image,                 // ← used by CreateOutboundPod
     ImagePullSecretName:  req.ImagePullSecretName,   // ← used by CreateOutboundPod
+    ManagerDebug:         req.Level == int32(log.DebugLevel), // explicit CLI debug intent
 }
 ```
 
@@ -94,6 +95,7 @@ Fields used:
 | `SessionBase.K8sClient` (clientset, factory) | Publish node-agent state and query ConfigMaps |
 | `OwnerID` | Written into Envoy Rule to identify ownership |
 | `Image/ImagePullSecretName` | CreateOutboundPod creates the traffic manager pod |
+| `ManagerDebug` | Request-scoped manager debug intent; reconstructed from `RequestRaw.Level` on replay, never separately persisted |
 | `SyncSessions` | Independent file sync options and declarative clone routes keyed by session ID |
 | `RequestRaw` | Needed for persistence |
 

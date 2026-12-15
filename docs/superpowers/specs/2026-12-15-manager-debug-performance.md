@@ -24,18 +24,25 @@ CPU profile captured during the investigation attributed **18% of CPU time to
 `fmt.(*pp).doPrintf`**, supporting synchronous log formatting as a material cost in
 the data path.
 
-The production change is deliberately limited to conditional argument generation:
+The production change is deliberately limited to conditional argument generation
+using explicit request intent:
 
 ```go
 args := []string{"server"}
-if config.Debug {
+if debug {
     args = append(args, "--debug")
 }
 ```
 
-Thus the default manager runs `server`, while an explicit debug configuration still
-runs `server --debug`. No command-line interface, local proxy, tunnel protocol, or
-other Kubernetes resource behavior is changed by this fix.
+The default manager runs `server`, preserving the measured performance improvement.
+Explicit CLI debug intent is **not globally disabled**: `ensureControlSession` derives
+`ConnectOptions.ManagerDebug` from `ConnectRequest.Level`, and both manager creation and
+`manager.Upgrade` pass it to deployment generation, so `kubevpn connect --debug` runs
+`server --debug` after creation and upgrade. Daemon replay preserves the intent in the
+persisted `RequestRaw.Level`; `ManagerDebug` itself has `json:"-"` and is reconstructed
+from that request rather than stored as a second source of truth. No command-line
+interface, local proxy, tunnel protocol, or other Kubernetes resource behavior is
+changed by this fix.
 
 ## Real kind configuration
 

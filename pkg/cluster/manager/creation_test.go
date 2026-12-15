@@ -62,7 +62,7 @@ func TestCreateOutboundPod(t *testing.T) {
 		}, nil
 	})
 
-	created, err := createOutboundPod(ctx, clientset, namespace, image, imagePullSecretName)
+	created, err := createOutboundPod(ctx, clientset, namespace, image, imagePullSecretName, false)
 	if err != nil {
 		t.Fatalf("createOutboundPod returned unexpected error: %v", err)
 	}
