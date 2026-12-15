@@ -34,15 +34,28 @@ if debug {
 }
 ```
 
-The default manager runs `server`, preserving the measured performance improvement.
+The default manager runs `server` after both fresh creation and actual image upgrade,
+preserving the measured performance improvement. This default non-debug behavior for
+newly created and upgraded managers remains unchanged and is the performance fix.
 Explicit CLI debug intent is **not globally disabled**: `ensureControlSession` derives
-`ConnectOptions.ManagerDebug` from `ConnectRequest.Level`, and both manager creation and
-`manager.Upgrade` pass it to deployment generation, so `kubevpn connect --debug` runs
-`server --debug` after creation and upgrade. Daemon replay preserves the intent in the
-persisted `RequestRaw.Level`; `ManagerDebug` itself has `json:"-"` and is reconstructed
-from that request rather than stored as a second source of truth. No command-line
-interface, local proxy, tunnel protocol, or other Kubernetes resource behavior is
-changed by this fix.
+`ConnectOptions.ManagerDebug` from `ConnectRequest.Level`, and manager creation and
+`manager.Upgrade` pass it to deployment generation, so `kubevpn connect --debug` produces
+`server --debug` on fresh creation or actual image upgrade.
+
+These are the only two operations that apply manager debug args. Reusing an existing
+manager never compares or rewrites args, patches its Deployment, or triggers a rollout;
+a same-version manager returns from `UpgradeDeploy` without calling `manager.Upgrade`.
+Reuse also preserves Helm ownership of a Helm-installed manager. An already-registered
+connection skips manager creation and upgrade and retains its existing control session.
+A new connection never replaces an existing session's persisted debug intent; on manager-reuse
+and same-version paths, different debug intent also leaves the running manager args unchanged.
+
+Daemon replay preserves the original intent in the persisted `RequestRaw.Level`;
+`ManagerDebug` itself has `json:"-"` and is reconstructed from that request rather than
+stored as a second source of truth. Replay alone does not toggle debug for already-running
+manager state: only fresh creation or an actual image upgrade applies the replayed intent
+to generated args. No command-line interface, local proxy, tunnel protocol, or other
+Kubernetes resource behavior is changed by this fix.
 
 ## Real kind configuration
 
