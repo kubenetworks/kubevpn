@@ -289,6 +289,15 @@ jobs:
         run: minikube image load /tmp/kubevpn-image.tar
       - name: Install demo bookinfo
         run: |
+          # Keep slow registry transfers outside the 15-minute Pod-ready budget
+          # and avoid concurrent kubelet pulls overloading the nested VM.
+          minikube image load --remote ghcr.io/kubenetworks/examples-bookinfo-details-v1:1.20.2
+          minikube image load --remote ghcr.io/kubenetworks/examples-bookinfo-ratings-v1:1.20.2
+          minikube image load --remote ghcr.io/kubenetworks/examples-bookinfo-reviews-v1:1.20.2
+          minikube image load --remote ghcr.io/kubenetworks/examples-bookinfo-productpage-v1:1.20.2
+          minikube image load --remote ghcr.io/kubenetworks/authors:latest
+          minikube image load --remote ghcr.io/kubenetworks/nginx:latest
+          minikube image ls
           kubectl apply -f samples/bookinfo.yaml
 
       - name: Build
