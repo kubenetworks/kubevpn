@@ -251,15 +251,26 @@ jobs:
           echo "DOCKER_HOST=unix://${HOME}/.colima/default/docker.sock" >> "$GITHUB_ENV"
           docker info
 
-      # minikube uses the docker driver against the runner's colima daemon and runs
-      # as the runner, writing its kubeconfig to the default ~/.kube/config shared by
-      # every later step and the test. --memory/--cpus max is a limit (not a
-      # reservation) of the VM's size; the run-mode and ssh containers share what k8s
-      # does not actually use.
+      # Install the pinned upstream binary: Homebrew may compile minikube's
+      # dependencies from source, which repeatedly exhausted this step's 30-minute
+      # budget before the cluster could start. Verify the release checksum before
+      # installing it. Minikube then uses the docker driver against the runner's
+      # colima daemon and runs as the runner, writing its kubeconfig to the default
+      # ~/.kube/config shared by every later step and the test. --memory/--cpus max
+      # is a limit (not a reservation) of the VM's size; the run-mode and ssh
+      # containers share what k8s does not actually use.
       - name: Install minikube
         timeout-minutes: 30
         run: |
-          brew install minikube
+          set -euo pipefail
+          MINIKUBE_VERSION=v1.39.0
+          MINIKUBE_SHA256=12247c653b6f1b58ac7bb634f6d1e31a1d33f7c63a6f99cbdaef160de15d2175
+          curl --fail --location --retry 3 \
+            --output "${RUNNER_TEMP}/minikube" \
+            "https://storage.googleapis.com/minikube/releases/${MINIKUBE_VERSION}/minikube-darwin-amd64"
+          printf '%s  %s\n' "$MINIKUBE_SHA256" "${RUNNER_TEMP}/minikube" | shasum -a 256 -c -
+          sudo install -m 0755 "${RUNNER_TEMP}/minikube" /usr/local/bin/minikube
+          minikube version --short
           minikube start --driver=docker --cpus max --memory max --wait all
           minikube status
 
