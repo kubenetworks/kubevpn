@@ -54,7 +54,7 @@ If any step fails, `cleanupTrafficManagerResources` deletes all resources (best-
 
 | Container | Command | Ports | Resources | Security |
 |-----------|---------|-------|-----------|----------|
-| `manager` | `kubevpn server --debug` | 10801/TCP, 10802/TCP, 9002/TCP, 53/UDP | requests 500m/512Mi; limits 2 CPU/2Gi | `privileged: false` |
+| `manager` | `kubevpn server` (`--debug` from an explicit `connect --debug` request only during fresh creation or actual image upgrade) | 10801/TCP, 10802/TCP, 9002/TCP, 53/UDP | requests 500m/512Mi; limits 2 CPU/2Gi | `privileged: false` |
 
 `trafficmanager.Run` starts VPN, xDS/DHCP, and DNS in one Go process. The original
 standalone listener command is now `kubevpn tunnel`, which node-agent uses for its
@@ -106,9 +106,29 @@ UpgradeDeploy:
      c. upgradeServiceSpec — update Service ports to match genService
 ```
 
+When neither the Deployment image nor the running pod image needs an upgrade,
+`UpgradeDeploy` returns before `manager.Upgrade`: it does not rewrite args, patch the
+Deployment, or trigger a rollout. For an actual image upgrade,
+`ConnectOptions.UpgradeDeploy` passes `ManagerDebug` through `manager.Upgrade` to
+`genDeploySpec`, applying the same explicit debug intent as fresh creation. The default
+newly created or upgraded manager still runs `server` without `--debug`; this is the
+performance fix. The value originates at `ConnectRequest.Level`; daemon replay restores
+the connection's original value from persisted `RequestRaw` instead of reading the user
+daemon's global `config.Debug`. Replay alone does not toggle args on already-running
+manager state.
+
+Manager debug args are creation/upgrade inputs, not desired state to reconcile on every
+connect.
+
 ## 6. Existence Check
 
-Before creating, `createOutboundPod` calls `util.DetectPodExists` to check if a traffic manager pod already exists. If it does, creation is skipped with "Use exist traffic manager" message.
+Before creating, `createOutboundPod` calls `util.DetectPodExists` to check if a traffic manager pod already exists. If it does, creation is skipped with "Use exist traffic manager" message. Reuse does not compare or rewrite manager args, update the Deployment, or trigger a rollout, and the subsequent same-version `UpgradeDeploy` check is a no-op. In particular, reusing a Helm-installed manager preserves Helm ownership instead of patching its Deployment.
+
+An already-registered connection skips both `CreateOutboundPod` and `UpgradeDeploy`, so
+reconnecting cannot rewrite manager args or replace the retained session's original
+`RequestRaw.Level`/`ManagerDebug` intent. A separate new connection never rewrites existing
+sessions' persisted debug intent; when it reuses a same-version manager, it also leaves the running
+args unchanged. Only fresh creation or an actual image upgrade applies manager debug args.
 
 ## 7. Cleanup
 

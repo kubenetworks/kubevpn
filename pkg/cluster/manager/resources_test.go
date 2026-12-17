@@ -31,23 +31,35 @@ func TestGrpcProbes(t *testing.T) {
 	}
 }
 
-func TestGenDeploySpec_ManagerDefaultsToDebug(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "")
-	containers := deploy.Spec.Template.Spec.Containers
-	if len(containers) != 1 {
-		t.Fatalf("expected one manager container, got %d", len(containers))
+func TestGenDeploySpec_ManagerDebugArgs(t *testing.T) {
+	tests := []struct {
+		name  string
+		debug bool
+		want  []string
+	}{
+		{name: "default non-debug", debug: false, want: []string{"server"}},
+		{name: "explicit debug", debug: true, want: []string{"server", "--debug"}},
 	}
-	manager := containers[0]
-	if manager.Name != config.ContainerTrafficManager {
-		t.Fatalf("expected manager container, got %q", manager.Name)
-	}
-	if !slices.Contains(manager.Args, "--debug") {
-		t.Errorf("manager args should contain --debug, got %v", manager.Args)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deploy := genDeploySpec("ns", "img:latest", "", tt.debug)
+			containers := deploy.Spec.Template.Spec.Containers
+			if len(containers) != 1 {
+				t.Fatalf("expected one manager container, got %d", len(containers))
+			}
+			manager := containers[0]
+			if manager.Name != config.ContainerTrafficManager {
+				t.Fatalf("expected manager container, got %q", manager.Name)
+			}
+			if !slices.Equal(manager.Args, tt.want) {
+				t.Errorf("manager args = %v, want %v", manager.Args, tt.want)
+			}
+		})
 	}
 }
 
 func TestGenDeploySpec_ImagePullSecret(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "my-secret")
+	deploy := genDeploySpec("ns", "img:latest", "my-secret", false)
 	secrets := deploy.Spec.Template.Spec.ImagePullSecrets
 	if len(secrets) != 1 || secrets[0].Name != "my-secret" {
 		t.Errorf("expected imagePullSecret 'my-secret', got %v", secrets)
@@ -55,21 +67,21 @@ func TestGenDeploySpec_ImagePullSecret(t *testing.T) {
 }
 
 func TestGenDeploySpec_RecreateStrategy(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "")
+	deploy := genDeploySpec("ns", "img:latest", "", false)
 	if deploy.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
 		t.Errorf("expected Recreate strategy, got %q", deploy.Spec.Strategy.Type)
 	}
 }
 
 func TestGenDeploySpec_NoImagePullSecret(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "")
+	deploy := genDeploySpec("ns", "img:latest", "", false)
 	if len(deploy.Spec.Template.Spec.ImagePullSecrets) != 0 {
 		t.Errorf("expected no imagePullSecrets, got %v", deploy.Spec.Template.Spec.ImagePullSecrets)
 	}
 }
 
 func TestGenDeploySpec_ProbesSet(t *testing.T) {
-	deploy := genDeploySpec("ns", "img:latest", "")
+	deploy := genDeploySpec("ns", "img:latest", "", false)
 	containers := deploy.Spec.Template.Spec.Containers
 	if len(containers) != 1 {
 		t.Fatalf("expected one manager container, got %d", len(containers))

@@ -119,13 +119,28 @@ func proxyOwnerIDForHeader(t *testing.T, u *ut, key, value string) string {
 	return ownerID
 }
 
+func newMultiUserTestHome(t *testing.T) string {
+	t.Helper()
+	// The macOS CI TMPDIR is inside the workspace. A test-name-based TempDir
+	// makes the daemon's Unix socket exceed Darwin's sockaddr_un path limit,
+	// so the detached daemon exits before writing its PID. These homes only
+	// hold daemon state and are not container bind-mount roots, so keep them
+	// short and independent of TMPDIR.
+	home, err := os.MkdirTemp("/tmp", "kv-multiuser-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	return home
+}
+
 func (u *ut) multiUserProxyRoutes(t *testing.T) {
 	// A targeted -run filter selects this subtest without running init first.
 	if u.clientset == nil {
 		u.init(t)
 	}
 
-	homeA, homeB := t.TempDir(), t.TempDir()
+	homeA, homeB := newMultiUserTestHome(t), newMultiUserTestHome(t)
 	t.Cleanup(func() {
 		for _, home := range []string{homeA, homeB} {
 			if err := execKubevpnAs(home, "disconnect", "--all"); err != nil {

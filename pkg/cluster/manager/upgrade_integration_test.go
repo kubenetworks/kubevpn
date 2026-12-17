@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -40,15 +41,20 @@ func (f upgradeFactory) KubernetesClientSet() (*kubernetes.Clientset, error) {
 }
 
 func TestManagerUpgrade_TLSDeploymentServiceLifecycle(t *testing.T) {
-	for _, failRollout := range []bool{false, true} {
-		name := "upgrade and rotate TLS"
-		if failRollout {
-			name = "failed rollout attempts undo and leaves service unchanged"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failRollout bool
+		debug       bool
+	}{
+		{name: "upgrade and rotate TLS"},
+		{name: "upgrade and rotate TLS with debug", debug: true},
+		{name: "failed rollout attempts undo and leaves service unchanged", failRollout: true},
+		{name: "failed rollout attempts undo and leaves service unchanged with debug", failRollout: true, debug: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			const ns = "team"
-			dep := genDeploySpec(ns, "old-image", "registry-credentials")
+			dep := genDeploySpec(ns, "old-image", "registry-credentials", false)
 			dep.Spec.Template.Spec.Containers = []v1.Container{
 				{Name: "vpn", Image: "old-image"},
 				{Name: "xds", Image: "old-image"},
@@ -181,7 +187,7 @@ func TestManagerUpgrade_TLSDeploymentServiceLifecycle(t *testing.T) {
 							return
 						}
 						patched = true
-						if failRollout {
+						if tc.failRollout {
 							dep.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Status: v1.ConditionFalse, Reason: "ProgressDeadlineExceeded"}}
 						}
 					}
@@ -209,14 +215,14 @@ func TestManagerUpgrade_TLSDeploymentServiceLifecycle(t *testing.T) {
 			factory := upgradeFactory{Factory: cmdutil.NewFactory(flags), clientset: httpClient}
 			bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
-			err = Upgrade(bounded, factory, ns, "new-image")
-			if (err != nil) != failRollout {
-				t.Fatalf("Upgrade error = %v, failRollout = %v", err, failRollout)
+			err = Upgrade(bounded, factory, ns, "new-image", tc.debug)
+			if (err != nil) != tc.failRollout {
+				t.Fatalf("Upgrade error = %v, failRollout = %v", err, tc.failRollout)
 			}
 			mu.Lock()
 			gotPatch, gotUndo, result := patched, undo, dep.DeepCopy()
 			mu.Unlock()
-			if !gotPatch || gotUndo != failRollout {
+			if !gotPatch || gotUndo != tc.failRollout {
 				t.Fatalf("patch=%v undo=%v", gotPatch, gotUndo)
 			}
 			for _, container := range result.Spec.Template.Spec.Containers {
@@ -224,8 +230,17 @@ func TestManagerUpgrade_TLSDeploymentServiceLifecycle(t *testing.T) {
 					t.Fatalf("container %s image=%s", container.Name, container.Image)
 				}
 			}
-			if !failRollout && (len(result.Spec.Template.Spec.Containers) != 1 || result.Spec.Template.Spec.Containers[0].Name != "manager") {
+			if !tc.failRollout && (len(result.Spec.Template.Spec.Containers) != 1 || result.Spec.Template.Spec.Containers[0].Name != "manager") {
 				t.Fatalf("legacy topology did not collapse: %+v", result.Spec.Template.Spec.Containers)
+			}
+			if len(result.Spec.Template.Spec.Containers) == 1 {
+				wantArgs := []string{"server"}
+				if tc.debug {
+					wantArgs = append(wantArgs, "--debug")
+				}
+				if !slices.Equal(result.Spec.Template.Spec.Containers[0].Args, wantArgs) {
+					t.Fatalf("manager args = %v, want %v", result.Spec.Template.Spec.Containers[0].Args, wantArgs)
+				}
 			}
 			if result.Spec.Template.Spec.ImagePullSecrets[0].Name != "registry-credentials" {
 				t.Fatal("lost image pull secret")
@@ -242,7 +257,7 @@ func TestManagerUpgrade_TLSDeploymentServiceLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantPorts := 4
-			if failRollout {
+			if tc.failRollout {
 				wantPorts = 1
 			}
 			if len(currentSvc.Spec.Ports) != wantPorts || currentSvc.ResourceVersion != "9" {
@@ -277,11 +292,11 @@ func TestManagerUpgrade_TLSDeploymentServiceLifecycle(t *testing.T) {
 func TestManagerImages_RollbackAndPodSelection(t *testing.T) {
 	ctx := context.Background()
 	const ns = "team"
-	dep := genDeploySpec(ns, "desired-image", "")
+	dep := genDeploySpec(ns, "desired-image", "", false)
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "manager", Namespace: ns, Labels: map[string]string{"app": config.ConfigMapPodTrafficManager}}, Spec: dep.Spec.Template.Spec, Status: v1.PodStatus{Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}, ContainerStatuses: []v1.ContainerStatus{{Ready: true}}}}
 	pod.Spec.Containers[0].Image = "rollback-image"
 	// The pod and deployment must not share the container backing array.
-	dep = genDeploySpec(ns, "desired-image", "")
+	dep = genDeploySpec(ns, "desired-image", "", false)
 	cs := fake.NewSimpleClientset(dep, pod)
 	desired, running, err := Images(ctx, cs, ns)
 	if err != nil || desired != "desired-image" || running != "rollback-image" {

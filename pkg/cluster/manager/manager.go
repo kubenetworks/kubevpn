@@ -28,12 +28,13 @@ type Config struct {
 	WorkloadNamespace   string
 	Image               string
 	ImagePullSecretName string
+	Debug               bool
 }
 
 // Ensure creates or reuses a ready traffic manager, then provisions its capabilities.
 // Reusing a central manager never requires the connecting user to manage RBAC.
 func Ensure(ctx context.Context, cfg Config) error {
-	created, err := createOutboundPod(ctx, cfg.Clientset, cfg.ManagerNamespace, cfg.Image, cfg.ImagePullSecretName)
+	created, err := createOutboundPod(ctx, cfg.Clientset, cfg.ManagerNamespace, cfg.Image, cfg.ImagePullSecretName, cfg.Debug)
 	if err != nil {
 		return fmt.Errorf("%w: %w", err, config.ErrTrafficManagerDeploy)
 	}
@@ -80,7 +81,7 @@ func waitForManagerPod(ctx context.Context, clientset kubernetes.Interface, name
 
 // createOutboundPod reports whether this call created the traffic manager, rather
 // than reusing a running manager with an existing Deployment.
-func createOutboundPod(ctx context.Context, clientset kubernetes.Interface, namespace, image, imagePullSecretName string) (created bool, err error) {
+func createOutboundPod(ctx context.Context, clientset kubernetes.Interface, namespace, image, imagePullSecretName string, debug bool) (created bool, err error) {
 	var exists bool
 	exists, err = DetectPodExists(ctx, clientset, namespace)
 	if err != nil {
@@ -195,7 +196,7 @@ func createOutboundPod(ctx context.Context, clientset kubernetes.Interface, name
 
 	// 8) create deployment
 	plog.StepStart(ctx, "Creating Deployment")
-	deploy := genDeploySpec(namespace, image, imagePullSecretName)
+	deploy := genDeploySpec(namespace, image, imagePullSecretName, debug)
 	deploy, err = clientset.AppsV1().Deployments(namespace).Create(ctx, deploy, metav1.CreateOptions{})
 	if err != nil {
 		return false, fmt.Errorf("failed to create deployment for %s: %w", config.ConfigMapPodTrafficManager, err)

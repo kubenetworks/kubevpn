@@ -1,0 +1,96 @@
+=== localproxy host-egress CPU ===
+File: localproxy.test
+Type: cpu
+Time: 2026-12-12 20:39:41 CST
+Duration: 5.30s, Total samples = 10.79s (203.41%)
+Showing nodes accounting for 10.77s, 99.81% of 10.79s total
+Dropped 5 nodes (cum <= 0.05s)
+Showing top 40 nodes out of 45
+      flat  flat%   sum%        cum   cum%
+     8.36s 77.48% 77.48%      8.36s 77.48%  syscall.rawsyscalln
+     1.63s 15.11% 92.59%      1.63s 15.11%  runtime.kevent
+     0.45s  4.17% 96.76%      0.45s  4.17%  runtime.pthread_cond_wait
+     0.33s  3.06% 99.81%      0.33s  3.06%  runtime.pthread_cond_signal
+         0     0% 99.81%      1.83s 16.96%  github.com/wencaiwulue/kubevpn/v2/pkg/localproxy.(*proxyBenchSink).accept.func1
+         0     0% 99.81%      1.68s 15.57%  github.com/wencaiwulue/kubevpn/v2/pkg/localproxy.BenchmarkProxyOutThroughput.func1.2
+         0     0% 99.81%      4.85s 44.95%  github.com/wencaiwulue/kubevpn/v2/pkg/localproxy.relayConns.func1
+         0     0% 99.81%      1.68s 15.57%  github.com/wencaiwulue/kubevpn/v2/pkg/localproxy.writeProxyBenchAll
+         0     0% 99.81%      3.39s 31.42%  internal/poll.(*FD).Read
+         0     0% 99.81%      4.97s 46.06%  internal/poll.(*FD).Write
+         0     0% 99.81%      8.36s 77.48%  internal/poll.ignoringEINTRIO (inline)
+         0     0% 99.81%      4.85s 44.95%  io.Copy (inline)
+         0     0% 99.81%      4.85s 44.95%  io.copyBuffer
+         0     0% 99.81%      4.85s 44.95%  net.(*TCPConn).ReadFrom
+         0     0% 99.81%      4.85s 44.95%  net.(*TCPConn).WriteTo
+         0     0% 99.81%      4.85s 44.95%  net.(*TCPConn).readFrom
+         0     0% 99.81%      4.85s 44.95%  net.(*TCPConn).writeTo
+         0     0% 99.81%      3.39s 31.42%  net.(*conn).Read
+         0     0% 99.81%      4.97s 46.06%  net.(*conn).Write
+         0     0% 99.81%      3.39s 31.42%  net.(*netFD).Read
+         0     0% 99.81%      4.97s 46.06%  net.(*netFD).Write
+         0     0% 99.81%      4.85s 44.95%  net.genericReadFrom
+         0     0% 99.81%      4.85s 44.95%  net.genericWriteTo
+         0     0% 99.81%      2.25s 20.85%  runtime.findRunnable
+         0     0% 99.81%      0.15s  1.39%  runtime.injectglist
+         0     0% 99.81%      0.09s  0.83%  runtime.injectglist.func1
+         0     0% 99.81%      0.44s  4.08%  runtime.mPark (inline)
+         0     0% 99.81%      2.43s 22.52%  runtime.mcall
+         0     0% 99.81%      1.63s 15.11%  runtime.netpoll
+         0     0% 99.81%      0.44s  4.08%  runtime.notesleep
+         0     0% 99.81%      0.33s  3.06%  runtime.notewakeup
+         0     0% 99.81%      2.43s 22.52%  runtime.park_m
+         0     0% 99.81%      0.18s  1.67%  runtime.resetspinning
+         0     0% 99.81%      2.43s 22.52%  runtime.schedule
+         0     0% 99.81%      0.45s  4.17%  runtime.semasleep
+         0     0% 99.81%      0.33s  3.06%  runtime.semawakeup
+         0     0% 99.81%      0.33s  3.06%  runtime.startm
+         0     0% 99.81%      0.44s  4.08%  runtime.stopm
+         0     0% 99.81%      0.24s  2.22%  runtime.wakep
+         0     0% 99.81%      3.39s 31.42%  syscall.Read (inline)
+=== localproxy host-egress alloc_space ===
+File: localproxy.test
+Type: alloc_space
+Time: 2026-12-12 20:39:47 CST
+Showing nodes accounting for 11444.38kB, 100% of 11444.38kB total
+Showing top 40 nodes out of 81
+      flat  flat%   sum%        cum   cum%
+ 3125.03kB 27.31% 27.31%  3125.03kB 27.31%  runtime.mallocgc
+ 1184.27kB 10.35% 37.65%  1184.27kB 10.35%  runtime/pprof.StartCPUProfile
+ 1024.04kB  8.95% 46.60%  1024.04kB  8.95%  crypto/internal/fips140/nistec.NewP384Point (inline)
+ 1024.02kB  8.95% 55.55%  1024.02kB  8.95%  github.com/gogo/protobuf/proto.RegisterType
+  902.59kB  7.89% 63.44%   902.59kB  7.89%  compress/flate.NewWriter (inline)
+  548.84kB  4.80% 68.23%  1071.54kB  9.36%  k8s.io/apimachinery/pkg/runtime.(*Scheme).AddKnownTypeWithName
+  528.17kB  4.62% 72.85%   528.17kB  4.62%  github.com/wencaiwulue/kubevpn/v2/pkg/localproxy.(*proxyBenchSink).accept.func1
+  528.17kB  4.62% 77.46%   528.17kB  4.62%  github.com/wencaiwulue/kubevpn/v2/pkg/localproxy.BenchmarkProxyOutThroughput.func1
+  522.70kB  4.57% 82.03%   522.70kB  4.57%  k8s.io/apimachinery/pkg/conversion.ConversionFuncs.AddUntyped
+  519.03kB  4.54% 86.57%   519.03kB  4.54%  google.golang.org/protobuf/internal/filedesc.(*File).initDecls (inline)
+  513.50kB  4.49% 91.05%   513.50kB  4.49%  regexp/syntax.(*compiler).inst (inline)
+  512.02kB  4.47% 95.53%   512.02kB  4.47%  github.com/prometheus/client_golang/prometheus.(*Registry).Register
+  512.01kB  4.47%   100%   512.01kB  4.47%  testing.pcToName
+         0     0%   100%   902.59kB  7.89%  compress/gzip.(*Writer).Write
+         0     0%   100%  1024.04kB  8.95%  crypto/ecdsa.ParseRawPrivateKey
+         0     0%   100%  1024.04kB  8.95%  crypto/ecdsa.parseRawPrivateKey[go.shape.*crypto/internal/fips140/nistec.P384Point]
+         0     0%   100%  1024.04kB  8.95%  crypto/internal/fips140/nistec.(*P384Point).ScalarBaseMult
+         0     0%   100%  1024.04kB  8.95%  crypto/internal/fips140/nistec.(*P384Point).generatorTable
+         0     0%   100%  1024.04kB  8.95%  crypto/internal/fips140/nistec.(*P384Point).generatorTable.func1
+         0     0%   100%  1024.04kB  8.95%  crypto/tls.X509KeyPair
+         0     0%   100%  1024.04kB  8.95%  crypto/tls.parsePrivateKey
+         0     0%   100%  1024.04kB  8.95%  crypto/x509.ParseECPrivateKey (inline)
+         0     0%   100%  1024.04kB  8.95%  crypto/x509.parseECPrivateKey
+         0     0%   100%   519.03kB  4.54%  github.com/google/gnostic-models/openapiv2.file_openapiv2_OpenAPIv2_proto_init
+         0     0%   100%   519.03kB  4.54%  github.com/google/gnostic-models/openapiv2.init.0
+         0     0%   100%   512.02kB  4.47%  github.com/prometheus/client_golang/prometheus.(*Registry).MustRegister
+         0     0%   100%   512.02kB  4.47%  github.com/prometheus/client_golang/prometheus.MustRegister (inline)
+         0     0%   100%   512.02kB  4.47%  github.com/prometheus/client_golang/prometheus.init.0
+         0     0%   100%   513.50kB  4.49%  github.com/syncthing/syncthing/lib/build.init
+         0     0%   100%  1024.04kB  8.95%  github.com/wencaiwulue/kubevpn/v2/pkg/config.init.2
+         0     0%   100%   519.03kB  4.54%  google.golang.org/protobuf/internal/filedesc.Builder.Build
+         0     0%   100%   519.03kB  4.54%  google.golang.org/protobuf/internal/filedesc.newRawFile
+         0     0%   100%   519.03kB  4.54%  google.golang.org/protobuf/internal/filetype.Builder.Build
+         0     0%   100%   548.84kB  4.80%  k8s.io/api/networking/v1alpha1.addKnownTypes
+         0     0%   100%  1024.02kB  8.95%  k8s.io/api/policy/v1.init.0
+         0     0%   100%   522.70kB  4.57%  k8s.io/api/policy/v1beta1.addKnownTypes
+         0     0%   100%   522.70kB  4.57%  k8s.io/apimachinery/pkg/conversion.(*Converter).RegisterGeneratedUntypedConversionFunc (inline)
+         0     0%   100%   522.70kB  4.57%  k8s.io/apimachinery/pkg/runtime.(*Scheme).AddGeneratedConversionFunc (inline)
+         0     0%   100%  1071.54kB  9.36%  k8s.io/apimachinery/pkg/runtime.(*Scheme).AddKnownTypes
+         0     0%   100%  1071.54kB  9.36%  k8s.io/apimachinery/pkg/runtime.(*SchemeBuilder).AddToScheme

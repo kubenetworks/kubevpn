@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/tunnel/internal/netstack"
@@ -377,26 +378,41 @@ func TestRouteLifetime_ClosedCannotRegister(t *testing.T) {
 	}
 }
 
-// Blocks either after a complete first payload has been read (before AddRoute),
-// or at the next header read (after that payload has registered and been injected).
+// Blocks after the first header and payload have been read from the transport,
+// but before that payload is returned (before AddRoute), or before the next
+// header is read from the transport (after the first payload was registered and
+// injected). Capping each read keeps those boundaries visible through bufio.
 type lifetimeReadBarrier struct {
 	net.Conn
-	beforeAdd bool
-	reads     int
-	entered   chan struct{}
-	release   chan struct{}
+	beforeAdd        bool
+	headerRead       bool
+	payloadRemaining int
+	entered          chan struct{}
+	release          chan struct{}
 }
 
 func (c *lifetimeReadBarrier) Read(b []byte) (int, error) {
-	c.reads++
-	if !c.beforeAdd && c.reads == 3 {
+	if c.headerRead && c.payloadRemaining == 0 && !c.beforeAdd {
 		close(c.entered)
 		<-c.release
 	}
+	readLen := 2
+	if c.headerRead && c.payloadRemaining > 0 {
+		readLen = c.payloadRemaining
+	}
+	if len(b) > readLen {
+		b = b[:readLen]
+	}
 	n, err := io.ReadFull(c.Conn, b)
-	if c.beforeAdd && c.reads == 2 {
-		close(c.entered)
-		<-c.release
+	if !c.headerRead && n == 2 {
+		c.headerRead = true
+		c.payloadRemaining = int(binary.BigEndian.Uint16(b))
+	} else if c.headerRead && c.payloadRemaining > 0 {
+		c.payloadRemaining -= n
+		if c.payloadRemaining == 0 && c.beforeAdd {
+			close(c.entered)
+			<-c.release
+		}
 	}
 	return n, err
 }

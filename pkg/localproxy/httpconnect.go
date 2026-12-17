@@ -25,6 +25,8 @@ func serveHTTPConnect(ctx context.Context, ln net.Listener, connector Connector)
 }
 
 func handleHTTPConnectConn(ctx context.Context, conn net.Conn, connector Connector) {
+	stopClientClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClientClose()
 	defer conn.Close()
 
 	reader := bufio.NewReader(conn)
@@ -53,6 +55,8 @@ func handleHTTPConnectConn(ctx context.Context, conn net.Conn, connector Connect
 		_, _ = fmt.Fprint(conn, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 		return
 	}
+	stopRemoteClose := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	defer stopRemoteClose()
 	defer remote.Close()
 
 	_, _ = fmt.Fprint(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")

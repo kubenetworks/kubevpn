@@ -29,7 +29,7 @@ func (c *ConnectOptions) UpgradeDeploy(ctx context.Context) error {
 	}
 	plog.StepStart(ctx, "Upgrading traffic manager")
 	plog.G(ctx).Debugf("Set image %s --> %s...", serverImg, c.Image)
-	if err := manager.Upgrade(ctx, c.factory, c.ManagerNamespace, c.Image); err != nil {
+	if err := manager.Upgrade(ctx, c.factory, c.ManagerNamespace, c.Image, c.ManagerDebug); err != nil {
 		return err
 	}
 	plog.StepDone(ctx, "Upgraded traffic manager to %s", config.Version)

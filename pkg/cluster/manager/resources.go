@@ -258,7 +258,7 @@ func grpcProbes(port int32) (*v1.Probe, *v1.Probe, *v1.Probe) {
 		&v1.Probe{ProbeHandler: handler, InitialDelaySeconds: 1, PeriodSeconds: 2, FailureThreshold: 15}
 }
 
-func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deployment {
+func genDeploySpec(namespace, image, imagePullSecretName string, debug bool) *appsv1.Deployment {
 	resources := v1.ResourceRequirements{
 		Requests: map[v1.ResourceName]resource.Quantity{
 			v1.ResourceCPU:    resource.MustParse("500m"),
@@ -268,6 +268,11 @@ func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deploym
 			v1.ResourceCPU:    resource.MustParse("2000m"),
 			v1.ResourceMemory: resource.MustParse("2048Mi"),
 		},
+	}
+
+	args := []string{"server"}
+	if debug {
+		args = append(args, "--debug")
 	}
 
 	deploy := &appsv1.Deployment{
@@ -298,7 +303,7 @@ func genDeploySpec(namespace, image, imagePullSecretName string) *appsv1.Deploym
 						Name:    config.ContainerTrafficManager,
 						Image:   image,
 						Command: []string{"kubevpn"},
-						Args:    []string{"server", "--debug"},
+						Args:    args,
 						EnvFrom: []v1.EnvFromSource{{
 							SecretRef: &v1.SecretEnvSource{LocalObjectReference: v1.LocalObjectReference{
 								Name: config.ConfigMapPodTrafficManager,

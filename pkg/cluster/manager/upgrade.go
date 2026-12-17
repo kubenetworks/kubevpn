@@ -43,11 +43,11 @@ func Images(ctx context.Context, clientset kubernetes.Interface, namespace strin
 
 // Upgrade applies an image selected and compatibility-checked by the caller.
 // Deployment rollout failures are undone before the error is returned.
-func Upgrade(ctx context.Context, f cmdutil.Factory, namespace, image string) error {
+func Upgrade(ctx context.Context, f cmdutil.Factory, namespace, image string, debug bool) error {
 	if err := upgradeSecretSpec(ctx, f, namespace); err != nil {
 		return err
 	}
-	if err := upgradeDeploySpec(ctx, f, namespace, config.ConfigMapPodTrafficManager, image); err != nil {
+	if err := upgradeDeploySpec(ctx, f, namespace, config.ConfigMapPodTrafficManager, image, debug); err != nil {
 		return err
 	}
 	if err := upgradeServiceSpec(ctx, f, namespace); err != nil {
@@ -60,7 +60,7 @@ func Upgrade(ctx context.Context, f cmdutil.Factory, namespace, image string) er
 	return ensureNodeAgentDaemonSet(ctx, clientset, namespace, image)
 }
 
-func upgradeDeploySpec(ctx context.Context, f cmdutil.Factory, ns, name, image string) error {
+func upgradeDeploySpec(ctx context.Context, f cmdutil.Factory, ns, name, image string, debug bool) error {
 	r := f.NewBuilder().
 		WithScheme(scheme.Scheme, scheme.Scheme.PrioritizedVersionsAllGroups()...).
 		NamespaceParam(ns).DefaultNamespace().
@@ -101,7 +101,7 @@ func upgradeDeploySpec(ctx context.Context, f cmdutil.Factory, ns, name, image s
 					break
 				}
 			}
-			deploySpec := genDeploySpec(ns, image, imagePullSecret)
+			deploySpec := genDeploySpec(ns, image, imagePullSecret, debug)
 			*spec = deploySpec.Spec.Template.Spec
 			return nil
 		})

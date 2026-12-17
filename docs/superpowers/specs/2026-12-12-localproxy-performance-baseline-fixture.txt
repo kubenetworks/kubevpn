@@ -1,0 +1,11 @@
+fixture_path=pkg/localproxy/relay_bench_test.go
+fixture_git_revision=c1b74e6652e7875ff55408e3e1a6f54969a55a9b
+fixture_git_blob=f3d5bfab6865cd9aebdeff88b0ebb2869a7b5399
+baseline_git_revision=c1b74e6652e7875ff55408e3e1a6f54969a55a9b
+captured_at_utc=2026-12-13T01:36:37Z
+machine=MacBookPro18,1
+hardware=Apple M1 Pro
+platform=Darwin 24.6.0 arm64
+initial_time_wait_before_connect=9
+throughput_command=go test ./pkg/localproxy -run '^$' -bench 'BenchmarkProxyOutThroughput$' -benchmem -benchtime=2s -count=5
+connect_command=go test ./pkg/localproxy -run '^$' -bench 'BenchmarkProxyOutConnect$' -benchmem -benchtime=200x -count=5

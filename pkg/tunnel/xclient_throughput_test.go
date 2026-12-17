@@ -383,9 +383,13 @@ func BenchmarkCrossClientMixedModes(b *testing.B) {
 	}
 }
 
-func (h *xclientHarness) runMixed(b *testing.B) {
+func (h *xclientHarness) runMixed(b *testing.B, optionalDstIP ...string) {
+	dstIP := xclientBIP
+	if len(optionalDstIP) > 0 {
+		dstIP = optionalDstIP[0]
+	}
 	ln := h.listen(b, func(c net.Conn) { _, _ = io.Copy(c, c) })
-	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFromSlice(net.ParseIP(xclientBIP).To4()), Port: uint16(ln.Addr().(*net.TCPAddr).Port)}
+	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFromSlice(net.ParseIP(dstIP).To4()), Port: uint16(ln.Addr().(*net.TCPAddr).Port)}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	request, err := gonet.DialContextTCP(ctx, h.clientA, addr, ipv4.ProtocolNumber)
@@ -525,6 +529,10 @@ func runFramedBatchWrites(b *testing.B, wrap func(net.Conn) net.Conn) {
 // BenchmarkCrossClientModes is the step-0 stats/transport comparison, restricted
 // to latency=0 and the current one-data-slot topology. Legacy names remain below.
 func BenchmarkCrossClientModes(b *testing.B) {
+	benchmarkCrossClientModes(b)
+}
+
+func benchmarkCrossClientModes(b *testing.B, optionalPath ...string) {
 	silenceDataPlaneLogs()
 	for _, encrypted := range []bool{false, true} {
 		transport := "rawTCP"
@@ -537,6 +545,9 @@ func BenchmarkCrossClientModes(b *testing.B) {
 				statsMode = "on"
 			}
 			for _, path := range []string{"crossclient", "cluster"} {
+				if len(optionalPath) > 0 && path != optionalPath[0] {
+					continue
+				}
 				for _, flows := range []int{1, 8} {
 					b.Run(fmt.Sprintf("%s/stats=%s/%s/flows=%d", transport, statsMode, path, flows), func(b *testing.B) {
 						h := newXClientHarnessMode(b, 0, encrypted, enabled, false)

@@ -1,0 +1,241 @@
+Wire connection read-buffer dual-path A/B results
+===============================================
+
+Decision: SELECT 0 bytes (direct reads; no candidate passed).
+Scope: Task 3 evidence selection only. Production/fixture/runner changes are not part of this commit.
+Real cluster, real inter-client, port-forward, and SSH environments: NOT VERIFIED.
+
+1. Evidence inventory and provenance
+-------------------------------------
+source_git_revision=125acfd039a9f2ff32bba9723b4473730bfde15b
+fixture_path=pkg/tunnel/xclient_throughput_test.go
+fixture_git_blob=44cc98424b9330eb2c5239ded595a2819a38cabe
+benchmark_fixture_path=pkg/tunnel/netstack_buffer_bench_test.go
+benchmark_fixture_git_blob=c9102e6f09b9a059bffc83d1d568c564ff76bf87
+production_path=pkg/internal/wire/conn.go
+production_git_blob=36c77ab68e0e52c55fd32e0009fbce86b9e69c4e
+runner_path=hack/perf/wire_buffer_ab.sh
+runner_git_blob=0e3539a5c731ae347d3445798140519faa444556
+All 60 path-specific result sets repeat the same source revision, fixture path, and fixture blob; all match HEAD and git hash-object.
+Every result set has two PASS/ok markers (Throughput and Connect), 12 unique scenarios, and no FAIL or panic.
+Result headers: cpu: Apple M1 Pro; goarch: arm64; goos: darwin
+Host platform: macOS-15.7.3-arm64-arm-64bit; machine=arm64.
+Go toolchain: go1.26.5 darwin/arm64.
+benchstat binary: go1.26.5; golang.org/x/perf v0.0.0-20261209194708-331cfee220ce; GOOS=darwin GOARCH=arm64.
+Full binary build metadata is preserved in .superpowers/wire-benchstat-version.txt.
+
+candidates=3; matched_path_pairs=30 (5 per candidate per path); arms=60; path_specific_result_sets=60
+benchmark_rows=720: Modes=480, MixedModes=120, Connect=120
+Connect rows all have exactly 200 iterations; total fixed Connect iterations=24000
+Throughput_path_invocations=60; Connect_path_invocations=60; Connect_arms_with_bounded_wait=30
+PASS_markers=120; FAIL=0; panic=0; missing_or_duplicate_scenarios=0
+time_sidecars=120 (throughput=60, connect=60); overlays=30; benchstat_reports=6
+ordering_csv=120 rows recording sidecar path, phase, and original UTC modification timestamp, sorted chronologically
+aggregate_files_verified=12 (byte-identical to their five numbered pair files)
+timewait_log_lines=1001; final_TIME_WAIT_max=10
+evidence_files_under_.superpowers/wire-read-buffer=231 (includes ordering.csv)
+Every Throughput sidecar predates every Connect sidecar (last Throughput=2026-12-14T02:45:45.504415101Z; first Connect=2026-12-14T02:46:18.432652501Z). Throughput and Connect arm order alternated by pair. ordering.csv is included in the raw archive.
+
+2. Calculation and gate definitions
+-----------------------------------
+Control=0 bytes (direct reads); candidates=4096, 16384, 65536 bytes. Five matched pairs per candidate and path.
+Primary cluster row: BenchmarkNetstackBufferClusterModes/TLS/stats=on/cluster/flows=1.
+Primary inter-client row: BenchmarkNetstackBufferInterClientModes/TLS/stats=on/crossclient/flows=1.
+Primary medians are medians of the five per-arm MB/s values. Gain=100*(candidate/control-1); improved pairs require strictly greater candidate MB/s.
+A qualifying path requires median gain >=10%, at least 4/5 improved pairs, and p<0.05. Each p-value below comes only from that exact primary row in the benchstat B/s table (n=5), never sec/op, B/op, allocs/op, bulk-B/s, or latency tables.
+A candidate requires at least one qualifying path. For each qualifying path, the other path must not regress >5% in primary throughput, Connect p99, or CPU/byte.
+Every flows=8 and MixedModes bulk-MB/s median must not regress >5%. Every Connect p99, B/op, and allocs/op median must not regress >5%. Exactly 5% is allowed. Connect p95 is reported but is not a retention gate. All control baselines were present and >0.
+Connect median gates: B/op+allocs/op=24/24 PASS (3 candidates*4 Connect scenarios*2 metrics); including p99, total Connect median gates=36 (3 candidates*4 Connect scenarios*3 metrics).
+Throughput/mixed benchmark_bytes=iterations*ns/op*MB/s*1e-3 (bulk-MB/s uses the same formula). Connect benchmark_bytes=200*64 per row from fixture b.SetBytes(64), avoiding its rounded MB/s display.
+For each path-specific result set, total CPU/byte=(throughput user+sys + Connect user+sys)/(all 10 Throughput/Mixed benchmark bytes + both Connect benchmark bytes), in seconds/byte (s/B).
+Reported CPU/byte medians are medians of the five per-result-set ratios. CPU regression=100*(candidate/control-1); positive is worse. CPU pair direction uses strictly lower candidate CPU/byte as improved.
+If several candidates pass, the smallest is retained only when its absolute qualifying-path primary candidate median is at least 98% of the best passing absolute primary median. If both paths qualify, the higher qualifying-path median is the comparison score.
+
+3. Candidate 4 KiB (4096 bytes)
+-----------------------------------------
+PRIMARY cluster: NetstackBufferClusterModes/TLS/stats=on/cluster/flows=1
+  control_median=247.820 MB/s candidate_median=244.110 MB/s gain=-1.497054%
+  pairs(control->candidate,direction): 1:247.820->246.960(down_or_equal), 2:249.730->240.470(down_or_equal), 3:230.400->240.370(up), 4:251.560->248.900(down_or_equal), 5:242.330->244.110(up)
+  improved_pairs=2/5 B/s_p=0.548 n=5 qualifying=REJECT
+  qualification_reason=gain -1.497054% <10%; improved pairs 2/5 <4/5; B/s p=0.548 >=0.05
+  CPU/byte control_median=5.638491399e-08 s/B candidate_median=4.693317299e-08 s/B regression=-16.762890% improved_pairs=5/5
+  CPU/byte control_pairs_s/B=[5.223169173e-08,5.623633261e-08,5.740120821e-08,5.655192288e-08,5.638491399e-08]
+  CPU/byte candidate_pairs_s/B=[4.588753766e-08,4.874900462e-08,4.686245257e-08,4.693317299e-08,4.767500480e-08]
+  CPU_5pct_budget=PASS
+PRIMARY crossclient: NetstackBufferInterClientModes/TLS/stats=on/crossclient/flows=1
+  control_median=275.020 MB/s candidate_median=280.610 MB/s gain=+2.032579%
+  pairs(control->candidate,direction): 1:264.490->263.480(down_or_equal), 2:283.810->283.420(down_or_equal), 3:275.020->260.990(down_or_equal), 4:259.350->280.610(up), 5:297.500->285.470(down_or_equal)
+  improved_pairs=1/5 B/s_p=1.000 n=5 qualifying=REJECT
+  qualification_reason=gain +2.032579% <10%; improved pairs 1/5 <4/5; B/s p=1.000 >=0.05
+  CPU/byte control_median=5.167925330e-08 s/B candidate_median=3.953336074e-08 s/B regression=-23.502454% improved_pairs=5/5
+  CPU/byte control_pairs_s/B=[5.451917223e-08,5.576626546e-08,5.011969857e-08,4.400460749e-08,5.167925330e-08]
+  CPU/byte candidate_pairs_s/B=[3.882189974e-08,3.954408421e-08,3.833303606e-08,4.054712410e-08,3.953336074e-08]
+  CPU_5pct_budget=PASS
+QUALIFYING_PATHS=none
+OTHER_PATH_GUARD=NOT_REACHED (no qualifying path)
+MULTI_FLOW_GUARD=PASS; scenarios=12; violations=0
+  cluster NetstackBufferClusterMixedModes/TLS/stats=on bulk-MB/s control=239.800 candidate=237.500 change=-0.959133% PASS
+  cluster NetstackBufferClusterMixedModes/rawTCP/stats=on bulk-MB/s control=155.800 candidate=218.600 change=+40.308087% PASS
+  cluster NetstackBufferClusterModes/TLS/stats=off/cluster/flows=8 MB/s control=244.100 candidate=238.140 change=-2.441622% PASS
+  cluster NetstackBufferClusterModes/TLS/stats=on/cluster/flows=8 MB/s control=242.120 candidate=239.210 change=-1.201883% PASS
+  cluster NetstackBufferClusterModes/rawTCP/stats=off/cluster/flows=8 MB/s control=153.330 candidate=220.030 change=+43.500946% PASS
+  cluster NetstackBufferClusterModes/rawTCP/stats=on/cluster/flows=8 MB/s control=154.340 candidate=220.370 change=+42.782169% PASS
+  crossclient NetstackBufferInterClientMixedModes/TLS/stats=on bulk-MB/s control=281.700 candidate=283.800 change=+0.745474% PASS
+  crossclient NetstackBufferInterClientMixedModes/rawTCP/stats=on bulk-MB/s control=157.300 candidate=258.800 change=+64.526383% PASS
+  crossclient NetstackBufferInterClientModes/TLS/stats=off/crossclient/flows=8 MB/s control=294.370 candidate=292.970 change=-0.475592% PASS
+  crossclient NetstackBufferInterClientModes/TLS/stats=on/crossclient/flows=8 MB/s control=277.860 candidate=279.220 change=+0.489455% PASS
+  crossclient NetstackBufferInterClientModes/rawTCP/stats=off/crossclient/flows=8 MB/s control=161.220 candidate=264.850 change=+64.278625% PASS
+  crossclient NetstackBufferInterClientModes/rawTCP/stats=on/crossclient/flows=8 MB/s control=156.380 candidate=254.920 change=+63.013173% PASS
+CONNECT_GUARD=REJECT; gated_metrics=12; violations=1
+  cluster NetstackBufferClusterConnect/rawTCP/stats=on
+    p95_us control=1066.000 candidate=814.000 us (informational) regression=-23.639775% INFO
+    p99_us control=1430.000 candidate=1190.000 us regression=-16.783217% PASS
+    B_per_op control=194363.000 candidate=193662.000 B/op regression=-0.360665% PASS
+    allocs_per_op control=349.000 candidate=349.000 allocs/op regression=+0.000000% PASS
+  cluster NetstackBufferClusterConnect/TLS/stats=on
+    p95_us control=964.400 candidate=975.500 us (informational) regression=+1.150975% INFO
+    p99_us control=1270.000 candidate=1305.000 us regression=+2.755906% PASS
+    B_per_op control=190884.000 candidate=191749.000 B/op regression=+0.453155% PASS
+    allocs_per_op control=346.000 candidate=346.000 allocs/op regression=+0.000000% PASS
+  crossclient NetstackBufferInterClientConnect/rawTCP/stats=on
+    p95_us control=871.800 candidate=867.500 us (informational) regression=-0.493232% INFO
+    p99_us control=1185.000 candidate=1331.000 us regression=+12.320675% REJECT
+    B_per_op control=192210.000 candidate=192960.000 B/op regression=+0.390198% PASS
+    allocs_per_op control=387.000 candidate=387.000 allocs/op regression=+0.000000% PASS
+  crossclient NetstackBufferInterClientConnect/TLS/stats=on
+    p95_us control=1006.000 candidate=894.600 us (informational) regression=-11.073559% INFO
+    p99_us control=1439.000 candidate=1345.000 us regression=-6.532314% PASS
+    B_per_op control=190924.000 candidate=190249.000 B/op regression=-0.353544% PASS
+    allocs_per_op control=384.000 candidate=383.000 allocs/op regression=-0.260417% PASS
+CANDIDATE_DECISION=REJECT: no path satisfies median>=10%, pairs>=4/5, and B/s p<0.05; crossclient NetstackBufferInterClientConnect/rawTCP/stats=on request-p99-us regression +12.320675% >5%
+
+3. Candidate 16 KiB (16384 bytes)
+-----------------------------------------
+PRIMARY cluster: NetstackBufferClusterModes/TLS/stats=on/cluster/flows=1
+  control_median=241.320 MB/s candidate_median=241.910 MB/s gain=+0.244489%
+  pairs(control->candidate,direction): 1:241.320->246.520(up), 2:233.690->248.720(up), 3:239.530->241.040(up), 4:244.590->241.910(down_or_equal), 5:256.460->240.890(down_or_equal)
+  improved_pairs=3/5 B/s_p=0.690 n=5 qualifying=REJECT
+  qualification_reason=gain +0.244489% <10%; improved pairs 3/5 <4/5; B/s p=0.690 >=0.05
+  CPU/byte control_median=5.427574276e-08 s/B candidate_median=4.364177345e-08 s/B regression=-19.592490% improved_pairs=5/5
+  CPU/byte control_pairs_s/B=[5.391093220e-08,5.427574276e-08,5.297276790e-08,5.731291383e-08,5.590768411e-08]
+  CPU/byte candidate_pairs_s/B=[4.372942361e-08,4.352068428e-08,4.483941649e-08,4.364177345e-08,4.264845748e-08]
+  CPU_5pct_budget=PASS
+PRIMARY crossclient: NetstackBufferInterClientModes/TLS/stats=on/crossclient/flows=1
+  control_median=261.520 MB/s candidate_median=254.170 MB/s gain=-2.810493%
+  pairs(control->candidate,direction): 1:259.650->261.320(up), 2:285.820->249.120(down_or_equal), 3:264.510->254.170(down_or_equal), 4:261.520->281.440(up), 5:260.380->248.880(down_or_equal)
+  improved_pairs=2/5 B/s_p=0.222 n=5 qualifying=REJECT
+  qualification_reason=gain -2.810493% <10%; improved pairs 2/5 <4/5; B/s p=0.222 >=0.05
+  CPU/byte control_median=5.170773850e-08 s/B candidate_median=3.826774252e-08 s/B regression=-25.992233% improved_pairs=5/5
+  CPU/byte control_pairs_s/B=[4.834578707e-08,5.120849500e-08,5.466696663e-08,5.449467576e-08,5.170773850e-08]
+  CPU/byte candidate_pairs_s/B=[3.763296632e-08,3.774950936e-08,3.826774252e-08,3.881194499e-08,3.923268802e-08]
+  CPU_5pct_budget=PASS
+QUALIFYING_PATHS=none
+OTHER_PATH_GUARD=NOT_REACHED (no qualifying path)
+MULTI_FLOW_GUARD=PASS; scenarios=12; violations=0
+  cluster NetstackBufferClusterMixedModes/TLS/stats=on bulk-MB/s control=244.000 candidate=245.000 change=+0.409836% PASS
+  cluster NetstackBufferClusterMixedModes/rawTCP/stats=on bulk-MB/s control=154.800 candidate=245.800 change=+58.785530% PASS
+  cluster NetstackBufferClusterModes/TLS/stats=off/cluster/flows=8 MB/s control=238.380 candidate=243.890 change=+2.311436% PASS
+  cluster NetstackBufferClusterModes/TLS/stats=on/cluster/flows=8 MB/s control=237.770 candidate=240.480 change=+1.139757% PASS
+  cluster NetstackBufferClusterModes/rawTCP/stats=off/cluster/flows=8 MB/s control=153.690 candidate=247.950 change=+61.331251% PASS
+  cluster NetstackBufferClusterModes/rawTCP/stats=on/cluster/flows=8 MB/s control=153.980 candidate=245.400 change=+59.371347% PASS
+  crossclient NetstackBufferInterClientMixedModes/TLS/stats=on bulk-MB/s control=281.800 candidate=284.700 change=+1.029099% PASS
+  crossclient NetstackBufferInterClientMixedModes/rawTCP/stats=on bulk-MB/s control=155.400 candidate=290.600 change=+87.001287% PASS
+  crossclient NetstackBufferInterClientModes/TLS/stats=off/crossclient/flows=8 MB/s control=291.590 candidate=298.340 change=+2.314894% PASS
+  crossclient NetstackBufferInterClientModes/TLS/stats=on/crossclient/flows=8 MB/s control=280.160 candidate=279.230 change=-0.331953% PASS
+  crossclient NetstackBufferInterClientModes/rawTCP/stats=off/crossclient/flows=8 MB/s control=162.050 candidate=304.060 change=+87.633446% PASS
+  crossclient NetstackBufferInterClientModes/rawTCP/stats=on/crossclient/flows=8 MB/s control=157.910 candidate=292.920 change=+85.498069% PASS
+CONNECT_GUARD=REJECT; gated_metrics=12; violations=4
+  cluster NetstackBufferClusterConnect/rawTCP/stats=on
+    p95_us control=591.200 candidate=928.500 us (informational) regression=+57.053451% INFO
+    p99_us control=977.100 candidate=1253.000 us regression=+28.236619% REJECT
+    B_per_op control=192718.000 candidate=193305.000 B/op regression=+0.304590% PASS
+    allocs_per_op control=349.000 candidate=349.000 allocs/op regression=+0.000000% PASS
+  cluster NetstackBufferClusterConnect/TLS/stats=on
+    p95_us control=684.000 candidate=801.600 us (informational) regression=+17.192982% INFO
+    p99_us control=1019.000 candidate=1205.000 us regression=+18.253189% REJECT
+    B_per_op control=190806.000 candidate=191571.000 B/op regression=+0.400931% PASS
+    allocs_per_op control=345.000 candidate=346.000 allocs/op regression=+0.289855% PASS
+  crossclient NetstackBufferInterClientConnect/rawTCP/stats=on
+    p95_us control=841.000 candidate=1187.000 us (informational) regression=+41.141498% INFO
+    p99_us control=1160.000 candidate=1631.000 us regression=+40.603448% REJECT
+    B_per_op control=191992.000 candidate=190819.000 B/op regression=-0.610963% PASS
+    allocs_per_op control=387.000 candidate=386.000 allocs/op regression=-0.258398% PASS
+  crossclient NetstackBufferInterClientConnect/TLS/stats=on
+    p95_us control=982.800 candidate=950.300 us (informational) regression=-3.306878% INFO
+    p99_us control=1231.000 candidate=1430.000 us regression=+16.165719% REJECT
+    B_per_op control=191747.000 candidate=190377.000 B/op regression=-0.714483% PASS
+    allocs_per_op control=384.000 candidate=384.000 allocs/op regression=+0.000000% PASS
+CANDIDATE_DECISION=REJECT: no path satisfies median>=10%, pairs>=4/5, and B/s p<0.05; cluster NetstackBufferClusterConnect/rawTCP/stats=on request-p99-us regression +28.236619% >5%; cluster NetstackBufferClusterConnect/TLS/stats=on request-p99-us regression +18.253189% >5%; crossclient NetstackBufferInterClientConnect/rawTCP/stats=on request-p99-us regression +40.603448% >5%; crossclient NetstackBufferInterClientConnect/TLS/stats=on request-p99-us regression +16.165719% >5%
+
+3. Candidate 64 KiB (65536 bytes)
+-----------------------------------------
+PRIMARY cluster: NetstackBufferClusterModes/TLS/stats=on/cluster/flows=1
+  control_median=248.860 MB/s candidate_median=244.610 MB/s gain=-1.707788%
+  pairs(control->candidate,direction): 1:249.650->243.130(down_or_equal), 2:248.860->252.550(up), 3:252.790->244.610(down_or_equal), 4:237.940->246.860(up), 5:244.040->243.480(down_or_equal)
+  improved_pairs=2/5 B/s_p=0.690 n=5 qualifying=REJECT
+  qualification_reason=gain -1.707788% <10%; improved pairs 2/5 <4/5; B/s p=0.690 >=0.05
+  CPU/byte control_median=5.487945647e-08 s/B candidate_median=4.374436484e-08 s/B regression=-20.290091% improved_pairs=5/5
+  CPU/byte control_pairs_s/B=[5.487945647e-08,5.464943545e-08,5.492980142e-08,5.590025140e-08,5.427686233e-08]
+  CPU/byte candidate_pairs_s/B=[4.309631198e-08,4.521550635e-08,4.388919873e-08,4.374436484e-08,4.163409508e-08]
+  CPU_5pct_budget=PASS
+PRIMARY crossclient: NetstackBufferInterClientModes/TLS/stats=on/crossclient/flows=1
+  control_median=266.710 MB/s candidate_median=258.270 MB/s gain=-3.164486%
+  pairs(control->candidate,direction): 1:258.300->258.270(down_or_equal), 2:243.280->292.920(up), 3:294.840->292.060(down_or_equal), 4:266.710->258.090(down_or_equal), 5:285.460->257.290(down_or_equal)
+  improved_pairs=1/5 B/s_p=0.841 n=5 qualifying=REJECT
+  qualification_reason=gain -3.164486% <10%; improved pairs 1/5 <4/5; B/s p=0.841 >=0.05
+  CPU/byte control_median=5.256576163e-08 s/B candidate_median=3.761349965e-08 s/B regression=-28.444869% improved_pairs=5/5
+  CPU/byte control_pairs_s/B=[5.032147192e-08,5.344155584e-08,5.256576163e-08,5.575238641e-08,5.069380982e-08]
+  CPU/byte candidate_pairs_s/B=[3.919084192e-08,3.603311960e-08,3.739555459e-08,4.021867782e-08,3.761349965e-08]
+  CPU_5pct_budget=PASS
+QUALIFYING_PATHS=none
+OTHER_PATH_GUARD=NOT_REACHED (no qualifying path)
+MULTI_FLOW_GUARD=PASS; scenarios=12; violations=0
+  cluster NetstackBufferClusterMixedModes/TLS/stats=on bulk-MB/s control=236.200 candidate=238.800 change=+1.100762% PASS
+  cluster NetstackBufferClusterMixedModes/rawTCP/stats=on bulk-MB/s control=156.600 candidate=254.100 change=+62.260536% PASS
+  cluster NetstackBufferClusterModes/TLS/stats=off/cluster/flows=8 MB/s control=238.070 candidate=238.810 change=+0.310833% PASS
+  cluster NetstackBufferClusterModes/TLS/stats=on/cluster/flows=8 MB/s control=238.500 candidate=237.630 change=-0.364780% PASS
+  cluster NetstackBufferClusterModes/rawTCP/stats=off/cluster/flows=8 MB/s control=153.810 candidate=257.850 change=+67.641896% PASS
+  cluster NetstackBufferClusterModes/rawTCP/stats=on/cluster/flows=8 MB/s control=154.990 candidate=253.120 change=+63.313762% PASS
+  crossclient NetstackBufferInterClientMixedModes/TLS/stats=on bulk-MB/s control=279.200 candidate=284.900 change=+2.041547% PASS
+  crossclient NetstackBufferInterClientMixedModes/rawTCP/stats=on bulk-MB/s control=155.500 candidate=302.200 change=+94.340836% PASS
+  crossclient NetstackBufferInterClientModes/TLS/stats=off/crossclient/flows=8 MB/s control=292.200 candidate=296.900 change=+1.608487% PASS
+  crossclient NetstackBufferInterClientModes/TLS/stats=on/crossclient/flows=8 MB/s control=279.360 candidate=281.630 change=+0.812572% PASS
+  crossclient NetstackBufferInterClientModes/rawTCP/stats=off/crossclient/flows=8 MB/s control=162.730 candidate=314.700 change=+93.387820% PASS
+  crossclient NetstackBufferInterClientModes/rawTCP/stats=on/crossclient/flows=8 MB/s control=157.640 candidate=299.700 change=+90.116722% PASS
+CONNECT_GUARD=REJECT; gated_metrics=12; violations=3
+  cluster NetstackBufferClusterConnect/rawTCP/stats=on
+    p95_us control=720.600 candidate=910.700 us (informational) regression=+26.380794% INFO
+    p99_us control=1059.000 candidate=1463.000 us regression=+38.149197% REJECT
+    B_per_op control=193290.000 candidate=193819.000 B/op regression=+0.273682% PASS
+    allocs_per_op control=349.000 candidate=349.000 allocs/op regression=+0.000000% PASS
+  cluster NetstackBufferClusterConnect/TLS/stats=on
+    p95_us control=913.200 candidate=1040.000 us (informational) regression=+13.885239% INFO
+    p99_us control=1303.000 candidate=1482.000 us regression=+13.737529% REJECT
+    B_per_op control=190849.000 candidate=191687.000 B/op regression=+0.439091% PASS
+    allocs_per_op control=345.000 candidate=346.000 allocs/op regression=+0.289855% PASS
+  crossclient NetstackBufferInterClientConnect/rawTCP/stats=on
+    p95_us control=1137.000 candidate=1110.000 us (informational) regression=-2.374670% INFO
+    p99_us control=1580.000 candidate=1396.000 us regression=-11.645570% PASS
+    B_per_op control=193275.000 candidate=193469.000 B/op regression=+0.100375% PASS
+    allocs_per_op control=387.000 candidate=387.000 allocs/op regression=+0.000000% PASS
+  crossclient NetstackBufferInterClientConnect/TLS/stats=on
+    p95_us control=1177.000 candidate=1208.000 us (informational) regression=+2.633815% INFO
+    p99_us control=1459.000 candidate=1575.000 us regression=+7.950651% REJECT
+    B_per_op control=191601.000 candidate=191719.000 B/op regression=+0.061586% PASS
+    allocs_per_op control=383.000 candidate=384.000 allocs/op regression=+0.261097% PASS
+CANDIDATE_DECISION=REJECT: no path satisfies median>=10%, pairs>=4/5, and B/s p<0.05; cluster NetstackBufferClusterConnect/rawTCP/stats=on request-p99-us regression +38.149197% >5%; cluster NetstackBufferClusterConnect/TLS/stats=on request-p99-us regression +13.737529% >5%; crossclient NetstackBufferInterClientConnect/TLS/stats=on request-p99-us regression +7.950651% >5%
+
+4. Smallest-near-best selection
+-------------------------------
+passing_candidates=[]
+qualifying_path_absolute_primary_scores_MB/s={}
+best_passing_absolute_primary_median=undefined
+98pct_of_best=undefined
+near_best_candidates=[]
+selected=0 (mandatory when no candidate passes; direct reads are endorsed)
+
+5. Limits and concerns
+----------------------
+This is a loopback integration-benchmark filter, not real-environment validation or overall completion of both connect paths.
+benchstat reports p-values with n=5 as required; it also prints infinite confidence-interval warnings because six samples are needed for its 95% confidence intervals. No p-value was replaced or inferred from another metric table.
+Negative and regression results are preserved. No failed, missing, non-200x, or competing rerun was substituted for the recorded matrix.
