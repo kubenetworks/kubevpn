@@ -97,7 +97,7 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 				}
 			}
 
-			resp, err := queryReadOnlyStatus(cmd, connectionIDs)
+			resp, err := queryLiveStatus(cmd, connectionIDs)
 			if err != nil {
 				return err
 			}
@@ -123,6 +123,7 @@ var (
 	statusWaitForRecovery = daemon.WaitForRecovery
 )
 
+var liveDaemonClient = daemon.GetClient
 var readOnlyDaemonClient = daemon.GetReadOnlyClient
 
 var readOnlySnapshot = func() (lifecycle.State, error) {
@@ -133,17 +134,14 @@ var readOnlySnapshot = func() (lifecycle.State, error) {
 	return provider.Snapshot()
 }
 
-func queryReadOnlyStatus(cmd *cobra.Command, connectionIDs []string) (*rpc.StatusResponse, error) {
-	cli, err := readOnlyDaemonClient(false)
+func queryLiveStatus(cmd *cobra.Command, connectionIDs []string) (*rpc.StatusResponse, error) {
+	cli, err := liveDaemonClient(false)
 	if err != nil {
-		if !isReadOnlyOfflineAcquisition(err) {
-			return nil, err
-		}
-		return readOnlyStatusResponse(connectionIDs)
+		return nil, err
 	}
-	resp, rpcErr := cli.Status(cmd.Context(), &rpc.StatusRequest{ConnectionIDs: connectionIDs})
-	if rpcErr != nil {
-		return nil, rpcErr
+	resp, err := cli.Status(cmd.Context(), &rpc.StatusRequest{ConnectionIDs: connectionIDs})
+	if err != nil {
+		return nil, err
 	}
 	return resp, nil
 }

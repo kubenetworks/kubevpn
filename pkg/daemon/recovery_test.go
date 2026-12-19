@@ -83,3 +83,23 @@ func TestRecoveryHealthHonorsContext(t *testing.T) {
 		t.Fatalf("recovery wait error=%v, want DeadlineExceeded", err)
 	}
 }
+
+func TestRecoveryHealthUsesConfiguredTimeoutWithoutCallerDeadline(t *testing.T) {
+	oldTimeout, oldInterval := recoveryWaitTimeout, recoveryPollInterval
+	recoveryWaitTimeout = 80 * time.Millisecond
+	recoveryPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() {
+		recoveryWaitTimeout, recoveryPollInterval = oldTimeout, oldInterval
+	})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	sockPath := newRecoveryTestServer(t, func() { <-release })
+	started := time.Now()
+	err := waitForRecovery(context.Background(), sockPath)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("recovery wait error=%v, want helper DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed < 60*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("helper-owned timeout elapsed=%s, want approximately 80ms", elapsed)
+	}
+}

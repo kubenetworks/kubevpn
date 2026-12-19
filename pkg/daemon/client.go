@@ -33,6 +33,8 @@ var (
 	sudoDaemonConn   *grpc.ClientConn
 )
 
+var daemonProcessLauncher = startDaemonProcess
+
 // InvalidateClient drops the cached client (and closes its connection) for the given
 // privilege level, forcing the next GetClient to redial and re-run the health/version
 // gate. Call this when an RPC on the cached client fails with a connection-level error
@@ -299,7 +301,7 @@ func runDaemonWithProbe(ctx context.Context, exe string, isSudo bool, initialPro
 	if err != nil {
 		return fmt.Errorf("read %s daemon pid state: %w", role, err)
 	}
-	startupLogPath, err := startDaemonProcess(exe, isSudo)
+	startupLogPath, err := daemonProcessLauncher(exe, isSudo)
 	diagnostics := "log: " + config.GetDaemonLogPath(isSudo)
 	if startupLogPath != "" {
 		diagnostics = "startup log: " + startupLogPath + "; " + diagnostics

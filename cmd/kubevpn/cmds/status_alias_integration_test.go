@@ -98,9 +98,9 @@ func TestStatusAliasInlineCommandFiltersWithoutCredentialOutput(t *testing.T) {
 		CurrentConnectionID: "abcdefabcdef",
 		List:                []*rpc.Status{{ConnectionID: "abcdefabcdef", Namespace: "default", Status: "connected"}},
 	}}
-	oldClient := readOnlyDaemonClient
-	readOnlyDaemonClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
-	t.Cleanup(func() { readOnlyDaemonClient = oldClient })
+	oldClient := liveDaemonClient
+	liveDaemonClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+	t.Cleanup(func() { liveDaemonClient = oldClient })
 	before := snapshotRegularFiles(t, config.GetTempPath())
 
 	root := NewKubeVPNCommand()
