@@ -64,7 +64,7 @@ A test cluster is available at `/data/.kube/config`:
 ## Architecture
 
 ```
-cmd/kubevpn/cmds/     CLI command definitions (frozen; server.go rename-only exception below)
+cmd/kubevpn/cmds/     CLI command definitions (frozen; server.go rename and status recovery exceptions below)
 pkg/
 ├── config/            Constants, image config, syncthing paths
 ├── controlplane/      Envoy xDS control plane (gRPC, config cache)
@@ -338,6 +338,9 @@ When refactoring backend code (`pkg/`):
 0. **Read `docs/` design documents first** — before any code change, read the relevant design docs in `docs/` to understand the full architecture. Changes must be consistent with the documented design (dual-daemon model, OwnerID ownership, DHCP lifecycle, logging architecture, etc.). If a change conflicts with the docs, update the docs as part of the same commit. Key docs: `02-dual-daemon.md` (which daemon runs what), `05-owner-id.md` (envoy rule ownership), `13-logging-architecture.md` (log routing), `14-rpc-daemon-mapping.md` (RPC → daemon mapping), `33-client-upgrade.md` (client self-upgrade: download/atomic-swap/rollback).
 1. **Every refactoring must include integration tests** — wire up real components (gRPC, DHCP, ConfigMap, connection management) against `fake.NewSimpleClientset()`. Structure tests as multi-phase stories (connect → proxy → leave → crash → reconnect). Never write single-function unit tests as a substitute.
 2. **`cmd/` is frozen — meaning: existing commands' parameters, behavior, and output must not change.** Adding NEW subcommands (new files in `cmd/kubevpn/cmds/` + registration) is allowed. Sole source-modification exception for the `pkg/core` → `pkg/endpoint` rename: `cmd/kubevpn/cmds/server.go` may change only the import path and `core` → `endpoint` package qualifiers. No other change to existing CLI files.
+   One additional user-approved exception applies only to `cmd/kubevpn/cmds/status.go`:
+   `status` may start both daemons and wait for `kubevpn.recovery` before querying, while
+   its successful output formats remain unchanged. `connection list` remains read-only.
 3. **Always `go build ./...` after changes** — catch compile errors immediately
 4. **Run `go test` and `go vet`** on affected packages before committing
 5. **Commit per logical change** — don't bundle unrelated fixes

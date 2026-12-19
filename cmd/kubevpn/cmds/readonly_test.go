@@ -23,12 +23,12 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
-func TestStatusCommandHasNoDaemonStartupPreRun(t *testing.T) {
-	if cmd := CmdStatus(nil); cmd.PreRunE != nil {
-		t.Fatal("status still starts daemons in PreRunE")
+func TestStatusStartsRecoveryButConnectionListDoesNot(t *testing.T) {
+	if cmd := CmdStatus(nil); cmd.PreRunE == nil {
+		t.Fatal("status does not start daemon recovery")
 	}
 	if cmd := cmdConnectionList(nil); cmd.PreRunE != nil {
-		t.Fatal("connection list still starts daemons in PreRunE")
+		t.Fatal("connection list starts daemons in PreRunE")
 	}
 }
 

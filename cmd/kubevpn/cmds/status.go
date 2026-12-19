@@ -30,6 +30,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	pkgssh "github.com/wencaiwulue/kubevpn/v2/pkg/ssh"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
@@ -73,6 +74,13 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 		# wide output adds the managed SOCKS5 proxy column (address + egress/cluster mode)
 		kubevpn status -o wide
 		`)),
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SetContext(plog.WithLogger(cmd.Context(), plog.NewClientLogger()))
+			if err := statusStartupDaemon(cmd.Context()); err != nil {
+				return err
+			}
+			return statusWaitForRecovery(cmd.Context())
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var connectionIDs []string
 			if aliasName != "" {
@@ -107,6 +115,13 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 	cmd.Flags().StringVarP(&format, "output", "o", FormatTable, fmt.Sprintf("Output format. One of: (%s, %s, %s, %s)", FormatJson, FormatYaml, FormatTable, FormatTableWide))
 	return cmd
 }
+
+var (
+	statusStartupDaemon = func(ctx context.Context) error {
+		return daemon.StartupDaemon(ctx)
+	}
+	statusWaitForRecovery = daemon.WaitForRecovery
+)
 
 var readOnlyDaemonClient = daemon.GetReadOnlyClient
 
