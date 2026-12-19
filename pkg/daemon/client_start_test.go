@@ -190,6 +190,12 @@ func runStartupHelper() error {
 	time.AfterFunc(45*time.Second, func() { os.Exit(2) })
 	isSudo := os.Getenv("KUBEVPN_DAEMON_START_SUDO") == "1"
 	mode := os.Getenv(startupTestEnv)
+	if mode == retainedStoreStatusMode {
+		if len(os.Args) > 2 && os.Args[2] == "--sudo" {
+			isSudo = true
+		}
+		return runRetainedStoreStatusHelper(isSudo)
+	}
 	if mode == "read-only-upgrade" {
 		return runReadOnlyUpgradeHelper()
 	}

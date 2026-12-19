@@ -30,6 +30,7 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
 	pkgssh "github.com/wencaiwulue/kubevpn/v2/pkg/ssh"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
 )
@@ -73,6 +74,13 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 		# wide output adds the managed SOCKS5 proxy column (address + egress/cluster mode)
 		kubevpn status -o wide
 		`)),
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SetContext(plog.WithLogger(cmd.Context(), plog.NewClientLogger()))
+			if err := statusStartupDaemon(cmd.Context()); err != nil {
+				return err
+			}
+			return statusWaitForRecovery(cmd.Context())
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var connectionIDs []string
 			if aliasName != "" {
@@ -89,7 +97,7 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 				}
 			}
 
-			resp, err := queryReadOnlyStatus(cmd, connectionIDs)
+			resp, err := queryLiveStatus(cmd, connectionIDs)
 			if err != nil {
 				return err
 			}
@@ -108,6 +116,14 @@ func CmdStatus(f cmdutil.Factory) *cobra.Command {
 	return cmd
 }
 
+var (
+	statusStartupDaemon = func(ctx context.Context) error {
+		return daemon.StartupDaemon(ctx)
+	}
+	statusWaitForRecovery = daemon.WaitForRecovery
+)
+
+var liveDaemonClient = daemon.GetClient
 var readOnlyDaemonClient = daemon.GetReadOnlyClient
 
 var readOnlySnapshot = func() (lifecycle.State, error) {
@@ -118,17 +134,14 @@ var readOnlySnapshot = func() (lifecycle.State, error) {
 	return provider.Snapshot()
 }
 
-func queryReadOnlyStatus(cmd *cobra.Command, connectionIDs []string) (*rpc.StatusResponse, error) {
-	cli, err := readOnlyDaemonClient(false)
+func queryLiveStatus(cmd *cobra.Command, connectionIDs []string) (*rpc.StatusResponse, error) {
+	cli, err := liveDaemonClient(false)
 	if err != nil {
-		if !isReadOnlyOfflineAcquisition(err) {
-			return nil, err
-		}
-		return readOnlyStatusResponse(connectionIDs)
+		return nil, err
 	}
-	resp, rpcErr := cli.Status(cmd.Context(), &rpc.StatusRequest{ConnectionIDs: connectionIDs})
-	if rpcErr != nil {
-		return nil, rpcErr
+	resp, err := cli.Status(cmd.Context(), &rpc.StatusRequest{ConnectionIDs: connectionIDs})
+	if err != nil {
+		return nil, err
 	}
 	return resp, nil
 }

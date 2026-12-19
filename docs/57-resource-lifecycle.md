@@ -199,7 +199,8 @@ opens the user Store nor deletes user-owned temp files.
 | `reset` | Deliberate all-owner manager state reset; does not fabricate other users' local records |
 | `sync` | Ensure an independent SyncSession graph per canonical source |
 | `unsync` | Delete only selected source/clone sessions |
-| `status` / `connection list` | Merge runtime and non-Removed Store-only phase/health/LastError; share one cold root probe; no Store writes or recovery |
+| `status` | Start both daemons and wait for `kubevpn.recovery`, then query the live user daemon; merge runtime and non-Removed Store-only phase/health/LastError; no offline Store fallback |
+| `connection list` | Read-only acquisition and offline Store fallback; merge runtime and non-Removed Store-only phase/health/LastError without starting daemons or triggering recovery |
 | `connection use` | Persist and publish exact-instance current selection |
 | `route add/delete` | Current Connection route admission; `route search` remains local/read-only |
 | `logs` | Shared LogReader; direct local read by default, no daemon autostart |
@@ -209,8 +210,10 @@ opens the user Store nor deletes user-owned temp files.
 
 There is no generic `resource list/get/delete` command. Status can expose `LifecyclePhase`, `Health`,
 `LastError`, and resource references without changing the existing command names. Read-only local
-commands do not start daemons or trigger replay. `connection use` is a write operation and may start
-the user daemon.
+commands (`connection list`, `logs`, and `route search`) do not start daemons or trigger replay.
+`status` is the sole startup exception: its successful Status RPC and rendering remain read-only,
+but startup errors and live-client acquisition errors are returned without an offline Store fallback.
+`connection use` is a write operation and may start the user daemon.
 
 ## 9. Errors, exit codes, and logs
 
@@ -244,7 +247,7 @@ KUBEVPN_TEST_CONTEXT=kubernetes-admin-cf2096c3e67fb41a0b0cfc3de9a72f027 \
 ```
 
 The no-cluster graph story uses an established-session publication seam and covers two connections,
-proxy state, two SyncSessions, read-only status, selective unsync, user restart, Active/Unhealthy
+proxy state, two SyncSessions, a read-only Status RPC, selective unsync, user restart, Active/Unhealthy
 recovery, injected clone failure, CleanupPending, retry, stable selection, quit, and readable logs.
 The separate production admission test drives real `Server.Connect` and `Server.Proxy` for two
 connections, manager injection, exact root-session reuse, status, and an injected manager failure;
