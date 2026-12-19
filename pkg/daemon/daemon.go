@@ -107,7 +107,8 @@ func (o *SvrOption) Start(ctx context.Context) error {
 		plog.G(ctx).Errorf("Failed to register admin: %v", err)
 		return err
 	}
-	grpc_health_v1.RegisterHealthServer(svr, health.NewServer())
+	healthServer := health.NewServer()
+	grpc_health_v1.RegisterHealthServer(svr, healthServer)
 	defer adminCleanup()
 	reflection.Register(svr)
 	// [tun-client] 198.18.0.101 - 127.0.0.1:8422: dial tcp 127.0.0.1:55407: connect: can't assign requested address
@@ -135,7 +136,7 @@ func (o *SvrOption) Start(ctx context.Context) error {
 	o.svr = &action.Server{IsSudo: o.IsSudo, GetClient: GetClient, InvalidateClient: InvalidateClient, LogFile: l, ID: o.ID}
 	o.svr.SetCancel(cleanup)
 	if !o.IsSudo {
-		go o.svr.RestoreAndReconcile(o.ctx)
+		startRecoveryHealth(healthServer, func() { o.svr.RestoreAndReconcile(o.ctx) })
 		// Continuously track root-daemon liveness so `kubevpn status` reflects a crashed
 		// root daemon within ~one probe interval instead of waiting on the 90s heartbeat.
 		go o.svr.MonitorSudoLiveness(o.ctx)
