@@ -4,6 +4,18 @@ entries:
   - annotations:
       app: kubevpn
     apiVersion: v2
+    appVersion: v2.14.0
+    created: "2026-12-21T15:46:13.699733692Z"
+    description: A Helm chart for KubeVPN
+    digest: 4422441cd40c0abfec6171f76c3239472520255ae7f099904138c7c626e6f97c
+    name: kubevpn
+    type: application
+    urls:
+    - https://github.com/kubenetworks/kubevpn/releases/download/v2.14.0/kubevpn-2.14.0.tgz
+    version: 2.14.0
+  - annotations:
+      app: kubevpn
+    apiVersion: v2
     appVersion: v2.13.0
     created: "2026-12-07T11:04:13.660078053Z"
     description: A Helm chart for KubeVPN
@@ -1091,4 +1103,4 @@ entries:
     urls:
     - https://github.com/kubenetworks/kubevpn/releases/download/v2.2.2/kubevpn-2.2.2.tgz
     version: 2.2.2
-generated: "2026-12-07T11:04:13.660339289Z"
+generated: "2026-12-21T15:46:13.699912754Z"
