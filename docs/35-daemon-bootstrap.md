@@ -55,7 +55,8 @@ Start(ctx)
   ├── admin.Register + health server + reflection.Register
   ├── h2c downgrading http.Server (§4)
   ├── svr = action.Server{Cancel: cleanup, IsSudo, GetClient, LogFile, ID}
-  │     └── if !IsSudo: go svr.RestoreAndReconcile(ctx) ── replay fully before reaping orphans
+  │     └── if !IsSudo: startRecoveryHealth(healthServer, RestoreAndReconcile)
+  │         └── recovery health NOT_SERVING until replay returns, then SERVING
   ├── RegisterDaemonServer(grpc, svr)
   └── downgradingServer.Serve(lis)    ── blocks until ctx cancel / Close
 ```
@@ -112,10 +113,15 @@ guarded by `clientMu`):
 
 `GetReadOnlyClient` uses the same socket, cache, health, and version negotiation path, but never
 starts, stops, or retires a daemon. When `Upgrade` returns `NeedUpgrade`, it closes the probe
-connection and returns `ErrDaemonVersionMismatch` without calling `Quit`. Status and connection
-list use this acquisition mode. Only explicit daemon-not-running or gRPC Unavailable acquisition
-failures fall back to the local read-only Store; version mismatches, health/Upgrade Internal or
-other unexpected errors, and all post-acquisition RPC errors are returned to the caller.
+connection and returns `ErrDaemonVersionMismatch` without calling `Quit`.
+`status` calls `StartupDaemon` and then waits for the named health service
+`kubevpn.recovery` before acquiring the normal client with `GetClient(false)` and issuing its
+Status RPC. Live acquisition errors are returned; `status` never falls back to offline Store data.
+The user daemon's `startRecoveryHealth` wrapper marks this service `NOT_SERVING` before
+`RestoreAndReconcile` and `SERVING` only after the complete replay attempt returns. The wait polls
+every 50ms with a 60-second maximum and respects an earlier caller deadline. Readiness means replay
+finished; it does not assert that every recovered connection is healthy. The sudo daemon does not
+register this service. `connection list` and its offline Store fallback remain read-only.
 
 `getClientWithoutCache` is the uncached variant used by the watchdog (it must not poison the
 cache).

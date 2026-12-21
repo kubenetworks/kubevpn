@@ -23,12 +23,12 @@ import (
 	"github.com/wencaiwulue/kubevpn/v2/pkg/lifecycle"
 )
 
-func TestStatusCommandHasNoDaemonStartupPreRun(t *testing.T) {
-	if cmd := CmdStatus(nil); cmd.PreRunE != nil {
-		t.Fatal("status still starts daemons in PreRunE")
+func TestStatusStartsRecoveryButConnectionListDoesNot(t *testing.T) {
+	if cmd := CmdStatus(nil); cmd.PreRunE == nil {
+		t.Fatal("status does not start daemon recovery")
 	}
 	if cmd := cmdConnectionList(nil); cmd.PreRunE != nil {
-		t.Fatal("connection list still starts daemons in PreRunE")
+		t.Fatal("connection list starts daemons in PreRunE")
 	}
 }
 
@@ -113,7 +113,7 @@ func useOfflineReadOnlyQuery(t *testing.T, primaryPath, legacyPath string) {
 	})
 }
 
-func runReadOnlyStatus(t *testing.T, format string) (string, error) {
+func runLiveStatus(t *testing.T, format string) (string, error) {
 	t.Helper()
 	cmd := CmdStatus(nil)
 	var output bytes.Buffer
@@ -136,7 +136,7 @@ func runReadOnlyConnectionList(t *testing.T) (string, error) {
 	return output.String(), err
 }
 
-func TestOfflineStatusReadsLegacyWithoutMigration(t *testing.T) {
+func TestOfflineConnectionListReadsLegacyWithoutMigration(t *testing.T) {
 	dir := t.TempDir()
 	primaryPath := filepath.Join(dir, "resources.yaml")
 	legacyPath := filepath.Join(dir, "db")
@@ -161,34 +161,14 @@ func TestOfflineStatusReadsLegacyWithoutMigration(t *testing.T) {
 	}
 	useOfflineReadOnlyQuery(t, primaryPath, legacyPath)
 
-	output, err := runReadOnlyStatus(t, FormatJson)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var response rpc.StatusResponse
-	if err = json.Unmarshal([]byte(output), &response); err != nil {
-		t.Fatalf("decode status output %q: %v", output, err)
-	}
-	if response.CurrentConnectionID != "conn-a" || len(response.List) != 1 {
-		t.Fatalf("offline response=%+v", &response)
-	}
-	status := response.List[0]
-	if status.ConnectionID != "conn-a" || status.Namespace != "workloads" || status.Kubeconfig != "/tmp/cluster-a-config" {
-		t.Fatalf("offline identity=%+v", status)
-	}
-	if status.Status != "daemon-not-running" || status.Health != string(lifecycle.HealthUnknown) {
-		t.Fatalf("offline health=%+v", status)
-	}
-	if status.LifecyclePhase != string(lifecycle.PhaseActive) {
-		t.Fatalf("offline LifecyclePhase=%q, want Active", status.LifecyclePhase)
-	}
-
 	listOutput, err := runReadOnlyConnectionList(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(listOutput, "conn-a") || !strings.Contains(listOutput, "daemon-not-running") {
-		t.Fatalf("offline connection list=%q", listOutput)
+	for _, want := range []string{"conn-a", "workloads", "/tmp/cluster-a-config", "daemon-not-running"} {
+		if !strings.Contains(listOutput, want) {
+			t.Fatalf("offline connection list=%q, missing %q", listOutput, want)
+		}
 	}
 
 	after, err := os.ReadFile(legacyPath)
@@ -196,16 +176,16 @@ func TestOfflineStatusReadsLegacyWithoutMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(after, legacyBytes) {
-		t.Fatal("read-only queries changed legacy bytes")
+		t.Fatal("read-only query changed legacy bytes")
 	}
 	for _, path := range []string{primaryPath, legacyPath + ".v1.backup"} {
 		if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("read-only queries created %s", path)
+			t.Fatalf("read-only query created %s", path)
 		}
 	}
 }
 
-func TestOfflineStatusReadsV2WithoutWrites(t *testing.T) {
+func TestOfflineConnectionListReadsV2WithoutWrites(t *testing.T) {
 	dir := t.TempDir()
 	primaryPath := filepath.Join(dir, "resources.yaml")
 	legacyPath := filepath.Join(dir, "db")
@@ -237,21 +217,14 @@ func TestOfflineStatusReadsV2WithoutWrites(t *testing.T) {
 	}
 	useOfflineReadOnlyQuery(t, primaryPath, legacyPath)
 
-	output, err := runReadOnlyStatus(t, FormatJson)
+	listOutput, err := runReadOnlyConnectionList(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var response rpc.StatusResponse
-	if err = json.Unmarshal([]byte(output), &response); err != nil {
-		t.Fatal(err)
-	}
-	if len(response.List) != 1 {
-		t.Fatalf("v2 status response=%+v", &response)
-	}
-	status := response.List[0]
-	if status.ConnectionID != "conn-v2" || status.Status != "daemon-not-running" || status.Health != string(lifecycle.HealthUnknown) ||
-		status.LifecyclePhase != string(lifecycle.PhaseDeleting) || status.LastError != "stored error" || status.ResourceRefs["ID"] != "conn-v2" {
-		t.Fatalf("v2 offline status=%+v", status)
+	for _, want := range []string{"conn-v2", "v2-workloads", "/tmp/v2-config", "daemon-not-running"} {
+		if !strings.Contains(listOutput, want) {
+			t.Fatalf("offline v2 connection list=%q, missing %q", listOutput, want)
+		}
 	}
 	after, err := os.ReadFile(primaryPath)
 	if err != nil {
@@ -265,19 +238,12 @@ func TestOfflineStatusReadsV2WithoutWrites(t *testing.T) {
 	}
 }
 
-func TestOfflineReadOnlyCommandsMissingStoreSucceed(t *testing.T) {
+func TestOfflineConnectionListMissingStoreSucceeds(t *testing.T) {
 	dir := t.TempDir()
 	primaryPath := filepath.Join(dir, "resources.yaml")
 	legacyPath := filepath.Join(dir, "db")
 	useOfflineReadOnlyQuery(t, primaryPath, legacyPath)
 
-	output, err := runReadOnlyStatus(t, FormatJson)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if output != "" {
-		t.Fatalf("missing-store status output=%q, want empty", output)
-	}
 	listOutput, err := runReadOnlyConnectionList(t)
 	if err != nil {
 		t.Fatal(err)
@@ -312,7 +278,7 @@ func (c *readOnlyRPCClient) ConnectionList(context.Context, *rpc.ConnectionListR
 	return c.listResponse, c.listErr
 }
 
-func TestReadOnlyCommandsPreferRunningDaemon(t *testing.T) {
+func TestStatusAndConnectionListPreferRunningDaemon(t *testing.T) {
 	status := &rpc.Status{
 		ConnectionID: "conn-live", Namespace: "workloads", Status: "connected",
 		LifecyclePhase: string(lifecycle.PhaseActive), Health: string(lifecycle.HealthHealthy),
@@ -322,17 +288,18 @@ func TestReadOnlyCommandsPreferRunningDaemon(t *testing.T) {
 		statusResponse: &rpc.StatusResponse{CurrentConnectionID: "conn-live", List: []*rpc.Status{status}},
 		listResponse:   &rpc.ConnectionListResponse{CurrentConnectionID: "conn-live", List: []*rpc.Status{status}},
 	}
-	oldClient, oldSnapshot := readOnlyDaemonClient, readOnlySnapshot
+	oldClient, oldLiveClient, oldSnapshot := readOnlyDaemonClient, liveDaemonClient, readOnlySnapshot
 	readOnlyDaemonClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+	liveDaemonClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
 	readOnlySnapshot = func() (lifecycle.State, error) {
 		t.Fatal("online query read an offline snapshot")
 		return lifecycle.State{}, nil
 	}
 	t.Cleanup(func() {
-		readOnlyDaemonClient, readOnlySnapshot = oldClient, oldSnapshot
+		readOnlyDaemonClient, liveDaemonClient, readOnlySnapshot = oldClient, oldLiveClient, oldSnapshot
 	})
 
-	output, err := runReadOnlyStatus(t, FormatJson)
+	output, err := runLiveStatus(t, FormatJson)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,12 +323,11 @@ func TestReadOnlyCommandsPreferRunningDaemon(t *testing.T) {
 	}
 }
 
-func TestReadOnlyCommandsClassifyAcquisitionErrors(t *testing.T) {
+func TestConnectionListClassifiesAcquisitionErrors(t *testing.T) {
 	commands := []struct {
 		name string
 		run  func(*testing.T) (string, error)
 	}{
-		{name: "status", run: func(t *testing.T) (string, error) { return runReadOnlyStatus(t, FormatJson) }},
 		{name: "connection-list", run: runReadOnlyConnectionList},
 	}
 	acquisitionErrors := []struct {
@@ -410,21 +376,22 @@ func TestReadOnlyCommandsClassifyAcquisitionErrors(t *testing.T) {
 	}
 }
 
-func TestReadOnlyCommandsPropagateRPCError(t *testing.T) {
+func TestStatusAndConnectionListPropagateRPCError(t *testing.T) {
 	rpcErr := status.Error(codes.Unavailable, "status RPC failed after acquisition")
 	client := &readOnlyRPCClient{statusErr: rpcErr, listErr: rpcErr}
-	oldClient, oldSnapshot := readOnlyDaemonClient, readOnlySnapshot
+	oldClient, oldLiveClient, oldSnapshot := readOnlyDaemonClient, liveDaemonClient, readOnlySnapshot
 	snapshotCalls := 0
 	readOnlyDaemonClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
+	liveDaemonClient = func(bool) (rpc.DaemonClient, error) { return client, nil }
 	readOnlySnapshot = func() (lifecycle.State, error) {
 		snapshotCalls++
 		return lifecycle.NewState(), nil
 	}
 	t.Cleanup(func() {
-		readOnlyDaemonClient, readOnlySnapshot = oldClient, oldSnapshot
+		readOnlyDaemonClient, liveDaemonClient, readOnlySnapshot = oldClient, oldLiveClient, oldSnapshot
 	})
 
-	if _, err := runReadOnlyStatus(t, FormatJson); !errors.Is(err, rpcErr) {
+	if _, err := runLiveStatus(t, FormatJson); !errors.Is(err, rpcErr) {
 		t.Fatalf("Status RPC error=%v, want %v", err, rpcErr)
 	}
 	if _, err := runReadOnlyConnectionList(t); !errors.Is(err, rpcErr) {

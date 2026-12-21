@@ -249,9 +249,11 @@ root daemon, caching a per-connection health snapshot that `Status`/`ConnectionL
 within ~2s, but the user daemon does **not** respawn it: spawning the root daemon needs
 interactive privilege escalation ([34-privilege-escalation.md](34-privilege-escalation.md)), which
 a detached background daemon has no TTY for. A subsequent command that is permitted to start daemons
-may perform that launch and run `RestoreAndReconcile`/`ReconcileSudoConnections`. Read-only
-`status`, `connection list`, `logs`, and `route search` never start daemons, replay connections, or
-repair resources; they report the persisted/observed state only.
+may perform that launch and run `RestoreAndReconcile`/`ReconcileSudoConnections`.
+`status` is the narrow automatic-recovery exception: it starts both daemons, waits for
+`kubevpn.recovery`, and then acquires the normal live user-daemon client before its Status RPC.
+`connection list`, `logs`, and `route search` remain read-only: they never start daemons,
+replay connections, or repair resources; they report the persisted/observed state only.
 
 ### 3.2 Proxy Flow (User Daemon only)
 

@@ -44,6 +44,9 @@ Full details in [CLAUDE.md](CLAUDE.md) — the "Dual-Session Pattern" and
   change.** Adding NEW subcommands (new files in `cmd/kubevpn/cmds/` + registration) is
   allowed. Sole source-modification exception: the `pkg/core` → `pkg/endpoint` rename in
   `cmd/kubevpn/cmds/server.go` (import path/package qualifiers only).
+  One additional user-approved exception applies only to `status`: it may start both
+  daemons and wait for `kubevpn.recovery` before querying. Successful output formats
+  remain unchanged, and `connection list` remains read-only.
 - **Do not re-implement shared helpers.** Check the "Shared Helpers" table in
   CLAUDE.md first (`newStreamWriter`, `resolveKubeconfigBytes`,
   `util.InitFactoryByBytes`, `cleanupConnection`, `handler.DeleteTrafficManagerCoreResources`, …).
