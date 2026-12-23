@@ -139,7 +139,7 @@ func TestConvertToDockerArgs(t *testing.T) {
 			args:    []string{"echo", "hello"},
 		}
 		got := convertToDockerArgs(rc)
-		expected := []string{"docker", "run", "--rm", "--privileged", "--entrypoint", "/bin/sh -c", "nginx:latest", "echo", "hello"}
+		expected := []string{"docker", "run", "--rm", "--privileged", "--entrypoint", "/bin/sh", "nginx:latest", "-c", "echo", "hello"}
 
 		if len(got) != len(expected) {
 			t.Fatalf("convertToDockerArgs() = %v, want %v", got, expected)
