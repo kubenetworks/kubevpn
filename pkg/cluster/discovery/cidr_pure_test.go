@@ -234,6 +234,11 @@ func TestGetAPIServerIP(t *testing.T) {
 			wantIPs: []string{"fd00::1"},
 		},
 		{
+			name:    "IPv6 literal without port bracket notation",
+			input:   "https://[fd00::1]",
+			wantIPs: []string{"fd00::1"},
+		},
+		{
 			name:    "loopback IPv4",
 			input:   "https://127.0.0.1:443",
 			wantIPs: []string{"127.0.0.1"},
