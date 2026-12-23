@@ -3,7 +3,7 @@ kind: Plugin
 metadata:
   name: kubevpn
 spec:
-  version: v2.14.0
+  version: v2.14.1
   homepage: https://github.com/kubenetworks/kubevpn
   shortDescription: "KubeVPN offers a Cloud Native Dev Environment that connects to kubernetes cluster network"
   description: |
@@ -16,8 +16,8 @@ spec:
       matchLabels:
         os: windows
         arch: amd64
-    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.0/kubevpn_v2.14.0_windows_amd64.zip
-    sha256: 0a5100c6a44f98a86f5b9de047e470c023a70282bc031d2149dd22bbd5bbae38
+    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.1/kubevpn_v2.14.1_windows_amd64.zip
+    sha256: 09cfeada66f8255dce752eb5d624be64aaed3b6a3438856f418aa0282dfc2ff1
     files:
       - from: ./bin/kubevpn.exe
         to: .
@@ -28,8 +28,8 @@ spec:
       matchLabels:
         os: windows
         arch: arm64
-    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.0/kubevpn_v2.14.0_windows_arm64.zip
-    sha256: 1abc90ff367d0959622b819ce296dfbc39cc882376d894a232be854342f86f7c
+    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.1/kubevpn_v2.14.1_windows_arm64.zip
+    sha256: e639da446822aa8514c2310a4192584a05073297e30d7d53bbcb16bb990e9a02
     files:
       - from: ./bin/kubevpn.exe
         to: .
@@ -40,8 +40,8 @@ spec:
       matchLabels:
         os: windows
         arch: 386
-    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.0/kubevpn_v2.14.0_windows_386.zip
-    sha256: e80f72a2cfa039f81236fafae54a04d804161da8062dfc8ec1f2fbfc143629ad
+    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.1/kubevpn_v2.14.1_windows_386.zip
+    sha256: 13c5f053275d740374b1f23cdfbea1739ec9eeed3d3ede8c4a0a10ec2b65daaa
     files:
       - from: ./bin/kubevpn.exe
         to: .
@@ -52,8 +52,8 @@ spec:
       matchLabels:
         os: linux
         arch: amd64
-    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.0/kubevpn_v2.14.0_linux_amd64.zip
-    sha256: 793cfdda4d0cfcba0d98adf263302ff8c459d16d340d2c98a6526ca7b577a2b3
+    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.1/kubevpn_v2.14.1_linux_amd64.zip
+    sha256: cbccc368daef85741b9410aa60697bd7e66d3672c1b94766929c986d9846bb74
     files:
       - from: ./bin/kubevpn
         to: .
@@ -64,8 +64,8 @@ spec:
       matchLabels:
         os: linux
         arch: arm64
-    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.0/kubevpn_v2.14.0_linux_arm64.zip
-    sha256: db2bfc0b6ad06983dcfa01849332908c8fdbf7c07e1773ca6fe3d047305f7b7c
+    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.1/kubevpn_v2.14.1_linux_arm64.zip
+    sha256: 220d1bba78033e06678ac8e57cab93a04f0bd3753c98544d3518d67ecbbd4284
     files:
       - from: ./bin/kubevpn
         to: .
@@ -76,8 +76,8 @@ spec:
       matchLabels:
         os: linux
         arch: 386
-    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.0/kubevpn_v2.14.0_linux_386.zip
-    sha256: 25afd71cc7a9b9b15c7adc84bd20022127246931d4c81b5f8015d5860e87cc18
+    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.1/kubevpn_v2.14.1_linux_386.zip
+    sha256: d446aa81d7f758d86d99beb35b18850390a5ef36a5fe3172a4c577d81e27ba8f
     files:
       - from: ./bin/kubevpn
         to: .
@@ -88,8 +88,8 @@ spec:
       matchLabels:
         os: darwin
         arch: amd64
-    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.0/kubevpn_v2.14.0_darwin_amd64.zip
-    sha256: af148cb65c83bcbe14cfe50a1834bae6c169fbf5dc3a2024b7e894a49bc65bad
+    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.1/kubevpn_v2.14.1_darwin_amd64.zip
+    sha256: 2a443629f5097e518c42a839f4e8d581cb0dc2ef5443fcac135309c309883945
     files:
       - from: ./bin/kubevpn
         to: .
@@ -100,8 +100,8 @@ spec:
       matchLabels:
         os: darwin
         arch: arm64
-    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.0/kubevpn_v2.14.0_darwin_arm64.zip
-    sha256: 746fc3b35d688c31227aac6584d2ce43d5dad7f6acee6bc5d7fb26d51f0af158
+    uri: https://github.com/kubenetworks/kubevpn/releases/download/v2.14.1/kubevpn_v2.14.1_darwin_arm64.zip
+    sha256: fe0a89d5021ae8f619b44becfd58ec30017b85e0b10c07bd011bd4b28df53102
     files:
       - from: ./bin/kubevpn
         to: .
