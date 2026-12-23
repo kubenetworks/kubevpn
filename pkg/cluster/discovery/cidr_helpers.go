@@ -195,15 +195,8 @@ func GetAPIServerIP(apiServerHost string) ([]net.IP, error) {
 		return nil, err
 	}
 
-	var host string
-	if strings.IndexByte(u.Host, ':') < 0 {
-		host = u.Host
-	} else {
-		host, _, err = net.SplitHostPort(u.Host)
-		if err != nil {
-			return nil, err
-		}
-	}
+	// Hostname strips the port and the brackets of an IPv6 literal, with or without a port.
+	host := u.Hostname()
 
 	var ipList []net.IP
 	seen := sets.New[string]()
