@@ -42,10 +42,15 @@ func ConvertK8sImagePullPolicyToDocker(policy corev1.PullPolicy) string {
 
 func convertToDockerArgs(runConfig *RunConfig) []string {
 	result := append([]string{"docker", "run"}, runConfig.options...)
+	// docker takes the value of --entrypoint as one executable, not as a command
+	// line, so the rest of the command has to go in front of the args.
+	var command []string
 	if len(runConfig.command) != 0 {
-		result = append(result, "--entrypoint", strings.Join(runConfig.command, " "))
+		result = append(result, "--entrypoint", runConfig.command[0])
+		command = runConfig.command[1:]
 	}
 	result = append(result, runConfig.image)
+	result = append(result, command...)
 	result = append(result, runConfig.args...)
 	return result
 }
