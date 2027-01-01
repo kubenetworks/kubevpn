@@ -77,7 +77,9 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		opts.Namespace = namespace
 	}
-	servers, err := endpoint.GenerateServers(opts.VPNListeners, endpoint.NewRouteHub())
+	hub := endpoint.NewRouteHub()
+	hub.RequireRouteAuthorization()
+	servers, err := endpoint.GenerateServers(opts.VPNListeners, hub)
 	if err != nil {
 		return fmt.Errorf("create vpn listeners: %w", err)
 	}
@@ -99,7 +101,7 @@ func Run(ctx context.Context, opts Options) error {
 		{name: XDS, run: func(runCtx context.Context) error {
 			xdsCtx := plog.WithField(runCtx, "component", string(XDS))
 			return xds.Run(xdsCtx, xds.RunOptions{
-				Factory: opts.Factory, Clientset: opts.Clientset, Namespace: opts.Namespace,
+				Factory: opts.Factory, Clientset: opts.Clientset, Namespace: opts.Namespace, Router: hub,
 				Port: opts.XDSPort, Logger: plog.G(xdsCtx), Health: h.Server(),
 				Ready: func() { h.Ready(XDS) },
 			})

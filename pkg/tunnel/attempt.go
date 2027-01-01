@@ -83,7 +83,25 @@ func (a *connAttempt) run(ctx context.Context, generation uint64) {
 			plog.G(ctx).Debugf("[Client-%d] Failed to send control declaration: %v", a.id, err)
 			return
 		}
-	} else if a.registrations != nil {
+	} else {
+		// Identify the lease owner before any route announcement or business packet.
+		// The server validates this identity against its current allocation.
+		if a.forward.OwnerID != "" {
+			if len(a.forward.OwnerID) > maxOwnerIDLength {
+				plog.G(ctx).Errorf("[Client-%d] OwnerID is too long: %d bytes", a.id, len(a.forward.OwnerID))
+				return
+			}
+			identity := append([]byte{packetTypeIdentity}, encodeOwnerIdentity(a.forward.OwnerID)...)
+			if _, err = a.writePayload(udpConn, identity, generation, false); err != nil {
+				a.observeFailure()
+				a.postDialFailure = true
+				a.stats.slotTransition(a.id, generation, false, "identity: "+err.Error())
+				plog.G(ctx).Warnf("[Client-%d] Failed to identify lease owner: %v", a.id, err)
+				return
+			}
+		}
+	}
+	if !a.role.isControl() && a.registrations != nil {
 		// Data conn: announce our TUN IP(s) so the server registers the route immediately.
 		for _, payload := range a.registrations(ctx) {
 			if _, err = a.writePayload(udpConn, payload, generation, true); err != nil {

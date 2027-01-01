@@ -23,6 +23,29 @@ type routeTable struct {
 
 	dispatchWG       sync.WaitGroup
 	dispatchStopping bool // guarded by mu; prevents Add racing final Wait
+
+	authorizer   RouteAuthorizer
+	authRequired bool
+	revoked      map[net.Conn]struct{}
+}
+
+// RouteAuthorizer validates a lease and atomically runs register while that
+// validation remains valid. Implementations must not perform I/O in register.
+type RouteAuthorizer func(ownerID string, ip net.IP, register func() bool) bool
+
+// RequireRouteAuthorization makes data-route registration fail closed until a
+// lease authorizer is installed. Control connections are not route members.
+func (hub *Router) RequireRouteAuthorization() {
+	hub.mu.Lock()
+	hub.authRequired = true
+	hub.mu.Unlock()
+}
+
+// SetRouteAuthorizer publishes the lease validator used for new route members.
+func (hub *Router) SetRouteAuthorizer(authorizer RouteAuthorizer) {
+	hub.mu.Lock()
+	hub.authorizer = authorizer
+	hub.mu.Unlock()
 }
 
 // routeIPKey normalizes ip to the same byte form route keys use: ParseIPFast yields a
@@ -68,13 +91,55 @@ func (hub *routeTable) isReserved(key string) bool {
 }
 
 func (hub *routeTable) addRoute(ctx context.Context, srcIP net.IP, conn net.Conn) bool {
-	return hub.addRouteKey(ctx, srcIP, conn, string(srcIP))
+	return hub.addRouteKey(ctx, srcIP, conn, string(srcIP), "")
 }
 
 // addRouteKey is addRoute with an already canonical key. The framed server
 // dispatch reuses this key for budget admission and stack lookup, avoiding a
 // second allocation for the same source IP on every packet.
-func (hub *routeTable) addRouteKey(ctx context.Context, srcIP net.IP, conn net.Conn, key string) bool {
+func (hub *routeTable) addRouteKey(ctx context.Context, srcIP net.IP, conn net.Conn, key, ownerID string) bool {
+	hub.mu.Lock()
+	if _, ok := hub.reserved[key]; ok {
+		hub.mu.Unlock()
+		plog.G(ctx).Warnf("[Route] Refusing to learn route for hub-owned IP %s from %s (spoofed source)", srcIP, conn.RemoteAddr())
+		return true
+	}
+	if _, ok := hub.revoked[conn]; ok {
+		hub.mu.Unlock()
+		return false
+	}
+	if c, ok := conn.(*bufferedTCP); ok && c.closed.Load() {
+		hub.mu.Unlock()
+		return false
+	}
+	if list := hub.routes[key]; list != nil && list.hasMember(conn, ownerID) {
+		hub.mu.Unlock()
+		return true
+	}
+	authorizer, required := hub.authorizer, hub.authRequired
+	hub.mu.Unlock()
+	register := func() bool {
+		return hub.addRouteKeyAuthorized(ctx, srcIP, conn, key, ownerID)
+	}
+	if authorizer != nil {
+		if ownerID == "" {
+			plog.G(ctx).Warnf("[Route] Rejecting route for %s without an OwnerID; upgrade the client", srcIP)
+			return false
+		}
+		if authorizer(ownerID, srcIP, register) {
+			return true
+		}
+		plog.G(ctx).Warnf("[Route] Rejecting route for %s: owner %s has no matching lease", srcIP, ownerID)
+		return false
+	}
+	if required {
+		plog.G(ctx).Warnf("[Route] Rejecting route for %s: lease authorization is not ready", srcIP)
+		return false
+	}
+	return register()
+}
+
+func (hub *routeTable) addRouteKeyAuthorized(ctx context.Context, srcIP net.IP, conn net.Conn, key, ownerID string) bool {
 	hub.mu.Lock()
 	// Guard: never learn a route for a hub-owned IP (e.g. the traffic manager's own
 	// Service ClusterIP). A packet carrying one as its source is a spoofed reply — a
@@ -87,6 +152,10 @@ func (hub *routeTable) addRouteKey(ctx context.Context, srcIP net.IP, conn net.C
 		hub.mu.Unlock()
 		plog.G(ctx).Warnf("[Route] Refusing to learn route for hub-owned IP %s from %s (spoofed source)", srcIP, conn.RemoteAddr())
 		return true
+	}
+	if _, ok := hub.revoked[conn]; ok {
+		hub.mu.Unlock()
+		return false
 	}
 	if c, ok := conn.(*bufferedTCP); ok && c.closed.Load() {
 		hub.mu.Unlock()
@@ -101,7 +170,12 @@ func (hub *routeTable) addRouteKey(ctx context.Context, srcIP net.IP, conn net.C
 		list.writeStage = diagnosticStage(routeCtx, "raw_socket_write", "server", -1, 0)
 		hub.routes[key] = list
 	}
-	added := list.Add(conn)
+	if list.hasConn(conn) && !list.hasMember(conn, ownerID) {
+		hub.mu.Unlock()
+		plog.G(ctx).Warnf("[Route] Rejecting conflicting owner %s for an already registered connection", ownerID)
+		return false
+	}
+	added := list.AddForOwner(conn, ownerID)
 	n := list.Len()
 	if created {
 		hub.peers.onRouteAddedLocked(key)
@@ -132,6 +206,7 @@ func (hub *routeTable) hasRoute(dstKey string) bool {
 func (hub *routeTable) removeRoutesByConn(ctx context.Context, conn net.Conn) {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
+	delete(hub.revoked, conn)
 	for key, list := range hub.routes {
 		if list.Remove(conn) {
 			hub.deleteEmptyLocked(key)
@@ -153,10 +228,83 @@ func (hub *routeTable) deleteEmptyLocked(key string) {
 	hub.peers.onRouteEmptyLocked(key)
 }
 
-// AddRoute registers a conn for the given source IP. Multiple conns can share
-// one route; a stopped buffered connection is rejected.
+// AddRoute registers an unowned conn for bare Router tests. Production data
+// connections use AddRouteForOwner through the framed server handler.
 func (hub *Router) AddRoute(ctx context.Context, srcIP net.IP, conn net.Conn) bool {
 	return hub.routeTable.addRoute(ctx, srcIP, conn)
+}
+
+// AddRouteForOwner registers a canonical route key with its lease owner.
+func (hub *Router) AddRouteForOwner(ctx context.Context, srcIP net.IP, conn net.Conn, ownerID string) bool {
+	return hub.routeTable.addRouteKey(ctx, srcIP, conn, routeIPKey(srcIP), ownerID)
+}
+
+// RevokeRoutes removes exact (ownerID, IP) route members before their lease is
+// released. A connection is closed only when it has no remaining route family.
+func (hub *Router) RevokeRoutes(ctx context.Context, ownerID string, ips ...net.IP) {
+	if len(ips) == 0 {
+		return
+	}
+	keys := make(map[string]struct{}, len(ips)*2)
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		keys[routeIPKey(ip)] = struct{}{}
+		keys[string(ip)] = struct{}{} // bare AddRoute preserves the caller's byte form
+	}
+	var affected []net.Conn
+	hub.mu.Lock()
+	for key := range keys {
+		list := hub.routes[key]
+		if list == nil {
+			continue
+		}
+		removed, empty := list.removeOwner(ownerID)
+		for _, conn := range removed {
+			if !containsConn(affected, conn) {
+				affected = append(affected, conn)
+			}
+		}
+		if empty {
+			hub.deleteEmptyLocked(key)
+		}
+	}
+	if hub.revoked == nil {
+		hub.revoked = make(map[net.Conn]struct{})
+	}
+	var closeConns []net.Conn
+	for _, conn := range affected {
+		owned := false
+		for _, list := range hub.routes {
+			if list.hasConn(conn) {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			// Prevent a newly reacquired lease from reviving this old connection
+			// after hub.mu is released but before Close runs.
+			hub.revoked[conn] = struct{}{}
+			closeConns = append(closeConns, conn)
+		}
+	}
+	hub.mu.Unlock()
+	for _, conn := range closeConns {
+		_ = conn.Close()
+	}
+	if len(affected) > 0 {
+		plog.G(ctx).Debugf("[Route] Revoked routes for owner %s and IPs %v", ownerID, ips)
+	}
+}
+
+func containsConn(conns []net.Conn, want net.Conn) bool {
+	for _, conn := range conns {
+		if conn == want {
+			return true
+		}
+	}
+	return false
 }
 
 // HasRoute reports whether any connection is registered for dstKey.

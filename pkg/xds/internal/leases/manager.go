@@ -31,7 +31,7 @@ type Manager struct {
 
 	mu       sync.RWMutex
 	allocs   map[string]*Allocation // ownerID → allocation
-	watchers map[string][]chan *Event
+	watchers map[string][]*ipWatcher
 	// lastIPs remembers the IP each ownerID most recently held, even after its
 	// lease was reaped, so a reconnecting (stable) owner can reclaim the same IP
 	// when it is still free. In-memory only; bounded by the real client count
@@ -80,6 +80,7 @@ type Manager struct {
 	closed                   bool
 	syncEnvoyRuleIP          func(context.Context, string, *net.IPNet, *net.IPNet)
 	removeEnvoyRulesForOwner func(context.Context, string)
+	revokeRoutes             func(context.Context, string, ...net.IP)
 }
 
 // lastIPRecord is the last IPv4/IPv6 a given owner held.
@@ -202,7 +203,7 @@ func New(ctx context.Context, clientset kubernetes.Interface, namespace string, 
 		namespace:       namespace,
 		dhcp:            mgr,
 		allocs:          make(map[string]*Allocation),
-		watchers:        make(map[string][]chan *Event),
+		watchers:        make(map[string][]*ipWatcher),
 		lastIPs:         make(map[string]lastIPRecord),
 		reapedAt:        make(map[string]time.Time),
 		pendingProposal: make(map[string]proposal),
@@ -213,6 +214,7 @@ func New(ctx context.Context, clientset kubernetes.Interface, namespace string, 
 	if s.removeEnvoyRulesForOwner == nil {
 		s.removeEnvoyRulesForOwner = func(context.Context, string) {}
 	}
+	s.revokeRoutes = func(context.Context, string, ...net.IP) {}
 	s.loadAllocs(ctx)
 	// Reclaim any bitmap bits left orphaned by a prior crash before serving.
 	s.scrubOrphanBits(ctx)

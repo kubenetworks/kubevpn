@@ -33,6 +33,7 @@ KubeVPN uses a custom DHCP mechanism to assign a unique TUN device IP address to
 │  ├── GetTunIP(ownerID, excludeIPs)      ← allocate/renew  │
 │  ├── WatchTunIP(ownerID)                ← push IP changes │
 │  ├── LeaseReaper (30s tick)             ← reclaim expired  │
+│  ├── RouteAuthorizer / RevokeRoutes     ← lease-bound routes│
 │  └── dhcp.Manager                       ← bitmap allocator │
 │       ├── RentIP / RentIPExcluding                        │
 │       ├── ReleaseIP                                       │
@@ -123,7 +124,7 @@ The entire method runs under `s.mu.Lock()` to prevent concurrent allocations fro
 GetTunIP(ownerID, excludeIPs):          // holds s.mu.Lock for entire method
   ├── exists in allocs and no conflict → return existing IP (renew LastRenew)
   ├── exists in allocs but conflicts with excludeIPs →
-  │     1. dhcp.RentIPExcluding(excludeIPs) to allocate a new IP
+  │     1. RevokeRoutes(ownerID, old IPs), then dhcp.RentIPExcluding(excludeIPs)
   │     2. dhcp.ReleaseIP(old IP)
   │     3. saveAllocs (synchronous, returns error)
   │     4. notifyWatchers + syncEnvoyRuleIP
@@ -185,7 +186,7 @@ Field descriptions:
 - `lastRenew` — Last renewal time (Unix seconds), used by LeaseReaper to determine expiration
 - `hostname` — Client machine name reported by the data-plane daemon (`os.Hostname()`), recorded purely for debugging so an operator can map an ownerID to a physical machine. Omitted (`omitempty`) when the client sends none
 
-**Expiration Scenario:** When user `112233445566` disconnects for more than 5 minutes, LeaseReaper deletes that entry and calls `dhcp.ReleaseIP` to release `198.18.0.7`, clearing the corresponding bit in the bitmap so the IP can be reused by a new user.
+**Expiration Scenario:** When user `112233445566` disconnects for more than 5 minutes, LeaseReaper deletes that entry, terminates its Watch, revokes its `(OwnerID, IP)` data-route members, and only then calls `dhcp.ReleaseIP` to release `198.18.0.7`. An old connection therefore cannot re-announce an address that has already been reassigned. See [58-lease-bound-route-registration.md](58-lease-bound-route-registration.md).
 
 On startup, `loadAllocs` restores from ConfigMap, and expired allocations are released immediately.
 
@@ -207,7 +208,7 @@ On startup, `loadAllocs` restores from ConfigMap, and expired allocations are re
 | `WatchTunIP` subscribe | Every (re)subscribe refreshes `LastRenew` |
 | `WatchTunIP` stream | Background ticker also refreshes every ~100s |
 
-All three go through `renewLease`, the single place `LastRenew` is written.
+All three go through `renewLease`, the single place `LastRenew` is written. A subscription is valid only while its allocation exists: reaping or rolling back the allocation terminates the Watch with gRPC `NotFound`, and the client's next iteration must succeed at `GetTunIP` before opening a new stream.
 
 **Renewal persistence (important):** `renewLease` only marks the map dirty; the **LeaseReaper's 30 s
 tick** writes it to `TUN_ALLOCS`. Persistence must not depend on any one stream's lifetime. It used to:
@@ -238,12 +239,14 @@ LeaseReaper (every 30s):
     re-acquire write lock
     double-check: if alloc still exists AND still expired:  // prevents deleting a reconnected client
       delete(allocs, ownerID)
+      closeWatcher(ownerID)                  // next iteration re-runs GetTunIP
+      Router.RevokeRoutes(ownerID, old IPs) // synchronous, before bitmap release
       dhcp.ReleaseIP(alloc.IPv4, alloc.IPv6)  // errors logged, not ignored
   if anything was reclaimed OR a renewal was recorded since the last flush:
     saveAllocs()
 ```
 
-**Design Rationale:** No explicit IP release is required. After a client disconnects, the lease naturally expires and LeaseReaper reclaims it. This avoids IP leaks caused by incomplete cleanup during disconnection.
+**Design Rationale:** No explicit IP release is required. After a client disconnects, the lease naturally expires and LeaseReaper reclaims it. This avoids IP leaks caused by incomplete cleanup during disconnection. Route insertion is atomically authorized against the current allocation, and every lease-loss path revokes old routes before releasing the bitmap, so reclamation cannot leave a stale data-plane owner behind.
 
 ## 5. ExcludeIPs Conflict Avoidance
 
@@ -288,14 +291,17 @@ kubevpn connect -n default
   │         4. isLocalIPConflict? → retry or use
   │         5. tun.Listener(tunConfig{Addr: "198.18.0.5/32"})
   │     → StartIPWatcher → WatchTunIP(ownerID)
+  │     → data connection sends [identity][route registrations]
+  │       Router accepts only an OwnerID+IP pair present in current allocs
   │
   ├─ IP Change:
   │   TunConfigServer → ReconcileDHCP / external trigger
-  │     → NotifyIPChange → WatchTunIP stream push
+  │     → NotifyIPChange → revoke old-family routes → WatchTunIP stream push
   │     → Root Daemon: ChangeTunIP(newIPv4, newIPv6)
+  │     → heartbeat wake proactively registers the new addresses
   │
   └─ Disconnection:
-      → Lease expires (5 min) → LeaseReaper reclaims
+      → Lease expires (5 min) → Watch NotFound + routes revoked
       → corresponding bit cleared in bitmap → IP available for reuse by new users
 ```
 
@@ -327,7 +333,8 @@ Consistency between bitmap and allocs is guaranteed by K8s `resourceVersion` opt
 | Two users allocate simultaneously | `RetryOnConflict` optimistic locking ensures atomicity, the latter retries |
 | Allocated IP conflicts with local interface | `ExcludeIPs` mechanism skips conflicting IPs |
 | IP pool exhausted | `AllocateNext` returns an error, connection fails |
-| WatchTunIP long-lived connection | Implicit renewal every ~100s prevents LeaseReaper from incorrectly reclaiming |
+| WatchTunIP long-lived connection | Implicit renewal every ~100s prevents LeaseReaper from incorrectly reclaiming; allocation loss closes the stream with NotFound |
+| Old client re-announces a reassigned IP | Route authorization rejects it because its OwnerID no longer holds that lease |
 
 ## 9. Related Files
 
@@ -342,4 +349,6 @@ Consistency between bitmap and allocs is guaranteed by K8s `resourceVersion` opt
 | `pkg/xds/internal/envoy/rules.go` | Owner-scoped Envoy rule updates and removal |
 | `pkg/config/config.go` | CIDR, ConfigMap key name constants, etc. |
 | `pkg/network/address.go` | Runtime.rentIP — client-side IP acquisition |
+| `pkg/tunnel/route_table.go` | Owner-bound route authorization and synchronous revocation |
+| `docs/58-lease-bound-route-registration.md` | Identity protocol, lock ordering, revocation and fail-closed startup |
 | `pkg/daemon/rpc/daemon.proto` | TunIPRequest/TunIPResponse proto definitions |

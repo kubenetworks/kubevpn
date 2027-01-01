@@ -2,7 +2,11 @@ package xds
 
 import (
 	"context"
+	"errors"
 	"net"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -90,7 +94,11 @@ func (s *TunConfigServer) GetTunIP(ctx context.Context, req *rpc.TunIPRequest) (
 }
 
 func (s *TunConfigServer) WatchTunIP(req *rpc.TunIPRequest, stream rpc.TunConfigService_WatchTunIPServer) error {
-	return s.leases.Watch(stream.Context(), req.OwnerID, func(event *leases.Event) error { return stream.Send(tunIPResponse(event)) })
+	err := s.leases.Watch(stream.Context(), req.OwnerID, func(event *leases.Event) error { return stream.Send(tunIPResponse(event)) })
+	if errors.Is(err, leases.ErrAllocationNotFound) {
+		return status.Error(codes.NotFound, err.Error())
+	}
+	return err
 }
 
 func (s *TunConfigServer) WatcherCount(owner string) int { return s.leases.WatcherCount(owner) }

@@ -2,6 +2,7 @@ package leases
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -683,6 +684,9 @@ func TestIntegration_SleepWake_GetTunIPNotifiesWatchers(t *testing.T) {
 	env.server.allocs["sleepy-user"].LastRenew = time.Now().Add(-LeaseDuration - time.Minute)
 	env.server.mu.Unlock()
 	env.server.reapExpiredLeases(ctx)
+	if _, err := stream.Recv(); !errors.Is(err, ErrAllocationNotFound) {
+		t.Fatalf("Watch after lease loss = %v, want ErrAllocationNotFound", err)
+	}
 
 	// Occupy the old IP so re-allocation gets a different one
 	_, _ = env.client.GetTunIP(ctx, &Request{OwnerID: "occupier"})
@@ -698,14 +702,17 @@ func TestIntegration_SleepWake_GetTunIPNotifiesWatchers(t *testing.T) {
 		t.Fatalf("expected different IP after expiry+reoccupy, got same %s", origIP)
 	}
 
-	// Phase 5: WatchTunIP stream should have received the new IP
-	pushed, err := stream.Recv()
+	// Phase 5: the real client applies resp2 directly, then resubscribes. The
+	// reaped stream must never remain attached to a non-existent allocation.
+	stream, err = env.client.WatchTunIP(watchCtx, &Request{OwnerID: "sleepy-user"})
 	if err != nil {
-		t.Fatalf("WatchTunIP Recv: %v (push chain broken!)", err)
+		t.Fatalf("resubscribe WatchTunIP: %v", err)
 	}
-	pushedIP := parseV4(t, pushed)
-	if !pushedIP.Equal(newIP) {
-		t.Fatalf("WatchTunIP pushed %s, but GetTunIP returned %s", pushedIP, newIP)
+	for i := 0; i < 50 && env.server.WatcherCount("sleepy-user") != 1; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := env.server.WatcherCount("sleepy-user"); got != 1 {
+		t.Fatalf("resubscribed watcher count = %d, want 1", got)
 	}
 }
 
@@ -842,9 +849,9 @@ func TestIntegration_SleepWake_WatchTickerPushesCurrentIP(t *testing.T) {
 		if a.IPv6 != nil {
 			resp.IPv6 = a.IPv6.String()
 		}
-		for _, ch := range env.server.watchers[ownerID] {
+		for _, watcher := range env.server.watchers[ownerID] {
 			select {
-			case ch <- resp:
+			case watcher.events <- resp:
 			default:
 			}
 		}
@@ -988,6 +995,9 @@ func TestIntegration_SleepWake_FullLifecycle(t *testing.T) {
 	env.server.allocs[ownerID].LastRenew = time.Now().Add(-LeaseDuration - time.Minute)
 	env.server.mu.Unlock()
 	env.server.reapExpiredLeases(ctx)
+	if _, err := stream.Recv(); !errors.Is(err, ErrAllocationNotFound) {
+		t.Fatalf("Watch after lease loss = %v, want ErrAllocationNotFound", err)
+	}
 
 	// Occupy old IP
 	_, _ = env.client.GetTunIP(ctx, &Request{OwnerID: "occupier-lc"})
@@ -1001,16 +1011,19 @@ func TestIntegration_SleepWake_FullLifecycle(t *testing.T) {
 	}
 	t.Logf("T2: re-allocated %s → %s", origIP, newIP)
 
-	// === Verify 1: WatchTunIP stream received the push ===
-	pushed, err := stream.Recv()
+	// === Verify 1: the client applies resp2 and resubscribes after NotFound ===
+	var err error
+	stream, err = env.client.WatchTunIP(watchCtx, &Request{OwnerID: ownerID})
 	if err != nil {
-		t.Fatalf("WatchTunIP push failed: %v (push chain broken!)", err)
+		t.Fatalf("resubscribe WatchTunIP: %v", err)
 	}
-	pushedIP := parseV4(t, pushed)
-	if !pushedIP.Equal(newIP) {
-		t.Fatalf("pushed IP %s != new IP %s", pushedIP, newIP)
+	for i := 0; i < 50 && env.server.WatcherCount(ownerID) != 1; i++ {
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Logf("✓ WatchTunIP received push: %s", pushedIP)
+	if got := env.server.WatcherCount(ownerID); got != 1 {
+		t.Fatalf("resubscribed watcher count = %d, want 1", got)
+	}
+	t.Log("✓ WatchTunIP resubscribed after lease loss")
 
 	// === Verify 2: ENVOY_CONFIG was updated ===
 	// wait for async syncEnvoyRuleIP to converge the rule IP before asserting.

@@ -96,6 +96,14 @@ func (s *Manager) GetTunIP(ctx context.Context, req *Request) (*Event, error) {
 		}
 		// Committed IP conflicts with client ExcludeIPs → re-allocate a safe IP.
 		delete(s.allocs, req.OwnerID)
+		var oldV4, oldV6 net.IP
+		if alloc.IPv4 != nil {
+			oldV4 = alloc.IPv4.IP
+		}
+		if alloc.IPv6 != nil {
+			oldV6 = alloc.IPv6.IP
+		}
+		s.revokeRoutes(ctx, req.OwnerID, oldV4, oldV6)
 		plog.G(ctx).Infof("[TunConfig] IP %v conflicts with client ExcludeIPs, re-allocating for owner %s", alloc.IPv4, req.OwnerID)
 		var v4, v6 *net.IPNet
 		var err error
@@ -105,14 +113,8 @@ func (s *Manager) GetTunIP(ctx context.Context, req *Request) (*Event, error) {
 			v4, v6, err = s.dhcp.RentIPExcluding(ctx, excludeIPs)
 		}
 		if err != nil {
+			s.failWatchersLocked(req.OwnerID)
 			return nil, err
-		}
-		var oldV4, oldV6 net.IP
-		if alloc.IPv4 != nil {
-			oldV4 = alloc.IPv4.IP
-		}
-		if alloc.IPv6 != nil {
-			oldV6 = alloc.IPv6.IP
 		}
 		if err := s.dhcp.ReleaseIP(ctx, oldV4, oldV6); err != nil {
 			plog.G(ctx).Warnf("[TunConfig] Failed to release old IP %v: %v", oldV4, err)
@@ -243,6 +245,7 @@ func (s *Manager) commitFamilyLocked(ctx context.Context, owner string, isV6 boo
 		oldFam = curV6
 	}
 	if oldFam != nil && !oldFam.IP.Equal(committed.IP) {
+		s.revokeRoutes(ctx, owner, oldFam.IP)
 		_ = s.dhcp.ReleaseIPs(ctx, oldFam.IP)
 	}
 
@@ -409,6 +412,7 @@ func (s *Manager) allocateForOwner(ctx context.Context, ownerID string, excludeI
 // (which would never be renewed or reaped). Caller must hold s.mu.
 func (s *Manager) rollbackAlloc(ctx context.Context, ownerID string, v4, v6 *net.IPNet) {
 	delete(s.allocs, ownerID)
+	s.failWatchersLocked(ownerID)
 	var ip4, ip6 net.IP
 	if v4 != nil {
 		ip4 = v4.IP
@@ -416,6 +420,7 @@ func (s *Manager) rollbackAlloc(ctx context.Context, ownerID string, v4, v6 *net
 	if v6 != nil {
 		ip6 = v6.IP
 	}
+	s.revokeRoutes(ctx, ownerID, ip4, ip6)
 	if err := s.dhcp.ReleaseIP(ctx, ip4, ip6); err != nil {
 		plog.G(ctx).Errorf("[TunConfig] rollback: failed to release %v/%v: %v", ip4, ip6, err)
 	}

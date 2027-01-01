@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -79,6 +80,7 @@ type HeartbeatStats struct {
 	lastWritten, lastMatched uint64
 	pending                  map[uint64]pendingProbe
 	wake                     chan struct{}
+	routeRegistration        atomic.Bool
 	now                      func() time.Time
 	snapshot                 HeartbeatSnapshot
 }
@@ -207,6 +209,27 @@ func (h *HeartbeatStats) RequestProbe() {
 	select {
 	case h.wake <- struct{}{}:
 	default:
+	}
+}
+
+// RequestRouteRegistration wakes the data loop to reassert the current TUN
+// addresses even when they have not changed. The request remains pending until
+// all announcements are queued successfully.
+func (h *HeartbeatStats) RequestRouteRegistration() {
+	if h == nil {
+		return
+	}
+	h.routeRegistration.Store(true)
+	h.RequestProbe()
+}
+
+func (h *HeartbeatStats) routeRegistrationRequested() bool {
+	return h != nil && h.routeRegistration.Load()
+}
+
+func (h *HeartbeatStats) routeRegistrationDone() {
+	if h != nil {
+		h.routeRegistration.Store(false)
 	}
 }
 

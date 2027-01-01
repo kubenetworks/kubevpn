@@ -424,11 +424,11 @@ func TestTransportReview_WatchUnaryDeadline(t *testing.T) {
 	}
 	select {
 	case e := <-done:
-		if status.Code(e) != codes.Unavailable || status.Convert(e).Message() != "retry watch stream" {
-			t.Fatalf("watch retry error: %v", e)
+		if status.Code(e) != codes.Unavailable || !strings.Contains(status.Convert(e).Message(), "self-heal GetTunIP") || !strings.Contains(status.Convert(e).Message(), "retry watcher") {
+			t.Fatalf("self-heal retry error: %v", e)
 		}
-		if !service.watched.Load() {
-			t.Fatal("failed reassert did not fall back to WatchTunIP")
+		if service.watched.Load() {
+			t.Fatal("failed reassert incorrectly fell back to WatchTunIP")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("failed watch stream did not end watch iteration")

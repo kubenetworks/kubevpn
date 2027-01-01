@@ -19,11 +19,11 @@ import (
 // client; the client confirms (→ commit) or declines (→ drop, no rollback).
 
 func registerWatcher(s *Manager, ownerID string) chan *Event {
-	ch := make(chan *Event, 8)
+	watcher := &ipWatcher{events: make(chan *Event, 8), done: make(chan struct{})}
 	s.mu.Lock()
-	s.watchers[ownerID] = append(s.watchers[ownerID], ch)
+	s.watchers[ownerID] = append(s.watchers[ownerID], watcher)
 	s.mu.Unlock()
-	return ch
+	return watcher.events
 }
 
 // liveVersion returns the owner's current in-memory allocation version (0 if absent),

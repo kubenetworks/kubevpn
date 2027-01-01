@@ -125,22 +125,33 @@ func regRouteKey(ip net.IP) string {
 // writeToTun blocks on an unbuffered net.Pipe.
 func startRegClient(ctx context.Context, t testing.TB, serverPort int, v4, v6 net.IP) *HeartbeatStats {
 	t.Helper()
+	return startRegClientWithOwner(ctx, t, serverPort, v4, v6, "")
+}
+
+func startRegClientWithOwner(ctx context.Context, t testing.TB, serverPort int, v4, v6 net.IP, ownerID string, dynamic ...func() (net.IP, net.IP, net.IP)) *HeartbeatStats {
+	t.Helper()
 	osSide, tunSide := net.Pipe()
 
 	stats := &HeartbeatStats{}
+	addrs := func() (net.IP, net.IP, net.IP) { return v4, v6, nil }
+	if len(dynamic) > 0 {
+		addrs = dynamic[0]
+	}
 	device := &tunDevice{
 		tun:         tunSide,
-		addrsFn:     func() (net.IP, net.IP, net.IP) { return v4, v6, nil },
+		addrsFn:     addrs,
 		tunInbound:  make(chan *packet, MaxSize),
 		tunOutbound: make(chan *packet, MaxSize),
 		errChan:     make(chan error, 1),
 	}
-	device.transport = newClientTransport(device, (testDialer{
+	dial := (testDialer{
 		Addr:        fmt.Sprintf("127.0.0.1:%d", serverPort),
 		Connector:   testConnector{},
 		Transporter: testTCPTransport{},
 		MaxRetries:  3,
-	}).config(), stats)
+	}).config()
+	dial.OwnerID = ownerID
+	device.transport = newClientTransport(device, dial, stats)
 	for _, r := range device.routines() {
 		go r.fn(ctx)
 	}

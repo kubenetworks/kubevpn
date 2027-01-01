@@ -28,6 +28,7 @@
 - [46-server-side-cidr-dns-detection.md](./46-server-side-cidr-dns-detection.md): Server-side CIDR/DNS detection
 - [51-idle-client-route-registration.md](./51-idle-client-route-registration.md): Idle client route registration
 - [52-stale-route-src-after-ip-change.md](./52-stale-route-src-after-ip-change.md): Stale route source after IP change
+- [58-lease-bound-route-registration.md](./58-lease-bound-route-registration.md): Owner-identified, lease-authorized data routes and synchronous revocation
 
 ## Proxy & Envoy (Service Mesh)
 

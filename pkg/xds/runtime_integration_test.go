@@ -18,6 +18,7 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/tunnel"
 )
 
 func TestIntegration_RunServesAggregateHealthAndDHCP(t *testing.T) {
@@ -33,12 +34,14 @@ func TestIntegration_RunServesAggregateHealthAndDHCP(t *testing.T) {
 	clientset := fake.NewSimpleClientset(objects...)
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+	router := tunnel.NewRouter()
+	router.RequireRouteAuthorization()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, RunOptions{
-			Clientset: clientset, Namespace: "kubevpn", Port: port,
+			Clientset: clientset, Namespace: "kubevpn", Port: port, Router: router,
 			Health: healthServer,
 			Ready: func() {
 				healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
@@ -60,6 +63,19 @@ func TestIntegration_RunServesAggregateHealthAndDHCP(t *testing.T) {
 	ip, err := rpc.NewTunConfigServiceClient(conn).GetTunIP(ctx, &rpc.TunIPRequest{OwnerID: "runtime", Namespace: "kubevpn"})
 	if err != nil || ip.IPv4 == "" {
 		t.Fatalf("DHCP response=%v err=%v", ip, err)
+	}
+	assigned, _, err := net.ParseCIDR(ip.IPv4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, alicePeer := net.Pipe()
+	defer alice.Close()
+	defer alicePeer.Close()
+	if !router.AddRouteForOwner(ctx, assigned, alice, "runtime") {
+		t.Fatal("xDS did not install the lease route authorizer")
+	}
+	if router.AddRouteForOwner(ctx, assigned, alice, "another-owner") {
+		t.Fatal("another owner was authorized for runtime's leased IP")
 	}
 	cancel()
 	select {

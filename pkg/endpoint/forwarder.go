@@ -29,6 +29,7 @@ func ParseForwarder(remote string) (*Forwarder, error) {
 // Forwarder dials a remote address with retry, applying transport and connection wrapping.
 type Forwarder struct {
 	Addr        string
+	OwnerID     string
 	Connector   Connector
 	Transporter Transporter
 	MaxRetries  int
@@ -92,7 +93,7 @@ func (f *Forwarder) TunnelConfig() *tunnel.DialConfig {
 	if f.IsEmpty() {
 		return nil
 	}
-	return &tunnel.DialConfig{Addr: f.Addr, DialContext: func(ctx context.Context) (*wire.Conn, error) {
+	return &tunnel.DialConfig{Addr: f.Addr, OwnerID: f.OwnerID, DialContext: func(ctx context.Context) (*wire.Conn, error) {
 		conn, err := f.dial(ctx)
 		if err != nil {
 			return nil, err

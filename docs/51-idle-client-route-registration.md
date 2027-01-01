@@ -167,6 +167,16 @@ allows `loadGrace` (2 reap intervals) on top, covering both the flush interval a
 client needs to re-subscribe after a restart. The grace is deliberately small: a record hours stale
 is indistinguishable from a dead client's, and that case is fixed at the source above.
 
+### 3.6 Bind route membership to the lease (issue #842)
+
+Persisting renewal timestamps is not sufficient: a client whose allocation is absent or reaped must
+not be allowed to announce its former IP. Data connections now send an OwnerID identity frame before
+registration. The Router atomically validates `(OwnerID, srcIP)` against the current allocation,
+and every lease-loss path synchronously revokes old members before releasing the DHCP bitmap. A Watch
+whose allocation disappears terminates with `NotFound`, causing the client to allocate again rather
+than renew a nonexistent record. See [58-lease-bound-route-registration.md](58-lease-bound-route-registration.md)
+for the protocol, lock ordering and strict upgrade requirement.
+
 ## 4. What This Says About Testing
 
 Both pre-existing tests covering route registration hand-crafted the announcement packet

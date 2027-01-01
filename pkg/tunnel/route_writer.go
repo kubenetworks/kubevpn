@@ -23,24 +23,72 @@ type ConnList struct {
 
 // A fresh membership identity prevents an old write from removing a re-added conn.
 type routeMember struct {
-	conn net.Conn
+	conn    net.Conn
+	ownerID string
 }
 
-// Add registers a conn at the head of the list if not already present. Returns true if it was added
-// (false if it was already registered), so callers can log only genuinely new pool members.
-// Prepending makes Write*/WritePacket try the most recently established conn first: after a
-// reconnect the fresh conn leads and any lingering half-open "ghost" conn sinks to the tail, where
-// it is only a last resort (and is evicted by the read/write deadlines anyway).
+// Add registers an unowned connection for bare Router tests. Production uses
+// AddForOwner so lease revocation can match exact route ownership.
 func (cl *ConnList) Add(conn net.Conn) bool {
+	return cl.AddForOwner(conn, "")
+}
+
+// AddForOwner registers a conn at the head of the list if the same (conn, owner)
+// member is not already present. Prepending keeps fresh same-owner reconnects first.
+func (cl *ConnList) AddForOwner(conn net.Conn, ownerID string) bool {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
 	for _, m := range cl.members {
 		if m.conn == conn {
+			// A connection has exactly one identity per route, regardless of
+			// whether the caller is asking for the same member or a conflicting one.
 			return false
 		}
 	}
-	cl.members = append([]*routeMember{{conn: conn}}, cl.members...)
+	cl.members = append([]*routeMember{{conn: conn, ownerID: ownerID}}, cl.members...)
 	return true
+}
+
+func (cl *ConnList) hasMember(conn net.Conn, ownerID string) bool {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	for _, m := range cl.members {
+		if m.conn == conn && m.ownerID == ownerID {
+			return true
+		}
+	}
+	return false
+}
+
+func (cl *ConnList) hasConn(conn net.Conn) bool {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	for _, m := range cl.members {
+		if m.conn == conn {
+			return true
+		}
+	}
+	return false
+}
+
+// removeOwner removes this owner's members and returns the affected conns.
+func (cl *ConnList) removeOwner(ownerID string) ([]net.Conn, bool) {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	var removed []net.Conn
+	members := cl.members[:0]
+	for _, m := range cl.members {
+		if m.ownerID == ownerID {
+			removed = append(removed, m.conn)
+			continue
+		}
+		members = append(members, m)
+	}
+	for i := len(members); i < len(cl.members); i++ {
+		cl.members[i] = nil
+	}
+	cl.members = members
+	return removed, len(cl.members) == 0
 }
 
 // Remove removes a specific conn from the list. Returns true if the list is now empty.

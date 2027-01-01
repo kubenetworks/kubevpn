@@ -2,6 +2,7 @@ package leases
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"time"
 
@@ -21,7 +22,7 @@ func (s *Manager) WatcherCount(ownerID string) int {
 // holds a live lease: an allocation whose OwnerID matches, that was created by
 // an agent tunnel (IsAgent, so a user connection can never impersonate an
 // agent), and whose LastRenew heartbeat is no older than freshness. Agents
-// renew every few seconds (keepAgentLeaseAlive), so freshness should be a
+// renew every few seconds (keepLeaseAlive), so freshness should be a
 // small multiple of that interval.
 //
 // It is an in-memory read — no k8s API call — so the AgentReconciler can call
@@ -39,9 +40,9 @@ func (s *Manager) AgentSessionAlive(podUID string, freshness time.Duration) bool
 // notifyWatchers pushes a TunIPResponse to all WatchTunIP subscribers for the given ownerID.
 // Must be called with s.mu held.
 func (s *Manager) notifyWatchers(ownerID string, resp *Event) {
-	for _, ch := range s.watchers[ownerID] {
+	for _, watcher := range s.watchers[ownerID] {
 		select {
-		case ch <- resp:
+		case watcher.events <- resp:
 		default:
 		}
 	}
@@ -51,10 +52,14 @@ func (s *Manager) notifyWatchers(ownerID string, resp *Event) {
 // An active stream acts as an implicit lease renewal — LastRenew is refreshed
 // periodically so the LeaseReaper won't reclaim the IP while the stream is alive.
 func (s *Manager) Watch(ctx context.Context, ownerID string, send func(*Event) error) error {
-	ch := make(chan *Event, 4)
+	watcher := &ipWatcher{events: make(chan *Event, 4), done: make(chan struct{})}
 
 	s.mu.Lock()
-	s.watchers[ownerID] = append(s.watchers[ownerID], ch)
+	if _, ok := s.allocs[ownerID]; !ok {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrAllocationNotFound, ownerID)
+	}
+	s.watchers[ownerID] = append(s.watchers[ownerID], watcher)
 	s.renewLease(ownerID)
 	// Replay any outstanding dry-run proposal to this (re)subscriber as an initial
 	// snapshot. A proposal pushed via notifyWatchers while the client was briefly
@@ -65,7 +70,7 @@ func (s *Manager) Watch(ctx context.Context, ownerID string, send func(*Event) e
 	// that window. Buffered send mirrors notifyWatchers (the channel is fresh/empty).
 	if snap := s.pendingProposalResp(ownerID); snap != nil {
 		select {
-		case ch <- snap:
+		case watcher.events <- snap:
 		default:
 		}
 	}
@@ -73,7 +78,7 @@ func (s *Manager) Watch(ctx context.Context, ownerID string, send func(*Event) e
 
 	defer func() {
 		s.mu.Lock()
-		s.removeWatcher(ownerID, ch)
+		s.removeWatcher(ownerID, watcher)
 		s.mu.Unlock()
 	}()
 
@@ -82,10 +87,27 @@ func (s *Manager) Watch(ctx context.Context, ownerID string, send func(*Event) e
 
 	for {
 		select {
-		case resp := <-ch:
+		case resp := <-watcher.events:
+			// done and a buffered event may become ready together. Revalidate under
+			// the same lock used by reapers so a revoked snapshot is never sent.
+			s.mu.RLock()
+			alloc, ok := s.allocs[ownerID]
+			current := ok && (!resp.DryRun && resp.Version == alloc.Version)
+			if resp.DryRun {
+				_, current = s.pendingProposal[ownerID]
+			}
+			s.mu.RUnlock()
+			if !ok {
+				return fmt.Errorf("%w: %s", ErrAllocationNotFound, ownerID)
+			}
+			if !current {
+				continue
+			}
 			if err := send(resp); err != nil {
 				return err
 			}
+		case <-watcher.done:
+			return fmt.Errorf("%w: %s", ErrAllocationNotFound, ownerID)
 		case <-ticker.C:
 			// Keep the lease alive and re-push the current snapshot. Persistence is NOT done here:
 			// this ticker only fires if the stream survives LeaseDuration/3, and a client whose
@@ -94,19 +116,22 @@ func (s *Manager) Watch(ctx context.Context, ownerID string, send func(*Event) e
 			// map dirty and the reaper's fixed-interval tick flushes it, independent of any stream's
 			// lifetime.
 			s.mu.Lock()
+			alloc, ok := s.allocs[ownerID]
+			if !ok {
+				s.mu.Unlock()
+				return fmt.Errorf("%w: %s", ErrAllocationNotFound, ownerID)
+			}
 			s.renewLease(ownerID)
-			if alloc, ok := s.allocs[ownerID]; ok {
-				resp := &Event{Version: alloc.Version}
-				if alloc.IPv4 != nil {
-					resp.IPv4 = alloc.IPv4.String()
-				}
-				if alloc.IPv6 != nil {
-					resp.IPv6 = alloc.IPv6.String()
-				}
-				select {
-				case ch <- resp:
-				default:
-				}
+			resp := &Event{Version: alloc.Version}
+			if alloc.IPv4 != nil {
+				resp.IPv4 = alloc.IPv4.String()
+			}
+			if alloc.IPv6 != nil {
+				resp.IPv6 = alloc.IPv6.String()
+			}
+			select {
+			case watcher.events <- resp:
+			default:
 			}
 			s.mu.Unlock()
 		case <-s.ctx.Done():
@@ -128,6 +153,14 @@ func (s *Manager) NotifyIPChange(ownerID string, newIPv4, newIPv6 *net.IPNet) {
 		alloc = &Allocation{}
 		s.allocs[ownerID] = alloc
 	}
+	var revoked []net.IP
+	if alloc.IPv4 != nil && (newIPv4 == nil || !alloc.IPv4.IP.Equal(newIPv4.IP)) {
+		revoked = append(revoked, alloc.IPv4.IP)
+	}
+	if alloc.IPv6 != nil && (newIPv6 == nil || !alloc.IPv6.IP.Equal(newIPv6.IP)) {
+		revoked = append(revoked, alloc.IPv6.IP)
+	}
+	s.revokeRoutes(s.ctx, ownerID, revoked...)
 	alloc.IPv4 = newIPv4
 	alloc.IPv6 = newIPv6
 	alloc.Version = time.Now().UnixNano()
@@ -193,6 +226,7 @@ func (s *Manager) reapExpiredLeases(ctx context.Context) {
 			continue
 		}
 		delete(s.allocs, ownerID)
+		s.failWatchersLocked(ownerID)
 		// Remember the IP so this owner reclaims it on reconnect if still free.
 		s.lastIPs[ownerID] = lastIPRecord{v4: alloc.IPv4, v6: alloc.IPv6}
 		// Mark when the lease was reaped (only if not already marked, so the abandonment
@@ -209,6 +243,7 @@ func (s *Manager) reapExpiredLeases(ctx context.Context) {
 		if alloc.IPv6 != nil {
 			ipv6 = alloc.IPv6.IP
 		}
+		s.revokeRoutes(ctx, ownerID, ipv4, ipv6)
 		if err := s.dhcp.ReleaseIP(ctx, ipv4, ipv6); err != nil {
 			plog.G(ctx).Warnf("[TunConfig] Failed to release IP %v for expired owner %s: %v", alloc.IPv4, ownerID, err)
 		}
@@ -317,10 +352,10 @@ func (s *Manager) renewLease(ownerID string) {
 	}
 }
 
-func (s *Manager) removeWatcher(ownerID string, ch chan *Event) {
+func (s *Manager) removeWatcher(ownerID string, target *ipWatcher) {
 	watchers := s.watchers[ownerID]
-	for i, w := range watchers {
-		if w == ch {
+	for i, watcher := range watchers {
+		if watcher == target {
 			s.watchers[ownerID] = append(watchers[:i], watchers[i+1:]...)
 			break
 		}
@@ -328,5 +363,13 @@ func (s *Manager) removeWatcher(ownerID string, ch chan *Event) {
 	if len(s.watchers[ownerID]) == 0 {
 		delete(s.watchers, ownerID)
 	}
-	close(ch)
+}
+
+// failWatchersLocked terminates subscriptions whose allocation was deleted.
+// Caller holds s.mu; no channel is closed while notifyWatchers can send to it.
+func (s *Manager) failWatchersLocked(ownerID string) {
+	for _, watcher := range s.watchers[ownerID] {
+		close(watcher.done)
+	}
+	delete(s.watchers, ownerID)
 }
