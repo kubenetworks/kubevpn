@@ -227,7 +227,7 @@ func resolveStatus(connect handler.Connection, ips map[string]tunIP, tunUp bool)
 		}
 		lastHeartbeat := dp.GetLastHeartbeat()
 		if status := deriveConnectionStatus(tunUp, lastHeartbeat); status == StatusUnhealthy {
-			plog.G(context.Background()).Debugf("Connection %s is unhealthy: tunUp=%v lastHeartbeat=%s age=%s", connectionID, tunUp, lastHeartbeat, time.Since(lastHeartbeat))
+			plog.G(context.Background()).Infof("Connection %s is unhealthy: tunUp=%v lastHeartbeat=%s age=%s", connectionID, tunUp, lastHeartbeat, time.Since(lastHeartbeat))
 			return status
 		}
 		return StatusOk
