@@ -222,10 +222,15 @@ func resolveStatus(connect handler.Connection, ips map[string]tunIP, tunUp bool)
 	if dp, ok := connect.(handler.DataPlane); ok {
 		// A terminal session can still have a TUN while joined cleanup runs.
 		// Heartbeat staleness alone is not terminal: live recovery stays unhealthy.
-		if ctx := dp.Context(); ctx != nil && ctx.Err() != nil {
+		if sessionCtx := dp.Context(); sessionCtx != nil && sessionCtx.Err() != nil {
 			return StatusFailed
 		}
-		return deriveConnectionStatus(tunUp, dp.GetLastHeartbeat())
+		lastHeartbeat := dp.GetLastHeartbeat()
+		if status := deriveConnectionStatus(tunUp, lastHeartbeat); status == StatusUnhealthy {
+			plog.G(context.Background()).Infof("Connection %s is unhealthy: tunUp=%v lastHeartbeat=%s age=%s", connectionID, tunUp, lastHeartbeat, time.Since(lastHeartbeat))
+			return status
+		}
+		return StatusOk
 	}
 	return deriveConnectionStatus(tunUp, time.Time{})
 }

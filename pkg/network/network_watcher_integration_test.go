@@ -443,13 +443,14 @@ func TestIntegration_IPWatcherSelfHealTimeout(t *testing.T) {
 	if elapsed := time.Since(started); elapsed < 9*time.Second {
 		t.Fatalf("self-heal returned too early: %s", elapsed)
 	}
-	awaitWatcher(t, 5*time.Second, "fallback IP subscription", func() bool { return env.server.WatcherCount(nm.cfg.OwnerID) == 1 })
-	if ctx.Err() != nil {
-		t.Fatal(ctx.Err())
+	r.wait(t, time.Second)
+	if r.err == nil || !strings.Contains(r.err.Error(), "self-heal GetTunIP") {
+		t.Fatalf("self-heal error = %v, want GetTunIP failure", r.err)
+	}
+	if got := env.server.WatcherCount(nm.cfg.OwnerID); got != 0 {
+		t.Fatalf("failed self-heal established %d IP watchers", got)
 	}
 	if !strings.Contains(logs.String(), "GetTunIP") || !strings.Contains(logs.String(), "warning:") {
 		t.Errorf("missing self-heal warning: %s", logs.String())
 	}
-	cancel()
-	r.wait(t, 5*time.Second)
 }

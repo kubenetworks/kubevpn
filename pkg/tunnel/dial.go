@@ -12,6 +12,7 @@ import (
 // A successful dial returns a non-nil framed connection, never a raw stream.
 type DialConfig struct {
 	Addr        string
+	OwnerID     string
 	DialContext func(context.Context) (*wire.Conn, error)
 }
 

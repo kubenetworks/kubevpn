@@ -34,6 +34,7 @@ func (nm *Runtime) LocalTunIPv4() *net.IPNet { return nm.addresses.localTunIPv4 
 func (nm *Runtime) LocalTunIPv6() *net.IPNet { return nm.addresses.localTunIPv6 }
 
 var rentIPMaxRetries = 15
+var changeIPFn = tun.ChangeIP
 
 // rentIP allocates a TUN IP from the xds's TunConfigService via the
 // already-established port-forward. Passes local interface IPs as ExcludeIPs
@@ -182,7 +183,7 @@ func (nm *Runtime) ChangeTunIP(ctx context.Context, newIPv4, newIPv6 *net.IPNet)
 		if oldV4 != nil {
 			oldAddr = host32(oldV4.IP)
 		}
-		if err := tun.ChangeIP(nm.device.tunName, oldAddr, host32(newIPv4.IP)); err != nil {
+		if err := changeIPFn(nm.device.tunName, oldAddr, host32(newIPv4.IP)); err != nil {
 			return fmt.Errorf("change IPv4 on %s: %w: %w", nm.device.tunName, err, config.ErrTunDeviceFailed)
 		}
 	}
@@ -192,8 +193,8 @@ func (nm *Runtime) ChangeTunIP(ctx context.Context, newIPv4, newIPv6 *net.IPNet)
 		if oldV6 != nil {
 			oldAddr6 = host128(oldV6.IP)
 		}
-		if err := tun.ChangeIP(nm.device.tunName, oldAddr6, host128(newIPv6.IP)); err != nil {
-			plog.G(ctx).Warnf("[Runtime] Change IPv6 failed: %v", err)
+		if err := changeIPFn(nm.device.tunName, oldAddr6, host128(newIPv6.IP)); err != nil {
+			return fmt.Errorf("change IPv6 on %s: %w: %w", nm.device.tunName, err, config.ErrTunDeviceFailed)
 		}
 	}
 
@@ -230,6 +231,9 @@ func (nm *Runtime) ChangeTunIP(ctx context.Context, newIPv4, newIPv6 *net.IPNet)
 	}
 
 	plog.G(ctx).Debugf("[Runtime] TUN IP changed: v4=%s v6=%s on %s", newIPv4, newIPv6, nm.device.tunName)
+	// Wake the tunnel heartbeat loop immediately: it detects the address change
+	// and proactively registers the new route on the existing data connection.
+	nm.transport.heartbeatStats.RequestRouteRegistration()
 	return nil
 }
 
@@ -310,6 +314,9 @@ func (nm *Runtime) doWatchTunIP(ctx context.Context, currentVersion *int64) erro
 	}
 	if gerr == nil {
 		if err := nm.transport.applyGeneration(ctx, g, func() error {
+			if *currentVersion != 0 && resp.Version == *currentVersion {
+				return nil
+			}
 			v4, v6 := parseTunIPResponse(resp)
 			if err := nm.applyPushedTunIP(ctx, client, v4, v6); err != nil {
 				return err
@@ -320,7 +327,8 @@ func (nm *Runtime) doWatchTunIP(ctx context.Context, currentVersion *int64) erro
 			return err
 		}
 	} else {
-		plog.G(ctx).Warnf("[IPWatcher] self-heal GetTunIP at %s (namespace %q) failed: %v; continuing to WatchTunIP", target, nm.cfg.ManagerNamespace, gerr)
+		plog.G(ctx).Warnf("[IPWatcher] self-heal GetTunIP at %s (namespace %q) failed: %v; retrying", target, nm.cfg.ManagerNamespace, gerr)
+		return fmt.Errorf("self-heal GetTunIP: %w", gerr)
 	}
 
 	stream, err := client.WatchTunIP(ctx, &rpc.TunIPRequest{
@@ -495,6 +503,9 @@ func (nm *Runtime) applyPushedTunIP(ctx context.Context, client rpc.TunConfigSer
 	v4Same := nm.addresses.localTunIPv4 != nil && nm.addresses.localTunIPv4.IP.Equal(newV4.IP)
 	v6Same := newV6 == nil || (nm.addresses.localTunIPv6 != nil && nm.addresses.localTunIPv6.IP.Equal(newV6.IP))
 	if v4Same && v6Same {
+		// The server may have revoked and reissued the same lease. Reassert its
+		// route even though no OS address change is required.
+		nm.transport.heartbeatStats.RequestRouteRegistration()
 		return nil
 	}
 	return nm.ChangeTunIP(ctx, newV4, newV6)

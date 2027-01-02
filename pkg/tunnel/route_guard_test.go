@@ -131,7 +131,7 @@ func TestDispatch_HubOwnedDstHandledByStackNotRoute(t *testing.T) {
 	pkt.length = n + typePrefixLen
 	pkt.setType(packetTypeToGvisor)
 
-	if !h.dispatchServerDataPacket(ctx, client, pkt, nil, nil, nil) {
+	if !h.dispatchServerDataPacket(ctx, client, pkt, nil, nil, nil, "") {
 		t.Fatal("dispatch must keep the read loop alive")
 	}
 

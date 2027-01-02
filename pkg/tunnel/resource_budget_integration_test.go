@@ -63,7 +63,7 @@ func sendResourcePacket(h *gvisorTCPHandler, ctx context.Context, source, destin
 	packet := newPacketFromPool(tunReserve + len(ip))
 	packet.setIP(ip)
 	packet.setType(packetTypeToGvisor)
-	if !h.dispatchServerDataPacket(ctx, source.conn, packet, nil, nil, nil) {
+	if !h.dispatchServerDataPacket(ctx, source.conn, packet, nil, nil, nil, "") {
 		panic("resource fixture connection terminated unexpectedly")
 	}
 }

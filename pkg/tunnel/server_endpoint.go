@@ -83,6 +83,7 @@ func (h *gvisorTCPHandler) readFromTCPConnWriteToEndpoint(ctx context.Context, c
 	defer tcpConn.Close()
 	defer h.table.removeRoutesByConn(ctx, conn)
 	role := serverConnRoleUnknown
+	var ownerID string
 
 	dl := &periodicDeadline{timeout: config.KeepAliveTime * 3, set: tcpConn.SetReadDeadline}
 	reader := packetReader{conn: tcpConn}
@@ -114,9 +115,26 @@ func (h *gvisorTCPHandler) readFromTCPConnWriteToEndpoint(ctx context.Context, c
 				h.handleControlConn(ctx, tcpConn)
 				return
 			}
+			if packet.kind() == packetKindIdentity {
+				identity, ok := decodeOwnerIdentity(packet.ip())
+				if !ok {
+					packet.release()
+					plog.G(ctx).Warnf("[Gvisor-TCP] Rejecting data conn with malformed OwnerID")
+					return
+				}
+				ownerID = identity
+				role = serverConnRoleData
+				packet.release()
+				continue
+			}
 			role = serverConnRoleData
 		}
-		if !h.dispatchServerDataPacket(ctx, conn, packet, inject, routeStage, tunEnqueue) {
+		if packet.kind() == packetKindIdentity {
+			packet.release()
+			plog.G(ctx).Warnf("[Gvisor-TCP] Rejecting repeated identity frame")
+			return
+		}
+		if !h.dispatchServerDataPacket(ctx, conn, packet, inject, routeStage, tunEnqueue, ownerID) {
 			return
 		}
 	}
@@ -125,7 +143,7 @@ func (h *gvisorTCPHandler) readFromTCPConnWriteToEndpoint(ctx context.Context, c
 // dispatchServerDataPacket consumes packet and preserves the server routing
 // priority: direct client route, no-route cluster drop, gVisor, then TUN bridge.
 // It returns false when the connection read loop must terminate.
-func (h *gvisorTCPHandler) dispatchServerDataPacket(ctx context.Context, conn net.Conn, packet *packet, inject, routeStage, tunEnqueue *datapathStage) bool {
+func (h *gvisorTCPHandler) dispatchServerDataPacket(ctx context.Context, conn net.Conn, packet *packet, inject, routeStage, tunEnqueue *datapathStage, ownerID string) bool {
 	read := packet.length
 	ip := packet.ip()
 	var protocol tcpip.NetworkProtocolNumber
@@ -154,7 +172,7 @@ func (h *gvisorTCPHandler) dispatchServerDataPacket(ctx context.Context, conn ne
 	}
 	inject.setPeer(src)
 	routeStage.setPeer(src)
-	if !h.table.addRouteKey(ctx, src, conn, srcKey) {
+	if !h.table.addRouteKey(ctx, src, conn, srcKey, ownerID) {
 		packet.release()
 		return false
 	}

@@ -102,6 +102,7 @@ func buildTunConfig(v4, v6 *net.IPNet, routes []types.Route) tun.Config {
 func (nm *Runtime) startTunServer(ctx context.Context, forwardNode *endpoint.Node, forwardAddress string, secretData map[string][]byte, tunConfig tun.Config) error {
 	forwarder := &endpoint.Forwarder{
 		Addr:        forwardNode.Addr,
+		OwnerID:     nm.cfg.OwnerID,
 		Connector:   endpoint.NewUDPOverTCPConnector(),
 		Transporter: &generationTransporter{nm: nm.transport, base: endpoint.TCPTransporter(secretData), endpoint: endpointTCP},
 		MaxRetries:  5,

@@ -2,8 +2,17 @@ package leases
 
 import (
 	"context"
+	"errors"
 	"net"
 )
+
+// ErrAllocationNotFound terminates a Watch whose owner has no live allocation.
+var ErrAllocationNotFound = errors.New("tun IP allocation not found")
+
+type ipWatcher struct {
+	events chan *Event
+	done   chan struct{}
+}
 
 // Request contains parsed allocation intent, independent of the RPC protocol.
 type Request struct {
@@ -26,6 +35,33 @@ type Event struct {
 type Callbacks struct {
 	Sync   func(context.Context, string, *net.IPNet, *net.IPNet)
 	Remove func(context.Context, string)
+}
+
+// SetRouteRevoker installs the data-plane revocation callback. It is called
+// synchronously before an allocation's IP is released back to DHCP.
+func (s *Manager) SetRouteRevoker(revoke func(context.Context, string, ...net.IP)) {
+	if revoke == nil {
+		revoke = func(context.Context, string, ...net.IP) {}
+	}
+	s.mu.Lock()
+	s.revokeRoutes = revoke
+	s.mu.Unlock()
+}
+
+// AuthorizeRoute atomically validates the current allocation and registers its
+// route. Holding the read lock through register gives the lease manager and
+// Router a single Manager -> Router lock order and prevents revoke races.
+func (s *Manager) AuthorizeRoute(ownerID string, ip net.IP, register func() bool) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	alloc, ok := s.allocs[ownerID]
+	if !ok || ip == nil || register == nil {
+		return false
+	}
+	if (alloc.IPv4 != nil && alloc.IPv4.IP.Equal(ip)) || (alloc.IPv6 != nil && alloc.IPv6.IP.Equal(ip)) {
+		return register()
+	}
+	return false
 }
 
 func (s *Manager) run(fn func(context.Context)) {

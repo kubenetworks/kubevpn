@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"net"
 	"sync"
 	"time"
 
@@ -191,6 +192,34 @@ func (t *clientTransport) registrationPayloads(ctx context.Context) [][]byte {
 	return payloads
 }
 
+// registerCurrentRoutes announces newly changed addresses on the existing data
+// connection. It is called only on an actual address change, not on every heartbeat.
+func (t *clientTransport) registerCurrentRoutes(ctx context.Context) bool {
+	succeeded := true
+	for _, payload := range t.registrationPayloads(ctx) {
+		packet := newPacketFromPool(config.LargeBufferSize)
+		n := copy(packet.data[tunReserve:], payload[typePrefixLen:])
+		packet.length = n + typePrefixLen
+		packet.setType(payload[0])
+		if !t.stats.enqueueProbe(t.dev.tunInbound, packet) {
+			succeeded = false
+			dataPlaneWarn.Load().Warnf(ctx, "hot-reg-slot-full", "[Client] Hot-update route announcement dropped: data slot queue full")
+		}
+	}
+	return succeeded
+}
+
+func sameIP(a, b net.IP) bool {
+	return a == nil && b == nil || a != nil && b != nil && a.Equal(b)
+}
+
+func cloneIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	return append(net.IP(nil), ip...)
+}
+
 // heartbeats sends periodic ICMP echo packets via the dedicated controlSlot, bypassing the data
 // tunInbound path entirely. This ensures liveness probes flow even when data slots are congested.
 func (t *clientTransport) heartbeats(ctx context.Context) {
@@ -221,8 +250,16 @@ func (t *clientTransport) heartbeats(ctx context.Context) {
 		}
 	}
 
+	var lastV4, lastV6 net.IP
 	sendAll := func(reason string) {
 		srcIPv4, srcIPv6, dockerSrcIPv4 := t.dev.addrs()
+		if t.stats.routeRegistrationRequested() || !sameIP(lastV4, srcIPv4) || !sameIP(lastV6, srcIPv6) {
+			if t.registerCurrentRoutes(ctx) {
+				lastV4 = cloneIP(srcIPv4)
+				lastV6 = cloneIP(srcIPv6)
+				t.stats.routeRegistrationDone()
+			}
+		}
 		plog.G(ctx).Debugf("[Client] Sending heartbeat (%s)", reason)
 		if srcIPv4 == nil && srcIPv6 == nil {
 			dataPlaneWarn.Load().Warnf(ctx, "hb-no-addr",
@@ -249,6 +286,7 @@ func (t *clientTransport) heartbeats(ctx context.Context) {
 	}
 
 	wake := t.stats.probeRequests()
+	lastV4, lastV6, _ = t.dev.addrs()
 	lastSnapshot := time.Now()
 	sendAll("initial")
 	for ctx.Err() == nil {

@@ -60,6 +60,7 @@ func (s *Manager) loadAllocs(ctx context.Context) {
 			if v6Net != nil {
 				ipv6 = v6Net.IP
 			}
+			s.revokeRoutes(ctx, ownerID, v4Net.IP, ipv6)
 			if err := s.dhcp.ReleaseIP(ctx, v4Net.IP, ipv6); err != nil {
 				plog.G(ctx).Warnf("[TunConfig] Failed to release expired IP %v for %s: %v", v4Net, ownerID, err)
 			}

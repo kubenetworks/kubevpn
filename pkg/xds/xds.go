@@ -15,6 +15,7 @@ import (
 
 	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
 	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/tunnel"
 )
 
 // applyDebugLevel raises the logger to DebugLevel when --debug is set. The
@@ -38,6 +39,7 @@ type RunOptions struct {
 	Health    *health.Server
 	Ready     func()
 	Watch     WatchFunc
+	Router    *tunnel.Router
 }
 
 // Run starts the envoy xDS control plane with injectable Kubernetes dependencies.
@@ -77,6 +79,11 @@ func Run(ctx context.Context, opts RunOptions) error {
 		return fmt.Errorf("start TunConfigServer: %w", err)
 	}
 	defer func() { cancel(); workers.Wait(); tunConfig.Close() }()
+	if opts.Router != nil {
+		opts.Router.SetRouteAuthorizer(tunConfig.leases.AuthorizeRoute)
+		tunConfig.leases.SetRouteRevoker(opts.Router.RevokeRoutes)
+		defer opts.Router.SetRouteAuthorizer(nil)
+	}
 	tunConfig.StartLeaseReaper(ctx)
 	// Warm the cluster CIDR + DNS caches in-cluster BEFORE serving, so both are
 	// populated before the first client connects (no first-connect fallback race).

@@ -7,11 +7,16 @@
 > and generation-fenced lease updates; `routes.go`, `dns.go`, `device.go` and `monitor.go`
 > hold their respective effects, and `transport.go` owns SSH/port-forward recovery.
 > Kubernetes forwarding handles are in `pkg/cluster/portforward/session.go`.
-> `pkg/tunnel/client.go` re-reads device addresses for registration/heartbeats;
-> `attempt.go` owns each connection, and `route.go` defines `Router` (formerly `RouteHub`).
+> `pkg/tunnel/client.go` re-reads device addresses for registration/heartbeats and,
+> after `ChangeTunIP` wakes it, proactively registers changed addresses on the existing
+> data connection. `attempt.go` owns each connection; `route_table.go` defines the Router's
+> owner-bound authorization/revocation. Data connections send an OwnerID identity frame
+> before registration (see [58-lease-bound-route-registration.md](58-lease-bound-route-registration.md)).
 > Control probes do not register routes: replies return on registered data connections.
-> Sidecar one-time allocation remains in `pkg/endpoint/protocol_registry.go`; it does not start
-> a sidecar IP watcher. The validation command below is historical; its current package equivalent
+> Self-DHCP tunnels in `pkg/endpoint/protocol_registry.go` renew their lease and
+> stop heartbeats on a replacement address. Static `net=` forwarding is rejected
+> because it has no matching server lease. There is still no sidecar IP watcher.
+> The validation command below is historical; its current package equivalent
 > is `go test ./pkg/xds/... ./pkg/tun/... ./pkg/tunnel/... ./pkg/endpoint/...` (not run for this rename).
 > Use [18](18-gvisor-network-stack.md), [47](47-portforward-blackhole-liveness.md)
 > and [48](48-shared-server-gvisor-stack.md) for current packet/transport ownership.

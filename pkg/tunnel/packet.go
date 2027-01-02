@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"strings"
@@ -41,10 +42,34 @@ const (
 	packetKindToTUN packetKind = iota
 	packetKindToGvisor
 	packetKindControl
+	packetKindIdentity
 )
 
+const maxOwnerIDLength = 255
+
+// encodeOwnerIdentity returns a length-delimited identity payload. The leading
+// zero length byte also makes old servers reject it as a non-IP packet instead
+// of accidentally learning a route from the owner string.
+func encodeOwnerIdentity(ownerID string) []byte {
+	payload := make([]byte, 2+len(ownerID))
+	binary.BigEndian.PutUint16(payload, uint16(len(ownerID)))
+	copy(payload[2:], ownerID)
+	return payload
+}
+
+func decodeOwnerIdentity(payload []byte) (string, bool) {
+	if len(payload) < 2 {
+		return "", false
+	}
+	length := int(binary.BigEndian.Uint16(payload))
+	if length == 0 || length > maxOwnerIDLength || len(payload) != 2+length {
+		return "", false
+	}
+	return string(payload[2:]), true
+}
+
 // Type prefix values carried in data[2] (1 byte, typePrefixLen). It is a small extensible
-// discriminator: values 3..255 are reserved for future packet types.
+// discriminator: values 4..255 are reserved for future packet types.
 const (
 	// packetTypeToTUN marks a gvisor-processed packet (e.g. a response from the real
 	// network) to be written straight to the TUN device.
@@ -55,6 +80,8 @@ const (
 	// datagram carries this type is a control conn: the server does NOT register it in
 	// Router and handles it in a dedicated control loop.
 	packetTypeControl = packetKindControl
+	// packetTypeIdentity declares the lease owner before any data-plane packet.
+	packetTypeIdentity = packetKindIdentity
 )
 
 // packet represents a network packet with source and destination addresses.

@@ -38,20 +38,27 @@ func tunProtocolFactory(node *Node, hub *tunnel.Router) (net.Listener, Handler, 
 
 	addr := node.Get("net")
 	addr6 := node.Get("net6")
+	if forwarder != nil && addr != "" {
+		return nil, nil, fmt.Errorf("static TUN address %q has no matching lease; omit net to use DHCP", addr)
+	}
 
 	// Self-DHCP via xds: if net= is empty, request IP from TunConfigService.
-	// agent=<podUID> marks this tunnel as a node-agent connection: its lease is
-	// allocated from the agent pool and recorded with OwnerID=<podUID>
+	// agent=<identity> marks this tunnel as a node-agent connection: its lease is
+	// allocated from the agent pool and recorded with OwnerID=<identity>
 	// IsAgent=true, so the traffic manager can tell agent tunnels apart.
 	// Without the param (mesh sidecar / user data plane) identity is unchanged.
+	ownerID, isAgent := resolveTunIPOwner(node.Get("agent"))
 	if addr == "" {
 		var err error
-		addr, addr6, err = requestTunIPFromXDS(node.Get("agent"))
+		addr, addr6, err = requestTunIPFromXDSForOwner(ownerID, isAgent)
 		if err != nil {
 			return nil, nil, fmt.Errorf("request TUN IP from xds: %w", err)
 		}
 	}
 
+	if forwarder != nil {
+		forwarder.OwnerID = ownerID
+	}
 	handler := tunnel.TunHandler(forwarder.TunnelConfig(), hub, nil)
 	listener, err := tun.Listener(tun.Config{
 		Name:    node.Get("name"),
@@ -68,15 +75,14 @@ func tunProtocolFactory(node *Node, hub *tunnel.Router) (net.Listener, Handler, 
 	return listener, handler, nil
 }
 
-// agentLeaseHeartbeatInterval is how often a node-agent's vpn container renews
-// its TUN lease (see keepAgentLeaseAlive). The traffic manager's agent
-// reconciler treats a lease as alive while LastRenew is recent (<30s), so the
-// heartbeat must be well under that window.
-const agentLeaseHeartbeatInterval = 5 * time.Second
+// leaseHeartbeatInterval is how often a self-DHCP tunnel renews its TUN lease.
+// The traffic manager's agent reconciler treats a lease as alive while LastRenew
+// is recent (<30s), so the heartbeat must be well under that window.
+var leaseHeartbeatInterval = 5 * time.Second
 
 // resolveTunIPOwner maps the -l URL's agent= query param to the GetTunIP
-// identity. A non-empty param means "this is a node-agent tunnel": the pod UID
-// becomes the lease owner and IsAgent=true routes the lease to the agent pool.
+// identity. A non-empty param means "this is a node-agent tunnel": the supplied
+// node identity becomes the lease owner and IsAgent=true selects the agent pool.
 // An empty param keeps the legacy sidecar identity (POD_NAME env, else
 // "unknown") with IsAgent=false — user/mesh connections are unaffected.
 func resolveTunIPOwner(agentUID string) (ownerID string, isAgent bool) {
@@ -90,14 +96,13 @@ func resolveTunIPOwner(agentUID string) (ownerID string, isAgent bool) {
 	return ownerID, false
 }
 
-// requestTunIPFromXDS connects to the traffic manager's TunConfigService
-// and allocates a TUN IP for this sidecar.
-func requestTunIPFromXDS(agentUID string) (ipv4, ipv6 string, err error) {
+// requestTunIPFromXDSForOwner allocates a TUN IP for this sidecar and keeps
+// the lease alive for the tunnel's process lifetime.
+func requestTunIPFromXDSForOwner(ownerID string, isAgent bool) (ipv4, ipv6 string, err error) {
 	trafficManagerAddr := os.Getenv("TrafficManagerService")
 	if trafficManagerAddr == "" {
 		return "", "", fmt.Errorf("env TrafficManagerService not set")
 	}
-	ownerID, isAgent := resolveTunIPOwner(agentUID)
 	namespace := os.Getenv(config.EnvPodNamespace)
 
 	const controlPlaneDialTimeout = 30 * time.Second
@@ -126,36 +131,41 @@ func requestTunIPFromXDS(agentUID string) (ipv4, ipv6 string, err error) {
 
 	plog.G(ctx).Debugf("[TUN] Got IP from xds: v4=%s v6=%s (owner=%s isAgent=%v)", resp.IPv4, resp.IPv6, ownerID, isAgent)
 
-	// No explicit release needed — lease expiry (per DHCP protocol) handles IP reclaim.
-	// When this process exits, the lease is no longer renewed and, after LeaseDuration
-	// without renewal, the IP is automatically reclaimed by the server's lease reaper.
-	if isAgent {
-		// A one-shot GetTunIP would let the lease lapse after LeaseDuration: the
-		// reaper would reclaim the agent's IP and the manager's agent reconciler
-		// (lease-heartbeat verification) would consider the dataplane dead. Renew
-		// periodically for the process lifetime; conn is deliberately left open.
-		go keepAgentLeaseAlive(client, req)
-	} else {
-		conn.Close()
-	}
+	// Keep the gRPC connection and lease alive for every self-DHCP tunnel, not
+	// only agents. A replacement address cannot be applied to this static TUN
+	// from the heartbeat goroutine, so keepLeaseAlive stops renewing in that case.
+	go keepLeaseAlive(context.Background(), client, req, resp.IPv4, resp.IPv6)
 
 	return resp.IPv4, resp.IPv6, nil
 }
 
-// keepAgentLeaseAlive renews the agent's TUN lease by re-issuing the same
-// GetTunIP request (idempotent: an existing allocation is renewed in place,
-// keeping its IP). Runs until the process exits; a failed renewal is logged and
-// retried on the next tick — if the tunnel process is truly gone, the lease
-// goes stale and the manager's reconciler re-creates the agent Job.
-func keepAgentLeaseAlive(client rpc.TunConfigServiceClient, req *rpc.TunIPRequest) {
-	ticker := time.NewTicker(agentLeaseHeartbeatInterval)
+// keepLeaseAlive renews the tunnel's TUN lease by re-issuing the same GetTunIP
+// request. A replacement IP cannot be applied to this static TUN from a
+// background goroutine, so renewal stops instead of reporting a healthy but
+// unusable lease. An agent's reconciler will observe the stale heartbeat and
+// recreate the tunnel with the replacement address.
+func keepLeaseAlive(ctx context.Context, client rpc.TunConfigServiceClient, req *rpc.TunIPRequest, ipv4, ipv6 string) {
+	ticker := time.NewTicker(leaseHeartbeatInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		ctx, cancel := context.WithTimeout(context.Background(), agentLeaseHeartbeatInterval)
-		if _, err := client.GetTunIP(ctx, req); err != nil {
-			plog.G(ctx).Warnf("[TUN] agent lease heartbeat failed: %v", err)
+	for {
+		select {
+		case <-ticker.C:
+			callCtx, cancel := context.WithTimeout(ctx, leaseHeartbeatInterval)
+			resp, err := client.GetTunIP(callCtx, req)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					plog.G(ctx).Warnf("[TUN] lease heartbeat failed: %v", err)
+				}
+				continue
+			}
+			if resp.IPv4 != ipv4 || resp.IPv6 != ipv6 {
+				plog.G(ctx).Warnf("[TUN] lease address changed from %s/%s to %s/%s; stopping heartbeat so the tunnel can be recreated", ipv4, ipv6, resp.IPv4, resp.IPv6)
+				return
+			}
+		case <-ctx.Done():
+			return
 		}
-		cancel()
 	}
 }
 
